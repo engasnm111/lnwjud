@@ -120,7 +120,9 @@ describe('native provider source contract', () => {
     expect(source).toContain("['--user', 'list-unit-files'");
     expect(source).toContain("['--user', 'status', serviceName");
     expect(source).toContain('gui/${typeof process.getuid === \'function\' ? process.getuid() : 0}/${serviceName}');
-    expect(source).toContain('env: sanitizedDiagnosticEnvironment()');
+    const diagnosticRunner = source.slice(source.indexOf('function runBoundedProcess('), source.indexOf('function sanitizedDiagnosticEnvironment('));
+    expect(diagnosticRunner).toContain('environment: NodeJS.ProcessEnv = sanitizedDiagnosticEnvironment()');
+    expect(diagnosticRunner).toContain('env: environment');
   });
 
   it('preserves POSIX desktop-session handles for regular child processes', async () => {
