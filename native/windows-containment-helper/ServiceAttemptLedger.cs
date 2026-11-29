@@ -10,6 +10,7 @@ internal enum ServiceAttemptPhase
     Running,
     TerminalVerified,
     TerminationUnknown,
+    Registered,
 }
 
 internal enum ServiceProcessOutcome
@@ -77,6 +78,11 @@ internal sealed class ServiceAttemptLedger
 
     private static readonly Regex Digest = new("^[a-f0-9]{64}$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly Regex Sid = new("^S-1-[0-9]+(?:-[0-9]+)+$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private const string ManagedWriterPrefix = "managed-writer-";
+    private const string RegisteredWriterPrefix = "managed-writer-v2-";
+    private const string RegistrationReason = "SERVICE_MANAGED_WRITER_REGISTERED";
+    private const string NativeEvidenceMissing = "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING";
+    private static readonly string RegistrationDigest = new('0', 64);
     private readonly object gate = new();
     private readonly Dictionary<string, Entry> attempts = new(StringComparer.Ordinal);
     private readonly ServiceAttemptLedgerPersistence? persistence;
@@ -107,15 +113,16 @@ internal sealed class ServiceAttemptLedger
         foreach (var stored in persistence.Load())
         {
             ValidateStored(stored);
+            var registered = stored.Reason == RegistrationReason;
             var entry = new Entry(stored.Request)
             {
-                Phase = stored.Phase,
+                Phase = registered ? ServiceAttemptPhase.Registered : stored.Phase,
                 TargetPid = stored.TargetPid,
                 Outcome = stored.Outcome,
                 ExitCode = stored.ExitCode,
                 ActiveProcesses = stored.ActiveProcesses,
-                Reason = stored.Reason,
-                ReservationHeld = stored.ReservationHeld,
+                Reason = registered ? null : stored.Reason,
+                ReservationHeld = !registered && stored.ReservationHeld,
             };
             if (entry.Phase is ServiceAttemptPhase.DispatchCommitted or ServiceAttemptPhase.Running)
             {
@@ -138,6 +145,25 @@ internal sealed class ServiceAttemptLedger
         if (recovered) Persist();
     }
 
+    internal ServiceAttemptObservation RegisterManagedWriter(ServiceAttemptIdentity identity, string callerSid)
+    {
+        var request = new ServiceAttemptRequest(identity, callerSid, GlobalReservationKey, RegistrationDigest, Shared: true);
+        Validate(request);
+        if (!UsesManagedWriterRegistration(identity)) throw new IOException("SERVICE_MANAGED_WRITER_REGISTRATION_INVALID");
+        lock (gate)
+        {
+            EnsureAvailable();
+            if (persistence is null) throw new IOException("ATTEMPT_STORE_UNAVAILABLE");
+            if (attempts.ContainsKey(identity.AttemptId)) return Observe(Require(identity, callerSid));
+            // A registration cannot dispatch and does not reserve the native writer slot.
+            // A crash before the application marker is published leaves no slot to reclaim.
+            var entry = new Entry(request) { Phase = ServiceAttemptPhase.Registered, ReservationHeld = false };
+            attempts.Add(identity.AttemptId, entry);
+            Persist();
+            return Observe(entry);
+        }
+    }
+
     internal ServiceAttemptObservation Prepare(ServiceAttemptRequest request)
     {
         Validate(request);
@@ -146,9 +172,23 @@ internal sealed class ServiceAttemptLedger
             EnsureAvailable();
             if (attempts.TryGetValue(request.Identity.AttemptId, out var existing))
             {
+                if (existing.Request.OperationDigest == RegistrationDigest && UsesManagedWriterRegistration(existing.Request.Identity)
+                    && existing.Phase is ServiceAttemptPhase.Registered or ServiceAttemptPhase.LaunchNotStarted)
+                {
+                    if (!request.Shared || !SameRequest(existing.Request, request with { OperationDigest = RegistrationDigest }))
+                        throw new IOException("ATTEMPT_ID_CONFLICT");
+                    if (existing.Phase == ServiceAttemptPhase.LaunchNotStarted) return Observe(existing);
+                    if (HasConflict(request)) throw new IOException("WRITER_RESERVATION_BUSY");
+                    existing.Request = request;
+                    existing.Phase = ServiceAttemptPhase.Prepared;
+                    existing.ReservationHeld = true;
+                    Persist();
+                    return Observe(existing);
+                }
                 if (!SameRequest(existing.Request, request)) throw new IOException("ATTEMPT_ID_CONFLICT");
                 return Observe(existing);
             }
+            if (IsManagedWriter(request.Identity)) throw new IOException("SERVICE_MANAGED_WRITER_REGISTRATION_REQUIRED");
             if (HasConflict(request)) throw new IOException("WRITER_RESERVATION_BUSY");
             var entry = new Entry(request) { ReservationHeld = !request.RegistryOnly };
             attempts.Add(request.Identity.AttemptId, entry);
@@ -164,55 +204,31 @@ internal sealed class ServiceAttemptLedger
     {
         var request = new ServiceAttemptRequest(identity, callerSid, GlobalReservationKey, identity.RequestDigest, Shared: true);
         Validate(request);
-        if (recordedAt.Offset != TimeSpan.Zero || recordedAt > DateTimeOffset.UtcNow
-            || bootTime <= recordedAt.AddSeconds(5))
-            throw new IOException("SERVICE_RECOVERY_NEW_BOOT_REQUIRED");
-        if (job.Status != ContainedProcess.JobProbeStatus.NotFound)
-            throw new IOException("SERVICE_RECOVERY_JOB_UNVERIFIED");
         lock (gate)
         {
-            EnsureAvailable();
-            if (attempts.TryGetValue(identity.AttemptId, out var existing))
+            var existing = RequireOriginalAttempt(identity, callerSid);
+            if (recordedAt.Offset != TimeSpan.Zero || recordedAt > DateTimeOffset.UtcNow
+                || bootTime <= recordedAt.AddSeconds(5))
+                throw new IOException("SERVICE_RECOVERY_NEW_BOOT_REQUIRED");
+            if (job.Status != ContainedProcess.JobProbeStatus.NotFound)
+                throw new IOException("SERVICE_RECOVERY_JOB_UNVERIFIED");
+            if (existing.Phase is ServiceAttemptPhase.TerminalVerified or ServiceAttemptPhase.LaunchNotStarted)
             {
-                if (existing.Request.Identity != identity
-                    || !String.Equals(existing.Request.AuthenticatedCallerSid, callerSid, StringComparison.Ordinal))
-                    throw new UnauthorizedAccessException("ATTEMPT_OWNER_MISMATCH");
-                if (existing.Phase is ServiceAttemptPhase.TerminalVerified or ServiceAttemptPhase.LaunchNotStarted)
-                {
-                    if (existing.ReservationHeld) _ = Release(identity, callerSid);
-                    return Observe(existing);
-                }
-                // A persisted record that the service already downgraded to TerminationUnknown
-                // after its own restart can be finalized only through this new-boot request,
-                // which the caller has already bound to the original marker timestamp and an
-                // absent attempt-named Job. No process from before that boot can still run.
-                // Other live phases keep their runtime handle and stay refused. Import holds
-                // remain retained until service-owned publication evidence clears them.
-                if (existing.Phase == ServiceAttemptPhase.TerminationUnknown)
-                {
-                    if (existing.Request.HoldForImport) throw new IOException("SERVICE_RECOVERY_IMPORT_HOLD_UNVERIFIED");
-                    existing.Phase = ServiceAttemptPhase.TerminalVerified;
-                    existing.Outcome = ServiceProcessOutcome.Interrupted;
-                    existing.ExitCode = 125;
-                    existing.ActiveProcesses = 0;
-                    existing.Reason = null;
-                    existing.ReservationHeld = false;
-                    Persist();
-                    return Observe(existing);
-                }
-                throw new IOException("SERVICE_RECOVERY_EXISTING_ATTEMPT_UNVERIFIED");
+                if (existing.ReservationHeld) _ = Release(identity, callerSid);
+                return Observe(existing);
             }
-            var recovered = new Entry(request)
-            {
-                Phase = ServiceAttemptPhase.TerminalVerified,
-                Outcome = ServiceProcessOutcome.Interrupted,
-                ExitCode = 125,
-                ActiveProcesses = 0,
-                ReservationHeld = false,
-            };
-            attempts.Add(identity.AttemptId, recovered);
+            // The exact original service record is required even after a new boot.
+            if (existing.Phase != ServiceAttemptPhase.TerminationUnknown)
+                throw new IOException("SERVICE_RECOVERY_EXISTING_ATTEMPT_UNVERIFIED");
+            if (existing.Request.HoldForImport) throw new IOException("SERVICE_RECOVERY_IMPORT_HOLD_UNVERIFIED");
+            existing.Phase = ServiceAttemptPhase.TerminalVerified;
+            existing.Outcome = ServiceProcessOutcome.Interrupted;
+            existing.ExitCode = 125;
+            existing.ActiveProcesses = 0;
+            existing.Reason = null;
+            existing.ReservationHeld = false;
             Persist();
-            return Observe(recovered);
+            return Observe(existing);
         }
     }
 
@@ -265,7 +281,7 @@ internal sealed class ServiceAttemptLedger
                 if (!String.Equals(existing.Request.OperationDigest, request.OperationDigest, StringComparison.Ordinal)
                     && !String.Equals(identity.RequestDigest, request.OperationDigest, StringComparison.Ordinal))
                     throw new IOException("SERVICE_OPERATION_DIGEST_MISMATCH");
-                if (existing.Phase == ServiceAttemptPhase.Prepared)
+                if (existing.Phase is ServiceAttemptPhase.Registered or ServiceAttemptPhase.Prepared)
                 {
                     existing.Phase = ServiceAttemptPhase.LaunchNotStarted;
                     Persist();
@@ -273,6 +289,7 @@ internal sealed class ServiceAttemptLedger
                 return Observe(existing);
             }
 
+            if (IsManagedWriter(identity)) throw new IOException(NativeEvidenceMissing);
             if (HasConflict(request)) throw new IOException("WRITER_RESERVATION_BUSY");
             var tombstone = new Entry(request) { Phase = ServiceAttemptPhase.LaunchNotStarted };
             attempts.Add(identity.AttemptId, tombstone);
@@ -381,11 +398,12 @@ internal sealed class ServiceAttemptLedger
         lock (gate)
         {
             var entry = Require(identity, callerSid);
-            if (!entry.ReservationHeld) return Observe(entry);
+            if (!entry.ReservationHeld && entry.Phase != ServiceAttemptPhase.Registered) return Observe(entry);
             if (!entry.Request.CancellationRequested)
             {
                 entry.Request = entry.Request with { CancellationRequested = true };
-                if (entry.Phase == ServiceAttemptPhase.Prepared) entry.Phase = ServiceAttemptPhase.LaunchNotStarted;
+                if (entry.Phase is ServiceAttemptPhase.Registered or ServiceAttemptPhase.Prepared)
+                    entry.Phase = ServiceAttemptPhase.LaunchNotStarted;
                 Persist();
             }
             if (entry.Phase == ServiceAttemptPhase.LaunchNotStarted) _ = Release(identity, callerSid);
@@ -454,10 +472,15 @@ internal sealed class ServiceAttemptLedger
 
     internal ServiceAttemptObservation Inspect(ServiceAttemptIdentity identity, string callerSid)
     {
-        lock (gate) return Observe(Require(identity, callerSid));
+        lock (gate) return Observe(IsManagedWriter(identity) ? RequireOriginalAttempt(identity, callerSid) : Require(identity, callerSid));
     }
 
     internal static bool IsMcp(ServiceAttemptIdentity identity) => identity.TaskId.StartsWith("mcp:", StringComparison.Ordinal);
+    private static bool IsManagedWriter(ServiceAttemptIdentity identity) =>
+        identity.ReservationId.StartsWith(ManagedWriterPrefix, StringComparison.Ordinal);
+    private static bool UsesManagedWriterRegistration(ServiceAttemptIdentity identity) =>
+        identity.Generation == 1 && identity.ReservationId.StartsWith(RegisteredWriterPrefix, StringComparison.Ordinal)
+        && Guid.TryParseExact(identity.ReservationId.AsSpan(RegisteredWriterPrefix.Length), "D", out _);
 
     internal ServiceAttemptIdentity PrepareMcpConnection(string callerSid, string operationDigest, uint sessionId = 0)
     {
@@ -562,17 +585,23 @@ internal sealed class ServiceAttemptLedger
         return entry;
     }
 
+    private Entry RequireOriginalAttempt(ServiceAttemptIdentity identity, string callerSid)
+    {
+        EnsureAvailable();
+        if (!attempts.ContainsKey(identity.AttemptId)) throw new IOException(NativeEvidenceMissing);
+        var entry = Require(identity, callerSid);
+        // A legacy reboot-only result used the marker digest instead of the
+        // digest of an original process operation. Preserve it as audit evidence.
+        if (entry.Phase == ServiceAttemptPhase.TerminalVerified && entry.Outcome == ServiceProcessOutcome.Interrupted
+            && entry.TargetPid is null && !entry.ReservationHeld && entry.Request.OperationDigest == identity.RequestDigest)
+            throw new IOException(NativeEvidenceMissing);
+        return entry;
+    }
+
     private static ServiceAttemptObservation Observe(Entry entry) => new(
-        entry.Request.Identity,
-        entry.Phase,
-        entry.TargetPid,
-        entry.Outcome,
-        entry.ExitCode,
-        entry.ActiveProcesses,
-        entry.Reason,
-        entry.ReservationHeld,
-        entry.Request.CancellationRequested,
-        entry.Request.PublicationCommitted);
+        entry.Request.Identity, entry.Phase, entry.TargetPid, entry.Outcome,
+        entry.ExitCode, entry.ActiveProcesses, entry.Reason, entry.ReservationHeld,
+        entry.Request.CancellationRequested, entry.Request.PublicationCommitted);
 
     private static bool SameRequest(ServiceAttemptRequest left, ServiceAttemptRequest right) =>
         left.Identity == right.Identity
@@ -608,13 +637,15 @@ internal sealed class ServiceAttemptLedger
                 .OrderBy(entry => entry.Request.Identity.AttemptId, StringComparer.Ordinal)
                 .Select(entry => new PersistedServiceAttempt(
                     entry.Request,
-                    entry.Phase,
+                    // Older helpers read a registration as a held, never-dispatched
+                    // Prepared record. Its placeholder digest cannot bind a launch.
+                    entry.Phase == ServiceAttemptPhase.Registered ? ServiceAttemptPhase.Prepared : entry.Phase,
                     entry.TargetPid,
                     entry.Outcome,
                     entry.ExitCode,
                     entry.ActiveProcesses,
-                    entry.Reason,
-                    entry.ReservationHeld))
+                    entry.Phase == ServiceAttemptPhase.Registered ? RegistrationReason : entry.Reason,
+                    entry.ReservationHeld || entry.Phase == ServiceAttemptPhase.Registered))
                 .ToArray();
             persistence.Save(snapshot);
         }
@@ -635,7 +666,11 @@ internal sealed class ServiceAttemptLedger
         if (stored is null) throw new IOException("ATTEMPT_STORE_CORRUPT");
         try { Validate(stored.Request); }
         catch { throw new IOException("ATTEMPT_STORE_CORRUPT"); }
-        if (!Enum.IsDefined(stored.Phase)
+        if (!Enum.IsDefined(stored.Phase) || stored.Phase == ServiceAttemptPhase.Registered
+            || (stored.Reason == RegistrationReason && (stored.Phase != ServiceAttemptPhase.Prepared || !stored.ReservationHeld
+                || !UsesManagedWriterRegistration(stored.Request.Identity) || stored.Request.OperationDigest != RegistrationDigest
+                || !stored.Request.Shared || stored.Request.ReservationKey != GlobalReservationKey
+                || stored.Request.CancellationRequested || stored.Request.PublicationCommitted))
             || (stored.Outcome is not null && !Enum.IsDefined(stored.Outcome.Value))
             || (stored.TargetPid is <= 0)
             || (stored.Reason is { Length: > 128 })

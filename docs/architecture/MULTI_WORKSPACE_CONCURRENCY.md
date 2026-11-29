@@ -583,13 +583,13 @@ the shared index, so zero visible tasks provides no terminal proof.
    `native_reason` to distinguish active work from missing proof. Wait for the
    owning task if it is active. If the service reports a package mismatch,
    repair the matching all-users installation. Restart Windows only when the
-   authenticated service reports that lost-receipt recovery requires a newer boot.
+   authenticated service reports `SERVICE_RECOVERY_NEW_BOOT_REQUIRED`.
 2. The containment service checks the full attempt binding and may reconcile
-   a terminal receipt, a verified never-started attempt, or a proven absent
-   Windows Job after a newer boot. A legacy unbound or unreadable reservation
-   stays held unless the host can independently authenticate its exact
-   termination. Retain workspace data and pass its reservation fingerprint to
-   the host operator. Concurrent lease probes can proceed for independently
+   a terminal receipt, a verified never-started attempt, or an existing
+   protected `TerminationUnknown` record with an independently verified absent Job
+   after a newer boot. For missing native evidence, retain the reservation and
+   follow the [Windows writer recovery guide](../codebase/2026-11-11-windows-writer-recovery.md).
+   Concurrent lease probes can proceed for independently
    resolved disjoint roots. Linked checkouts, opaque process work, and import
    reservations keep global exclusion where shared resources are unproven.
 3. For a shell task tracked by a Durable Goal, call `task_result` with both

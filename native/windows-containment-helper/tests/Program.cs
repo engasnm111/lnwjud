@@ -131,7 +131,7 @@ internal static class NativeTests
                 case "unknown-cancel-collision-test": TestUnknownCancelCollision(); return 0;
                 case "job-collision-release-test": TestJobCollisionRelease(); return 0;
                 case "terminal-release-recovery-test": TestTerminalReleaseRecovery(); return 0;
-                case "post-reboot-recovery-test": TestPostRebootRecovery(); return 0;
+                case "post-reboot-recovery-test": TestPostRebootRecovery(); TestManagedWriterRegistration(); return 0;
                 case "rpc-absent-child":
                     WindowsContainmentServiceClient.ServiceNameForAbsenceTest = "lnwjud-absent-" + Guid.NewGuid().ToString("N");
                     return Program.Main(["service-rpc", new string('0', 64)]).GetAwaiter().GetResult();
@@ -353,6 +353,7 @@ internal static class NativeTests
             TestTerminalReleaseRecovery();
             Console.WriteLine("PASS crash recovery keeps unknown reservations and persists terminal release");
             TestPostRebootRecovery();
+            TestManagedWriterRegistration();
             Console.WriteLine("PASS post-reboot recovery requires new boot, absent Job, exact owner, and retains import holds");
             TestServiceRestartAndJobReconciliation();
             Console.WriteLine("PASS service restart reconciles dead jobs, preserves live descendants, and cancels cleanly");
@@ -1201,33 +1202,39 @@ internal static class NativeTests
         {
             var store = Path.Combine(directory, "attempts.json");
             var ledger = new ServiceAttemptLedger(new ServiceAttemptLedgerPersistence(store));
-            var request = NewServiceAttemptRequest("reboot-missing-" + Guid.NewGuid().ToString("N"),
-                ServiceAttemptLedger.GlobalReservationKey);
+            var request = NewServiceAttemptRequest("reboot-missing-" + Guid.NewGuid().ToString("N"), ServiceAttemptLedger.GlobalReservationKey);
+            request = request with { Identity = request.Identity with { ReservationId = "managed-writer-" + Guid.NewGuid().ToString("D") } };
             var now = DateTimeOffset.UtcNow;
             var reservedAt = now.AddHours(-2);
             var bootTime = now.AddHours(-1);
             var absentJob = new ContainedProcess.JobProbeResult(ContainedProcess.JobProbeStatus.NotFound, 0, 0);
             var activeJob = new ContainedProcess.JobProbeResult(ContainedProcess.JobProbeStatus.Active, 1, 0);
+            var running = NewServiceAttemptRequest("reboot-running-" + Guid.NewGuid().ToString("N"), ServiceAttemptLedger.GlobalReservationKey);
+            ledger.Prepare(running);
+            ledger.TryCommitDispatch(running.Identity, running.AuthenticatedCallerSid, running.OperationDigest);
+            var original = File.ReadAllBytes(store);
             ExpectFailure<IOException>(() => ledger.RecoverAfterReboot(request.Identity,
-                request.AuthenticatedCallerSid, now, bootTime, absentJob), "SERVICE_RECOVERY_NEW_BOOT_REQUIRED");
+                request.AuthenticatedCallerSid, reservedAt, bootTime, absentJob), "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING");
             ExpectFailure<IOException>(() => ledger.RecoverAfterReboot(request.Identity,
-                request.AuthenticatedCallerSid, reservedAt, bootTime, activeJob), "SERVICE_RECOVERY_JOB_UNVERIFIED");
-            var recovered = ledger.RecoverAfterReboot(request.Identity,
-                request.AuthenticatedCallerSid, reservedAt, bootTime, absentJob);
-            if (recovered.Phase != ServiceAttemptPhase.TerminalVerified || recovered.Outcome != ServiceProcessOutcome.Interrupted
-                || recovered.ExitCode != 125 || recovered.ActiveProcesses != 0 || recovered.ReservationHeld)
-                throw new Exception("Post-reboot reconciliation created a false success or retained the writer");
-            var persisted = new ServiceAttemptLedger(new ServiceAttemptLedgerPersistence(store));
-            if (persisted.Inspect(request.Identity, request.AuthenticatedCallerSid) != recovered
-                || persisted.RecoverAfterReboot(request.Identity, request.AuthenticatedCallerSid, reservedAt, bootTime, absentJob) != recovered)
-                throw new Exception("Reboot recovery proof was not persisted or idempotent");
-            ExpectFailure<UnauthorizedAccessException>(() => persisted.RecoverAfterReboot(request.Identity,
-                "S-1-5-21-2000", reservedAt, bootTime, absentJob), "ATTEMPT_OWNER_MISMATCH");
-            var running = NewServiceAttemptRequest("reboot-running-" + Guid.NewGuid().ToString("N"),
-                ServiceAttemptLedger.GlobalReservationKey);
-            persisted.Prepare(running);
-            persisted.TryCommitDispatch(running.Identity, running.AuthenticatedCallerSid, running.OperationDigest);
-            ExpectFailure<IOException>(() => persisted.RecoverAfterReboot(running.Identity,
+                request.AuthenticatedCallerSid, now, bootTime, absentJob), "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING");
+            ExpectFailure<IOException>(() => ledger.AbortBeforeLaunch(request), "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING");
+            ExpectFailure<IOException>(() => ledger.RegisterManagedWriter(request.Identity, request.AuthenticatedCallerSid), "SERVICE_MANAGED_WRITER_REGISTRATION_INVALID");
+            if (!File.ReadAllBytes(store).AsSpan().SequenceEqual(original))
+                throw new Exception("Recovery changed the protected ledger without original attempt evidence");
+            var legacyStore = Path.Combine(directory, "legacy-reboot-result.json");
+            var legacyPersistence = new ServiceAttemptLedgerPersistence(legacyStore);
+            legacyPersistence.Save([new PersistedServiceAttempt(
+                request with { Shared = true, OperationDigest = request.Identity.RequestDigest },
+                ServiceAttemptPhase.TerminalVerified, null, ServiceProcessOutcome.Interrupted, 125, 0, null, false)]);
+            var legacyResult = File.ReadAllBytes(legacyStore);
+            var legacyLedger = new ServiceAttemptLedger(legacyPersistence);
+            ExpectFailure<IOException>(() => legacyLedger.Inspect(request.Identity, request.AuthenticatedCallerSid),
+                "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING");
+            ExpectFailure<IOException>(() => legacyLedger.RecoverAfterReboot(request.Identity, request.AuthenticatedCallerSid,
+                reservedAt, bootTime, absentJob), "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING");
+            if (!File.ReadAllBytes(legacyStore).AsSpan().SequenceEqual(legacyResult))
+                throw new Exception("Upgrade rewrote a legacy reboot-only record");
+            ExpectFailure<IOException>(() => ledger.RecoverAfterReboot(running.Identity,
                 running.AuthenticatedCallerSid, reservedAt, bootTime, absentJob), "SERVICE_RECOVERY_EXISTING_ATTEMPT_UNVERIFIED");
             // A service restart downgrades the persisted dispatch to TerminationUnknown. The
             // new-boot request must be able to finalize exactly that record; otherwise a
@@ -1239,6 +1246,8 @@ internal static class NativeTests
                 throw new Exception("Dispatch state was not preserved as termination-unknown across restart");
             ExpectFailure<UnauthorizedAccessException>(() => restarted.RecoverAfterReboot(running.Identity,
                 "S-1-5-21-2000", reservedAt, bootTime, absentJob), "ATTEMPT_OWNER_MISMATCH");
+            ExpectFailure<IOException>(() => restarted.RecoverAfterReboot(running.Identity,
+                running.AuthenticatedCallerSid, now, bootTime, absentJob), "SERVICE_RECOVERY_NEW_BOOT_REQUIRED");
             ExpectFailure<IOException>(() => restarted.RecoverAfterReboot(running.Identity,
                 running.AuthenticatedCallerSid, reservedAt, bootTime, activeJob), "SERVICE_RECOVERY_JOB_UNVERIFIED");
             var recoveredUnknown = restarted.RecoverAfterReboot(running.Identity,
@@ -1266,6 +1275,60 @@ internal static class NativeTests
             if (retainedImport.Phase != ServiceAttemptPhase.TerminationUnknown || !retainedImport.ReservationHeld)
                 throw new Exception("Post-reboot recovery released an import hold without publication evidence");
 
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    private static void TestManagedWriterRegistration()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "lnwjud-writer-registration-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var persistence = new ServiceAttemptLedgerPersistence(Path.Combine(directory, "attempts.json"));
+            var ledger = new ServiceAttemptLedger(persistence);
+            var writer = NewServiceAttemptRequest("registered-writer", ServiceAttemptLedger.GlobalReservationKey) with { Shared = true };
+            writer = writer with { Identity = writer.Identity with { ReservationId = "managed-writer-v2-" + Guid.NewGuid().ToString("D") } };
+            var identity = writer.Identity;
+            var sid = writer.AuthenticatedCallerSid;
+
+            ExpectFailure<IOException>(() => ledger.Prepare(writer), "SERVICE_MANAGED_WRITER_REGISTRATION_REQUIRED");
+            var registered = ledger.RegisterManagedWriter(identity, sid);
+            if (registered.Phase != ServiceAttemptPhase.Registered || registered.ReservationHeld
+                || ledger.RegisterManagedWriter(identity, sid) != registered)
+                throw new Exception("Registration was not idempotent or held a writer slot");
+
+            // Simulate process loss before application publication. The exact witness
+            // survives service restart and an unrelated exclusive admission can proceed.
+            var reopened = new ServiceAttemptLedger(persistence);
+            if (reopened.Inspect(identity, sid) != registered
+                || reopened.TryCommitDispatch(identity, sid, new string('0', 64)))
+                throw new Exception("The reopened registration was lost or dispatchable");
+            ExpectFailure<UnauthorizedAccessException>(() => reopened.RegisterManagedWriter(
+                identity, "S-1-5-21-2000"), "ATTEMPT_OWNER_MISMATCH");
+            ExpectFailure<UnauthorizedAccessException>(() => reopened.RegisterManagedWriter(
+                identity with { OwnerSessionId = "different" }, sid), "ATTEMPT_OWNER_MISMATCH");
+            var exclusive = NewServiceAttemptRequest("exclusive-import", ServiceAttemptLedger.GlobalReservationKey);
+            reopened.Prepare(exclusive);
+            ExpectFailure<IOException>(() => reopened.Prepare(writer), "WRITER_RESERVATION_BUSY");
+            var aborted = reopened.AbortBeforeLaunch(writer with { OperationDigest = identity.RequestDigest });
+            if (aborted.Phase != ServiceAttemptPhase.LaunchNotStarted || aborted.ReservationHeld
+                || new ServiceAttemptLedger(persistence).Prepare(writer) != aborted)
+                throw new Exception("Prelaunch proof did not fence a delayed prepare across restart");
+            reopened.AbortBeforeLaunch(exclusive);
+            reopened.Release(exclusive.Identity, exclusive.AuthenticatedCallerSid);
+
+            var second = writer with { Identity = identity with { AttemptId = "second-writer", ReservationId = "managed-writer-v2-" + Guid.NewGuid().ToString("D") } };
+            reopened.RegisterManagedWriter(second.Identity, sid);
+            var prepared = reopened.Prepare(second);
+            if (prepared.Phase != ServiceAttemptPhase.Prepared || !prepared.ReservationHeld
+                || !reopened.TryCommitDispatch(second.Identity, sid, second.OperationDigest))
+                throw new Exception("Registration did not promote to the exact dispatchable operation");
+            ExpectFailure<IOException>(() => reopened.Prepare(NewServiceAttemptRequest(
+                "competing-exclusive", ServiceAttemptLedger.GlobalReservationKey)), "WRITER_RESERVATION_BUSY");
+            var dispatched = reopened.AbortBeforeLaunch(second with { OperationDigest = second.Identity.RequestDigest });
+            if (dispatched.Phase != ServiceAttemptPhase.DispatchCommitted || !dispatched.ReservationHeld)
+                throw new Exception("An abort cleared a dispatch-committed writer");
         }
         finally { Directory.Delete(directory, recursive: true); }
     }

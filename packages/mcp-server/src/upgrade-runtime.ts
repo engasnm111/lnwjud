@@ -1546,7 +1546,7 @@ export class UpgradeRuntimeService {
                 reason: 'Native-bound writer reservations remain held; diagnostics never prove them stale',
                 affectedReservations: nativeBound,
                 supportedRecoveryId: recovery.id,
-                action: 'Use workspace_writer_lease_acquire to check authenticated proof for each exact attempt. Follow the returned native_reason before retrying, including a full restart only when the service reports that a newer boot is required.',
+                action: 'Use workspace_writer_lease_acquire to check authenticated proof for each exact attempt. Follow the returned native_reason. For SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING, preserve the original evidence and follow the Windows writer recovery guide for independent-environment migration.',
               });
             }
             const unbound = byMarkerOrigin.v2_unbound + byMarkerOrigin.legacy_unbound + byMarkerOrigin.unreadable;
@@ -3147,11 +3147,11 @@ function nativeWriterReservationRecovery(workspaceId: string | undefined, affect
       recoverAbandoned: true,
       userConfirmed: true,
     },
-    description: 'Acquire the workspace writer lease so the containment service can reconcile exact terminal or never-launched attempts. If the receipt was lost, newer-boot recovery requires a verified absent attempt Job. Inspect the returned native reason when proof is unavailable.',
+    description: 'Acquire the workspace writer lease so the containment service can reconcile the exact original attempt. SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING requires original evidence or independent-environment migration. A restart cannot recover missing evidence.',
     preconditions: [
       'A matching all-users installation with the LnwjudContainment service available',
       'A registered workspace and the owning client for any previous workspace lease',
-      'A verified newer Windows boot only when the service needs lost-receipt recovery',
+      'An exact original native attempt and a verified newer Windows boot when the service reports SERVICE_RECOVERY_NEW_BOOT_REQUIRED',
     ],
     automatic: false,
     requiresConfirmation: true,
