@@ -151,9 +151,10 @@ describe('MVP release verification gate', () => {
     expect(testJob.indexOf('Build workspace type declarations')).toBeGreaterThan(testJob.indexOf('Install dependencies'));
     expect(testJob).toContain('run: pnpm typecheck');
     expect(testJob.indexOf('Build workspace type declarations')).toBeLessThan(testJob.indexOf('Run complete Windows workspace release suite'));
-    expect(testJob).toContain("if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'");
+    const standardWindowsGate = "!inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')";
+    expect(testJob).toContain(standardWindowsGate);
     expect(buildJob).toContain('scripts/verify-release.ps1 -SkipWorkspaceTests');
-    expect(buildJob).toContain("if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'");
+    expect(buildJob).toContain(standardWindowsGate);
     expect(buildJob).toContain('windows-release-${{ github.sha }}');
     expect(requiredJob).toContain('name: Authoritative Release Verification (Windows)');
     expect(requiredJob).toContain('needs: [windows-release-tests, windows-release-build, update-package-attestation]');
@@ -169,7 +170,25 @@ describe('MVP release verification gate', () => {
     const verifyStart = workflow.indexOf('  verify:\n');
     expect(verifyStart).toBeGreaterThan(-1);
     const verifyJob = workflow.slice(verifyStart, workflow.indexOf('\n\n', verifyStart));
-    expect(verifyJob).toContain("if: always() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')");
+    expect(verifyJob).toContain("if: always() && !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')");
+  });
+
+  it('verifies a pending version on Windows before the version commit is pushed', async () => {
+    const workflow = await readFile(path.join(repositoryRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const candidate = workflow.slice(workflow.indexOf('  windows-release-candidate:'));
+    expect(candidate).toContain("if: github.event_name == 'workflow_dispatch' && inputs.release_candidate_version != ''");
+    expect(candidate).toContain("$env:GITHUB_REF -ne 'refs/heads/dev'");
+    expect(candidate).toContain('persist-credentials: false');
+    expect(candidate).not.toContain('git push');
+    const order = [
+      'run set-version $env:CANDIDATE_VERSION',
+      'test:version',
+      "git rev-parse 'HEAD^{tree}'",
+      'scripts/verify-release.ps1 -SkipWindowsPackaging',
+    ].map((step) => candidate.indexOf(step));
+    expect(order.every((position) => position >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((left, right) => left - right));
+    expect(candidate).not.toContain('-SkipWorkspaceTests');
   });
 
   it('splits desktop tests into isolated native shards for the contract matrix', async () => {

@@ -21,6 +21,18 @@ export interface ReleaseNote {
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: '5.9.7',
+    categories: [
+      {
+        id: 'safety',
+        titleKey: 'whatsNew.category.safety',
+        items: [
+          { id: 'windows-writer-registration', titleKey: 'whatsNew.597.writerRegistration.title', descriptionKey: 'whatsNew.597.writerRegistration.description', badge: 'fixed' },
+        ],
+      },
+    ],
+  },
+  {
     version: '5.9.6',
     categories: [
       {
