@@ -92,6 +92,7 @@ export async function applyManagedRuntimePr() {
   const verify=[
     ['corepack',['pnpm@10.15.0','install','--frozen-lockfile']],
     ['corepack',['pnpm@10.15.0','test:version']],
+    ['node',['apps/desktop/scripts/write-stdio-launcher.mjs']],
     ['corepack',['pnpm@10.15.0','--filter','@lnwjud/desktop','typecheck']],
     ['corepack',['pnpm@10.15.0','--filter','@lnwjud/desktop','build']],
     ['corepack',['pnpm@10.15.0','test:packaging']],

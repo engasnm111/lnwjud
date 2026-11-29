@@ -340,19 +340,25 @@ describe('cross-platform desktop packaging', () => {
     expect(config).toContain('from: ../../native/windows-secret-migrator/bin/win-x64');
   });
 
-  it('prepares generated launchers and desktop bundles before validating automated runtime dependency updates', async () => {
+  it('checks runtime update ownership before generating build outputs and commits only the pin manifest', async () => {
     const workflow = await readFile(path.join(repositoryRoot, '.github', 'workflows', 'runtime-dependency-update.yml'), 'utf8');
     expect(workflow).toContain('uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4');
     expect(workflow).toContain('version: 10.15.0');
     expect(workflow).not.toContain('corepack prepare pnpm@10.15.0 --activate');
-    const generateLauncher = 'node apps/desktop/scripts/write-stdio-launcher.mjs';
-    const desktopBuild = 'pnpm --filter @lnwjud/desktop build';
-    const packagingGate = 'pnpm test:packaging';
-    expect(workflow).toContain(generateLauncher);
-    expect(workflow).toContain(desktopBuild);
-    expect(workflow).toContain(packagingGate);
-    expect(workflow.indexOf(generateLauncher)).toBeLessThan(workflow.indexOf(desktopBuild));
-    expect(workflow.indexOf(desktopBuild)).toBeLessThan(workflow.indexOf(packagingGate));
+    expect(workflow).toContain('node scripts/apply-runtime-dependency-pr.mjs --apply');
+    expect(workflow).not.toMatch(/pnpm[^\n]*\b(?:build|test:packaging)\b/);
+    const source = await readFile(path.join(repositoryRoot, 'scripts', 'apply-runtime-dependency-pr.mjs'), 'utf8');
+    const apply = source.slice(source.indexOf('export async function applyManagedRuntimePr()'));
+    const order = [
+      'ensureAutomatedCheckout();',
+      'apps/desktop/scripts/write-stdio-launcher.mjs',
+      "'@lnwjud/desktop','build'",
+      "'test:packaging'",
+      "['add','--',PIN_FILE]",
+      "['commit',",
+    ].map((fragment) => apply.indexOf(fragment));
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((left, right) => left - right));
   });
 
   it('defines a dedicated Portable update manifest instead of reusing the Installer feed', async () => {
