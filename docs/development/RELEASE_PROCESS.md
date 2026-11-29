@@ -255,6 +255,15 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\ve
 git diff --check
 ```
 
+If the workstation has a different protected containment service installed, run
+the pre-push gate on a disposable GitHub Windows runner. Push the functional
+changes and version-specific notes on `dev` first, then run
+`gh workflow run ci.yml --ref dev -f release_candidate_version=X.Y.Z`. The runner
+applies the canonical version script, reports the candidate Git tree, and runs
+the full gate with `-SkipWindowsPackaging`. Before pushing the local version
+commit, confirm the preflight succeeded and its reported tree matches
+`git rev-parse 'HEAD^{tree}'` from the local candidate commit.
+
 ### CI failure classification
 
 Do not infer the cause from a commit title containing `release`, `version`, or

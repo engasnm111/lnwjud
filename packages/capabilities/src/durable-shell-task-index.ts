@@ -693,20 +693,22 @@ function writerConflict(input: DurableTaskReservation, marker: MarkerRecord, sta
   const nativeBound = marker.nativeBinding !== undefined;
   const legacy = marker.legacy === true || marker.version === 1 || marker.requestDigest === null;
   const markerOrigin = nativeBound ? 'native_attempt_recorded_unverified' : legacy ? 'legacy_unbound' : 'v2_unbound';
+  const evidenceMissing = nativeReason === 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING';
   const nextAction = active ? 'Wait for the owning task, then retry.'
     : state === 'changed' ? 'Recheck recovery_status, then retry once.'
       : nativeReason === 'SERVICE_ENDPOINT_PACKAGE_MISMATCH' || nativeReason === 'SERVICE_ENDPOINT_NOT_INSTALLED'
         ? 'Repair the matching all-users installation and check the containment service before retrying.'
-        : nativeBound ? 'Inspect the containment reason and use the authenticated recovery workflow.'
-          : 'Retain this reservation and seek independent termination evidence for the exact attempt.';
+        : evidenceMissing ? 'Preserve the reservation and original evidence. If support cannot authenticate the original attempt, follow the independent-environment migration in the Windows writer recovery guide.'
+          : nativeBound ? 'Inspect the containment reason and use the authenticated recovery workflow.'
+            : 'Retain this reservation and seek independent termination evidence for the exact attempt.';
   return err({
-    ...appError('CONFLICT', `${operation} is blocked by ${active ? 'an observed active writer' : 'a reservation without verified terminal proof'}. ${nextAction}`, true),
+    ...appError('CONFLICT', `${operation} is blocked by ${active ? 'an observed active writer' : 'a reservation without verified terminal proof'}. ${nextAction}`, !evidenceMissing),
     details: {
       reservation_id: createHash('sha256').update(marker.taskId).digest('hex'),
       scope: marker.ownerWorkspaceId === undefined ? 'workspace_unknown' : marker.ownerWorkspaceId === input.ownerWorkspaceId ? 'requested_workspace' : 'shared_global_index',
       blocker_kind: marker.mutationKind, blocker_state: state, marker_origin: markerOrigin,
       owner_binding: nativeBound ? 'native_attempt_recorded_unverified' : marker.ownerClientId !== undefined && marker.ownerWorkspaceId !== undefined ? 'owner_metadata_only' : 'missing',
-      terminal_proof: 'not_observed', recovery_requirement: 'trusted_termination_evidence', next_action: nextAction,
+      terminal_proof: 'not_observed', recovery_requirement: evidenceMissing ? 'manual_review' : 'trusted_termination_evidence', next_action: nextAction,
       ...(nativeReason === undefined ? {} : { native_reason: nativeReason }),
     },
   });

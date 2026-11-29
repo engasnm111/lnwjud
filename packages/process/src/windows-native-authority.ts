@@ -84,7 +84,7 @@ export interface NativeProcessRequest {
 }
 export type WindowsContainmentRpcRequest = ({ readonly protocol: 3; readonly identity: NativeAttemptBinding } & (
   | { readonly command: 'prepare' | 'run'; readonly operation: NativeServiceProcessOperation; readonly reservationKey?: string; readonly operationDigest?: string }
-  | { readonly command: 'inspect' | 'cancel' }
+  | { readonly command: 'inspect' | 'cancel' | 'register_managed_writer' }
   | { readonly command: 'recover_after_reboot'; readonly recordedAt: string }
   | { readonly command: 'read_output'; readonly outputCursor?: NativeOutputCursor }
   | ({ readonly command: 'abort'; readonly reservationKey: string } & (
@@ -121,6 +121,7 @@ export type WindowsUpdateStartupDisposition =
   | { readonly kind: 'held'; readonly reason: string };
 interface AttemptLocation { readonly directory?: string; readonly binding: NativeAttemptBinding }
 const BINDING_FIELDS = ['taskId', 'reservationId', 'attemptId', 'generation', 'requestDigest', 'ownerClientId', 'ownerSessionId', 'workspaceId'] as const;
+const REGISTERED_SERVICE_PHASE = 6;
 const MAX_RPC_BYTES = 1024 * 1024;
 
 export function createWindowsNativeAuthority(configuration: WindowsNativeAuthorityConfiguration, client?: WindowsContainmentServiceClient): WindowsNativeAuthority {
@@ -357,9 +358,20 @@ export class WindowsNativeAuthority {
       return toObservation(await this.client.request<unknown>({ protocol: 3, command: 'inspect', identity: input.binding }), input.binding);
     } catch (error) {
       return unknown(input.binding, error instanceof Error && (error.message === 'SERVICE_ENDPOINT_PACKAGE_MISMATCH'
-        || error.message === 'SERVICE_ENDPOINT_NOT_INSTALLED')
+        || error.message === 'SERVICE_ENDPOINT_NOT_INSTALLED' || error.message === 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING')
         ? error.message : 'NATIVE_SERVICE_PROOF_UNAVAILABLE');
     }
+  }
+
+  /** Register the exact attempt in the protected service before publishing its application reservation. */
+  public async registerManagedWriter(binding: NativeAttemptBinding): Promise<boolean> {
+    try {
+      validateBinding(binding);
+      const value = await this.client.request({ protocol: 3, command: 'register_managed_writer', identity: binding });
+      if (!isRecord(value) || value.phase !== REGISTERED_SERVICE_PHASE || value.reservationHeld !== false) return false;
+      const identity = parseNativeAttemptBinding(value.identity);
+      return identity !== undefined && sameBinding(identity, binding);
+    } catch { return false; }
   }
 
   public async recoverAfterReboot(input: AttemptLocation & { readonly recordedAt: string }): Promise<NativeProcessObservation> {
@@ -404,7 +416,7 @@ export class WindowsNativeAuthority {
           operation: input.operation,
         };
       return toObservation(await this.client.request<unknown>(request), input.binding);
-    } catch { return unknown(input.binding, 'NATIVE_PRELAUNCH_ABORT_UNVERIFIED'); }
+    } catch (error) { return unknown(input.binding, serviceFailureCode(error, 'NATIVE_PRELAUNCH_ABORT_UNVERIFIED')); }
   }
 
   public async control(input: AttemptLocation & { readonly command: NativeControlCommand; readonly request: unknown }): Promise<NativeControlObservation> {
@@ -798,7 +810,9 @@ function toObservation(value: unknown, binding: NativeAttemptBinding): NativePro
     return unknown(binding, 'NATIVE_TERMINAL_PROOF_INCOMPLETE');
   }
   if (value.phase === 5) return unknown(binding, safeReason(value.reason) ?? 'NATIVE_SERVICE_TERMINATION_UNKNOWN');
-  return unknown(binding, value.phase === 0 ? 'NATIVE_SERVICE_ATTEMPT_NOT_DISPATCHED' : 'NATIVE_SERVICE_DISPATCH_UNVERIFIED');
+  if (value.phase === 0 || (value.phase === REGISTERED_SERVICE_PHASE && value.reservationHeld === false))
+    return unknown(binding, 'NATIVE_SERVICE_ATTEMPT_NOT_DISPATCHED');
+  return unknown(binding, 'NATIVE_SERVICE_DISPATCH_UNVERIFIED');
 }
 function sameBinding(candidate: NativeAttemptBinding, binding: NativeAttemptBinding): boolean { return BINDING_FIELDS.every((field) => candidate[field] === binding[field]); }
 function toControlObservation(value: unknown, binding: NativeAttemptBinding, command: NativeControlCommand, expectedCommit?: unknown): NativeControlObservation {

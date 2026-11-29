@@ -9,17 +9,23 @@ on:
   pull_request:
     branches: [ main, dev ]
   workflow_dispatch:
+    inputs:
+      release_candidate_version:
+        description: 'Verify a pending stable version from dev without publishing'
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.release_candidate_version && '-candidate' || '' }}
   cancel-in-progress: true
 
 jobs:
   native-platform-contract:
     name: Native Platform Contract (${{ matrix.name }})
+    if: ${{ !inputs.release_candidate_version }}
     strategy:
       fail-fast: false
       matrix:
@@ -140,6 +146,7 @@ jobs:
 
   desktop-test-shards:
     name: Desktop Test Shard (${{ matrix.name }}, ${{ matrix.shard_index }}/${{ matrix.shard_total }})
+    if: ${{ !inputs.release_candidate_version }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -222,7 +229,7 @@ jobs:
     # Build target-native artifacts alongside the test matrix on main. The
     # release workflow accepts artifacts only from a successful exact-SHA CI
     # run, so test failures still prevent publication.
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: "!inputs.release_candidate_version && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')"
     strategy:
       fail-fast: false
       matrix:
@@ -482,7 +489,7 @@ jobs:
 
   macos-26-package-compatibility:
     name: macOS 26 Package Compatibility (${{ matrix.arch }})
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: "!inputs.release_candidate_version && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')"
     needs: native-package-verification
     strategy:
       fail-fast: false
@@ -707,7 +714,7 @@ jobs:
 
   windows-release-tests:
     name: Windows Workspace Release Tests
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    if: "!inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
     runs-on: windows-latest
 
     steps:
@@ -758,7 +765,7 @@ jobs:
   windows-release-build:
     # Direct non-main pushes already run the native platform contract matrix;
     # keep this portable gate for PRs, main, and explicit manual dispatches.
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    if: "!inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
     name: Windows Release Build and Checks
     runs-on: windows-latest
 
@@ -928,7 +935,7 @@ jobs:
     # Preserve the branch-protection check name. Both Windows jobs must pass
     # before this required status can succeed or a release can use the run.
     name: Authoritative Release Verification (Windows)
-    if: always() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    if: always() && !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
     needs: [windows-release-tests, windows-release-build, update-package-attestation]
     runs-on: ubuntu-24.04
     steps:
@@ -943,3 +950,49 @@ jobs:
           UPDATE_PACKAGE_RESULT: ${{ needs.update-package-attestation.result }}
         run: >-
           node --input-type=module -e 'process.exitCode = process.env.WORKSPACE_TESTS_RESULT === "success" && process.env.BUILD_RESULT === "success" && process.env.UPDATE_PACKAGE_RESULT === (process.env.UPDATE_PACKAGE_REQUIRED === "true" ? "success" : "skipped") ? 0 : 1'
+
+  windows-release-candidate:
+    name: Windows Release Candidate Preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.release_candidate_version != ''
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install ripgrep for the release tests
+        shell: powershell
+        run: ./scripts/ci-install-ripgrep.ps1 -DestinationName ripgrep-release-candidate
+      - name: Prepare and record the exact candidate tree
+        shell: pwsh
+        env:
+          CANDIDATE_VERSION: ${{ inputs.release_candidate_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -ne 'refs/heads/dev' -or $env:CANDIDATE_VERSION -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Release candidate preflight requires dev and a stable version'
+          }
+          corepack pnpm@10.15.0 install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          corepack pnpm@10.15.0 run set-version $env:CANDIDATE_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          corepack pnpm@10.15.0 test:version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git add --update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -c user.name='lnwjud CI' -c user.email='ci@users.noreply.github.com' commit -m "Verify release candidate $env:CANDIDATE_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -notmatch '^[a-f0-9]{40}$') { throw 'Release candidate tree unavailable' }
+          Write-Host "Candidate tree $tree"
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Candidate tree $tree"
+      - name: Run the full Windows release gate on the disposable runner
+        shell: powershell
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -SkipWindowsPackaging

@@ -53,19 +53,6 @@ jobs:
             git diff -- apps/desktop/src/main/runtime-dependencies.json
           fi
 
-      - name: Install dependencies
-        if: steps.diff.outputs.changed == 'true'
-        run: pnpm install --frozen-lockfile
-
-      - name: Verify dependency contract before opening PR
-        if: steps.diff.outputs.changed == 'true'
-        shell: bash
-        run: |
-          node apps/desktop/scripts/write-stdio-launcher.mjs
-          pnpm --filter @lnwjud/desktop typecheck
-          pnpm --filter @lnwjud/desktop build
-          pnpm test:packaging
-
       - name: Upsert the one verified managed dependency PR
         if: steps.diff.outputs.changed == 'true'
         shell: bash

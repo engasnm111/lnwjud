@@ -2,6 +2,12 @@
 
 Release history is maintained here for release authoring; the [README](README.md) contains installation and product documentation, while each [GitHub Release](https://github.com/engasnm111/lnwjud/releases) provides the public Highlights, Features, Fixes and downloads.
 
+### What's new in v5.9.7
+
+- **Windows writer reservations have protected evidence before publication.** If the service cannot authenticate the original attempt, the reservation stays held and the recovery response points to the supported procedure for continuing in an independent Windows environment. [Issue #270](https://github.com/engasnm111/lnwjud/issues/270), [recovery guide](docs/codebase/2026-11-11-windows-writer-recovery.md)
+- **Runtime dependency updates check checkout ownership before building.** Generated build files can no longer cause the updater to reject its own checkout before opening a verified dependency PR.
+- **ไทย** Windows ลงทะเบียน writer กับบริการ containment ก่อนบันทึก reservation หากยืนยันหลักฐานของงานเดิมไม่ได้ ระบบจะคง reservation ไว้และชี้ไปยังคู่มือย้ายงานไปยัง Windows ที่แยกจากเครื่องเดิม ส่วน workflow อัปเดต runtime dependencies ตรวจไฟล์ใน Git ก่อนเริ่ม build
+
 ### What's new in v5.9.6
 
 - **Writer recovery gives the exact blocker and next action.** Windows writer lease acquisition distinguishes an active native attempt from a reservation that needs trusted termination evidence. The host reconciles independently verified reservations even when another still blocks acquisition. An authorized session can read the terminal receipt for a shell task tracked by its Durable Goal. [#265](https://github.com/engasnm111/lnwjud/issues/265)

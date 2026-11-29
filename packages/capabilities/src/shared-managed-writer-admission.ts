@@ -92,7 +92,8 @@ export class SharedManagedWriterAdmission {
       && (input.kind !== 'contained_process' || !await this.macosNativeAuthority?.available())) {
       return err(appError('CONFLICT', 'macOS process writer requires an enrolled Endpoint Security owner; no reservation was created'));
     }
-    const id = 'managed-writer-' + randomUUID();
+    const windowsContained = this.platform === 'win32' && input.kind === 'contained_process';
+    const id = (windowsContained ? 'managed-writer-v2-' : 'managed-writer-') + randomUUID();
     const digest = createHash('sha256').update(JSON.stringify([id, input.actorClientId, input.actorSessionId, input.workspaceId])).digest('hex');
     const nativeBinding = input.kind === 'contained_process' ? parseNativeAttemptBinding({
       taskId: input.nativeTaskId, reservationId: id, attemptId: randomUUID(), generation: 1,
@@ -115,6 +116,9 @@ export class SharedManagedWriterAdmission {
     if (this.platform === 'darwin' && nativeBinding !== undefined && !await this.macosNativeAuthority?.register(nativeBinding)) {
       return err(appError('CONFLICT', 'macOS native process owner could not register this attempt; no reservation was created'));
     }
+    if (windowsContained && nativeBinding !== undefined && !await this.nativeAuthority?.registerManagedWriter(nativeBinding)) {
+      return err(appError('CONFLICT', 'Windows containment service could not register this writer. Check the matching all-users installation before retrying.'));
+    }
     const reserved = await this.index.reserve({
       taskId: id,
       capacityClass: 'managed_writer',
@@ -128,7 +132,10 @@ export class SharedManagedWriterAdmission {
       ownerWorkspaceId: input.workspaceId,
     });
     if (!reserved.ok) {
-      if (this.platform === 'darwin' && nativeBinding !== undefined) await this.macosNativeAuthority?.abortBeforeLaunch({ binding: nativeBinding });
+      if (nativeBinding !== undefined) {
+        if (windowsContained) await this.nativeAuthority?.abortBeforeLaunch({ binding: nativeBinding });
+        if (this.platform === 'darwin') await this.macosNativeAuthority?.abortBeforeLaunch({ binding: nativeBinding });
+      }
       return reserved;
     }
     const release = async (): Promise<void> => {
@@ -169,7 +176,8 @@ export class SharedManagedWriterAdmission {
       proof = await authority.abortBeforeLaunch({ directory: path.dirname(reservation.nativeReceiptPath), binding });
     }
     if (proof.state === 'termination_unknown' && reservation.reservedAt !== undefined
-      && proof.reason !== 'SERVICE_ENDPOINT_PACKAGE_MISMATCH' && proof.reason !== 'SERVICE_ENDPOINT_NOT_INSTALLED') {
+      && proof.reason !== 'SERVICE_ENDPOINT_PACKAGE_MISMATCH' && proof.reason !== 'SERVICE_ENDPOINT_NOT_INSTALLED'
+      && proof.reason !== 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING' && proof.reason !== 'SERVICE_OWNER_MISMATCH') {
       proof = await authority.recoverAfterReboot({
         directory: path.dirname(reservation.nativeReceiptPath), binding, recordedAt: reservation.reservedAt,
       });
