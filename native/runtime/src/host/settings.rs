@@ -22,6 +22,8 @@ pub(super) use crate::store::parse_flag;
 pub(crate) struct DataControls {
     permission_profile: String,
     unrestricted: bool,
+    allow_ai_delete: bool,
+    destructive_delete_policy: Value,
     stdio_permission_profile: String,
     stdio_strict_roots: bool,
     stdio_allowed_roots: Vec<String>,
@@ -234,26 +236,30 @@ pub(super) fn set_ai_delete_policy(
     enabled: Option<bool>,
     policy: Option<Value>,
 ) -> Result<Value> {
-    let database = store.connection()?;
+    let mut database = store.connection()?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut next = match policy {
         Some(policy) => {
             validate_destructive_policy(&policy)?;
             policy
         }
-        None => stored_destructive_policy(&database)?,
+        None => stored_destructive_policy(&transaction)?,
     };
     if let Some(enabled) = enabled {
         next["approvals"]["delete_file"] = Value::Bool(enabled);
     }
-    write_setting(&database, DESTRUCTIVE_POLICY_SETTING, &next.to_string())?;
+    write_setting(&transaction, DESTRUCTIVE_POLICY_SETTING, &next.to_string())?;
     let delete_file = next["approvals"]["delete_file"].as_bool().unwrap_or(false);
-    write_setting(&database, AI_DELETE_SETTING, &delete_file.to_string())?;
+    write_setting(&transaction, AI_DELETE_SETTING, &delete_file.to_string())?;
+    transaction.commit()?;
     Ok(json!({ "enabled": delete_file, "policy": next }))
 }
 
 pub(super) fn snapshot(store: &Store) -> Result<(Value, DataControls)> {
     let mcp_port = desktop_views::configured_mcp_port(store).unwrap_or_default();
     let database = store.connection()?;
+    let destructive_delete_policy = stored_destructive_policy(&database)?;
+    let allow_ai_delete = destructive_delete_policy["approvals"]["delete_file"] == true;
     Ok((
         read(&database, mcp_port)?,
         DataControls {
@@ -262,6 +268,8 @@ pub(super) fn snapshot(store: &Store) -> Result<(Value, DataControls)> {
                 "balanced",
             ),
             unrestricted: boolean(&database, "unrestricted_mode", false)?,
+            allow_ai_delete,
+            destructive_delete_policy,
             stdio_permission_profile: permission_profile(
                 setting_from(&database, "stdio_permission_profile")?
                     .map(|value| value.trim().to_ascii_lowercase())
@@ -698,6 +706,37 @@ mod policy_tests {
 
     use super::*;
     use crate::profile_ipc::require_stdio_workspace_allowed;
+
+    #[test]
+    fn destructive_preferences_round_trip_without_losing_other_flags() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let mut policy = default_destructive_policy();
+        policy["approvals"]["git_rm"] = json!(true);
+        policy["approvals"]["shell_rmdir"] = json!(true);
+        let saved = set_ai_delete_policy(&store, Some(true), Some(policy.clone()))?;
+        policy["approvals"]["delete_file"] = json!(true);
+        assert_eq!(saved["policy"], policy);
+        assert_eq!(saved["enabled"], true);
+        drop(store);
+        let reopened = Store::open(dir.path())?;
+        let (_, controls) = snapshot(&reopened)?;
+        assert!(controls.allow_ai_delete);
+        assert_eq!(controls.destructive_delete_policy, policy);
+        assert!(set_ai_delete_policy(&reopened, None, Some(json!({}))).is_err());
+        let (_, after_invalid) = snapshot(&reopened)?;
+        assert_eq!(after_invalid.destructive_delete_policy, policy);
+        set_ai_delete_policy(&reopened, Some(false), None)?;
+        policy["approvals"]["delete_file"] = json!(false);
+        let (_, after_toggle) = snapshot(&reopened)?;
+        assert!(!after_toggle.allow_ai_delete);
+        assert_eq!(after_toggle.destructive_delete_policy, policy);
+        assert_eq!(
+            reopened.setting(AI_DELETE_SETTING)?.as_deref(),
+            Some("false")
+        );
+        Ok(())
+    }
 
     #[test]
     fn narrowing_profiles_clears_the_migrated_bypass_flags() -> Result<()> {

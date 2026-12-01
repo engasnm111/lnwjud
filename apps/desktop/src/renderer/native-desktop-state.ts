@@ -2,6 +2,7 @@ import {
   EMPTY_REMOTE_MCP_STATUS,
   EMPTY_TUNNEL_STATUS,
   type DashboardSnapshot,
+  type DestructiveDeletePolicy,
   type InstallActivitySnapshot,
   type InstallOperationKind,
   type McpConnectionStatus,
@@ -54,6 +55,8 @@ export interface NativeDesktopSnapshot {
   readonly userSettings: UserSettings;
   readonly permissionProfile?: PermissionProfileName;
   readonly unrestricted?: boolean;
+  readonly allowAiDelete?: boolean;
+  readonly destructiveDeletePolicy?: DestructiveDeletePolicy;
   readonly stdioPermissionProfile?: PermissionProfileName;
   readonly stdioStrictRoots?: boolean;
   readonly stdioAllowedRoots?: readonly string[];
@@ -147,8 +150,8 @@ export function nativeDashboard(snapshot: NativeDesktopSnapshot): DashboardSnaps
     mode: 'WORK',
     locale: snapshot.locale,
     unrestricted: snapshot.unrestricted === true,
-    allowAiDelete: false,
-    destructiveDeletePolicy: {
+    allowAiDelete: snapshot.destructiveDeletePolicy?.approvals.delete_file ?? false,
+    destructiveDeletePolicy: snapshot.destructiveDeletePolicy ?? {
       protectCriticalFiles: true,
       recoverableDelete: true,
       approvals: {

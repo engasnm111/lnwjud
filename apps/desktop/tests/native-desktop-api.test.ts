@@ -121,6 +121,23 @@ describe('the original renderer on the Rust desktop host', () => {
     })]);
   });
 
+  it('projects saved destructive preferences instead of resetting the settings controls', async () => {
+    const initial = nativeDashboard(snapshot).destructiveDeletePolicy;
+    const policy = { ...initial, approvals: { ...initial.approvals, delete_file: true, git_rm: true, shell_rmdir: true } };
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') return { ...snapshot, allowAiDelete: true, destructiveDeletePolicy: policy };
+      if (command === 'getActivitySummary') return { auditEventCount: 0, recentAuditEvents: [], workLog: [], inFlight: [], workLogSessions: [] };
+      if (command === 'listBackups') return [];
+      if (command === 'listProcesses') return [];
+      throw new Error('Optional fixture command unavailable');
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then(value => value as T));
+    const current = await api.getDashboard();
+    expect(current.allowAiDelete).toBe(true);
+    expect(current.destructiveDeletePolicy).toEqual(policy);
+    expect(nativeDashboard(snapshot).destructiveDeletePolicy).toEqual(initial);
+  });
+
   it('keeps the selected tunnel version separate from a staged update', () => {
     const current = nativeDashboard({
       ...snapshot,

@@ -70,17 +70,14 @@ impl ManagedProcesses {
         } else {
             project_dev_command(&root)?
         };
-        let mut command = if cfg!(windows) {
+        let mut command = if cfg!(windows) && !fixture {
+            // npm/yarn/corepack are fixed package-manager commands that may
+            // resolve to .cmd shims on Windows. No user-provided shell syntax
+            // is interpolated here. The fixture is an actual executable path
+            // and must instead use normal executable/argument handling.
             let mut command = Command::new("cmd.exe");
-            command.args(["/D", "/S", "/C"]);
-            command.arg(format!(
-                "{} {}",
-                executable,
-                args.iter()
-                    .map(|argument| quote_windows(argument))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ));
+            command.args(["/D", "/S", "/C", &executable]);
+            command.args(&args);
             command
         } else {
             let mut command = Command::new(&executable);
@@ -355,8 +352,4 @@ fn project_dev_command(root: &Path) -> Result<(String, Vec<String>)> {
         ("npm", vec!["run".to_owned(), "dev".to_owned()])
     };
     Ok((command.0.to_owned(), command.1))
-}
-
-fn quote_windows(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\\\""))
 }

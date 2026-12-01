@@ -171,6 +171,7 @@ jobs:
           node scripts/verify-native-dev-tools.mjs "$runtime" "$LNWJUD_CANDIDATE_EVIDENCE/dev-tools.json"
           node scripts/verify-native-read-contract.mjs --runtime "$runtime" --output "$LNWJUD_CANDIDATE_EVIDENCE/read-contract.json"
           node scripts/verify-native-evidence.mjs "$LNWJUD_CANDIDATE_EVIDENCE" "$runtime"
+          LNWJUD_NATIVE_RUNTIME_TEST_EXE="$runtime" pnpm exec vitest run apps/desktop/tests/native-desktop-runtime.test.ts
           node scripts/verify-native-legacy-profiles.mjs "$runtime" v5.0.0 v5.9.0 v5.9.7
           pnpm exec vitest run tests/packaging/native-desktop-package.test.ts
 

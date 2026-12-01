@@ -10,6 +10,7 @@ import { isTunnelRunning, tunnelControlAvailability } from '../onboarding/guided
 import { EmptyState, PageHeading, SettingsCardHeading, StatusMessage , ActionButton, FormInput, FormTextarea } from '../ui/UiPrimitives.js';
 import { SettingsSelect as FormSelect } from '../ui/SettingsSelect.js';
 import { confirmAction } from '../../confirm-action.js';
+import { nativeWindow } from '../../native-desktop-api.js';
 import { SettingSwitch } from './SettingSwitch.js';
 import { UserConfigPanel, type UserConfigSection } from './UserConfigPanel.js';
 
@@ -63,6 +64,7 @@ const RECOVERY_PAGE_SIZE = 40;
 export function SettingsPage(props: SettingsPageProps): ReactElement {
   const t = createTranslator(props.locale);
   const hostPlatform = props.dashboard.hostPlatform;
+  const nativeDestructivePreferences = nativeWindow() !== undefined;
   const hostArch = props.dashboard.hostArch;
   const secureStorageLabel = hostPlatform === 'darwin' ? t('storage.macosKeychain') : hostPlatform === 'linux' ? t('storage.systemKeyring') : t('storage.windowsDpapi');
   const guidedTunnelRunning = isTunnelRunning(props.dashboard.tunnel);
@@ -588,7 +590,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   subtitle={t('settingsPage.destructiveSubtitle')}
                   badge={`${Object.values(props.dashboard.destructiveDeletePolicy.approvals).filter(Boolean).length}/9`}
                 />
-                <StatusMessage tone="warning" role="note" prefix="⚠️ ">{t('settingsPage.destructiveBypassNotice')}</StatusMessage>
+                <StatusMessage tone="warning" role="note" prefix="⚠️ ">{t(nativeDestructivePreferences ? 'settingsPage.nativeDestructivePreferencesNotice' : 'settingsPage.destructiveBypassNotice')}</StatusMessage>
                 <div className="setting-grid two-col align-center">
                   <SettingSwitch checked disabled label={t('settingsPage.criticalFilesLabel')} description={t('settingsPage.criticalFilesDesc')} onChange={() => undefined} />
                   <SettingSwitch checked disabled label={t('settingsPage.recoveryTrashLabel')} description={t('settingsPage.recoveryTrashDesc')} onChange={() => undefined} />
