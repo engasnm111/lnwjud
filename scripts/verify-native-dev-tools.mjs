@@ -10,8 +10,10 @@ import process from 'node:process';
 import console from 'node:console';
 import { URL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { beginEvidence, finishEvidence } from './verify-native-evidence.mjs';
 
 const runtime = resolve(process.argv[2] ?? `native/runtime/target/release/lnwjud-runtime${process.platform === 'win32' ? '.exe' : ''}`);
+const evidence = await beginEvidence(runtime, process.argv[3]);
 const root = await mkdtemp(join(tmpdir(),'lnwjud-dev-contract-'));
 const workspace = join(root,'workspace');
 const profile = join(root,'profile');
@@ -126,9 +128,12 @@ try {
   } finally { db.close(); }
   console.log('Native development tool functional coverage:',[...passed].sort().join(', '));
   assert.equal(passed.size,11);
+  // The schema/permission assertion above is independent of the 11 dev actions.
+  passed.add('tool_schema_list');
 } finally {
   if(processId&&call)await call('process_stop',{processId}).catch(()=>{});
   if(child&&child.exitCode===null){const exited=once(child,'exit');child.stdin.end();await Promise.race([exited,delay(1500)]);if(child.exitCode===null)child.kill();}
   globalThis.clearTimeout(timeout);
   await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});
 }
+await finishEvidence(evidence, 'native developer tool fixtures', passed);

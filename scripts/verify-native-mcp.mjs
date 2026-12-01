@@ -10,9 +10,13 @@ import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import { beginEvidence, finishEvidence } from './verify-native-evidence.mjs';
 
 const { fetch } = globalThis;
 const binary = resolve(process.argv[2] ?? `native/runtime/target/debug/lnwjud-runtime${process.platform === 'win32' ? '.exe' : ''}`);
+const evidence = await beginEvidence(binary, process.argv[3]);
+const probed = new Set();
+const observeTools = (...names) => names.forEach(name => probed.add(name));
 const legacy = '2025-11-25';
 const modern = '2026-07-28';
 const clientInfo = { name: 'lnwjud-native-contract', version: '1.0.0' };
@@ -127,6 +131,7 @@ try {
           const restored = await call('restore_checkpoint', { ...restore, approvalId: restoreApproval });
           assert.notEqual(restored.checkpointId, edited.checkpointId);
           assert.equal(await readFile(join(workspace, 'approved.md'), 'utf8'), args.content);
+          observeTools('write_file', 'edit_file', 'list_checkpoints', 'restore_checkpoint');
           if (verifyWindowsEngineering) {
             await verifyContainedJob(send, desktopProfile, workspace, project.id);
           }
@@ -162,6 +167,7 @@ try {
   assert.equal(dirname(await realpath(folder)), tempRoot);
   await rm(folder, { recursive: true, force: true });
 }
+await finishEvidence(evidence, 'native MCP transport and mutation fixtures', probed);
 
 async function withHost(args, verify) {
   const child = spawn(binary, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -320,6 +326,7 @@ async function verifySchedulePreparation(profile, workspace) {
       observedAt: new Date().toISOString(),
     } });
     assert.equal(cancelled.status, 'cancelled');
+    observeTools('prepare_scheduled_continuation', 'claim_scheduled_continuation', 'record_scheduled_continuation_receipt', 'cancel_scheduled_continuation');
     console.log('Native hourly task preparation is opt-in and idempotent, with exact creation and cleanup receipts.');
   });
 }
@@ -657,6 +664,14 @@ async function verifyTools(request) {
     arguments: { workspaceId: workspace.id, files },
   });
   assert.equal(strict.isError, true);
+  const complete = await request('tools/call', {
+    name: 'read_files',
+    arguments: { workspaceId: workspace.id, files: [{path:'fixture.txt',endLine:1},{path:'tracked.md'}] },
+  });
+  assert.equal(complete.isError, false);
+  assert.equal(complete.structuredContent.files.length, 2);
+  assert.equal(complete.structuredContent.files[0].content, 'ข้อความทดสอบ\r\n');
+  assert.match(complete.structuredContent.files[1].content, /updated content/);
 
   const observe = (name, arguments_ = {}) =>
     request('tools/call', { name, arguments: arguments_ }).then((result) => {
@@ -689,6 +704,10 @@ async function verifyTools(request) {
   assert.match(next.content, /^second line/);
 
   await verifyGoal(request, workspace.id);
+  observeTools('workspace_list', 'read_file', 'search_files', 'search_text', 'workspace_tree',
+    'git_status', 'git_diff', 'git_log', 'engineering_prepare_task', 'read_files',
+    'tool_search', 'tool_describe', 'permission_check', 'permission_profile', 'live_logs_query',
+    'read_file_page', 'read_file_page_continue');
 }
 
 async function verifyGoal(request, workspaceId) {
@@ -754,6 +773,7 @@ async function verifyGoal(request, workspaceId) {
   assert.equal(finished.status, 'completed');
   assert.equal(persisted.revision, 3);
   assert.equal(persisted.terminalSummary, 'Done');
+  observeTools('run_goal', 'checkpoint_goal', 'finish_goal', 'update_goal_acceptance', 'get_goal');
 }
 
 function unwrap(response) {

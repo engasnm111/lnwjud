@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Exercise the actual native candidate packages on their owning OS. Never
+# publish these files or treat the receipt as full release parity.
+set -euo pipefail
+if [ "$#" -ne 3 ]; then
+    printf '%s\n' 'Usage: verify-native-unix-package.sh <runtime> <desktop> <evidence directory>' >&2
+    exit 2
+fi
+project=$(cd "$(dirname "$0")/.." && pwd -P)
+runtime=$(cd "$(dirname "$1")" && printf '%s/%s' "$(pwd -P)" "$(basename "$1")")
+desktop=$(cd "$(dirname "$2")" && printf '%s/%s' "$(pwd -P)" "$(basename "$2")")
+mkdir -p "$3"
+evidence=$(cd "$3" && pwd -P)
+version=$(node -p 'require(process.argv[1]).version' "$project/package.json")
+case "$(uname -m)" in
+    x86_64) arch=x64; debarch=amd64 ;;
+    arm64|aarch64) arch=arm64; debarch=arm64 ;;
+    *) printf '%s\n' 'Unsupported fixture architecture.' >&2; exit 1 ;;
+esac
+work=$(mktemp -d)
+mounted=false
+cleanup() {
+    if "$mounted"; then
+        hdiutil detach "$work/mount" || return 1
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+mkdir "$work/packages" "$work/extracted"
+bash "$project/scripts/build-native-unix-package.sh" --fixture "$runtime" "$desktop" "$work/packages"
+base="lnwjud-$version-$arch-candidate"
+case "$(uname -s)" in
+    Linux)
+        (cd "$work/packages" && sha256sum -c SHA256SUMS)
+        package="$work/packages/$base.deb"
+        test "$(dpkg-deb -f "$package" Package)" = lnwjud
+        test "$(dpkg-deb -f "$package" Version)" = "$version"
+        test "$(dpkg-deb -f "$package" Architecture)" = "$debarch"
+        dpkg-deb -x "$package" "$work/extracted"
+        install="$work/extracted/opt/lnwjud"
+        cmp "$runtime" "$install/lnwjud-runtime"
+        cmp "$desktop" "$install/lnwjud"
+        test "$(readlink "$work/extracted/usr/bin/lnwjud")" = /opt/lnwjud/lnwjud
+        test "$(readlink "$work/extracted/usr/bin/lnwjud-runtime")" = /opt/lnwjud/lnwjud-runtime
+        test "$(readlink "$work/extracted/usr/bin/lnwjud-mcp-stdio")" = /opt/lnwjud/lnwjud-mcp-stdio
+        test "$("$install/lnwjud-mcp-stdio" --version)" = "lnwjud-runtime $version"
+        test -s "$work/extracted/usr/share/doc/lnwjud/LICENSE-lnwjud.txt"
+        dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
+            --desktop "$install/lnwjud" --runtime "$install/lnwjud-runtime" \
+            --output "$evidence/packaged-desktop.json"
+        ;;
+    Darwin)
+        (cd "$work/packages" && shasum -a 256 -c SHA256SUMS)
+        ditto -x -k "$work/packages/$base.zip" "$work/extracted"
+        app="$work/extracted/lnwjud.app"
+        test -d "$app/Contents/MacOS"
+        plutil -lint "$app/Contents/Info.plist"
+        test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+        codesign --verify --deep --strict "$app"
+        test "$("$app/Contents/Resources/lnwjud-mcp-stdio" --version)" = "lnwjud-runtime $version"
+        test -s "$app/Contents/Resources/LICENSE-lnwjud.txt"
+        mkdir "$work/mount"
+        hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" "$work/packages/$base.dmg"
+        mounted=true
+        mountedApp="$work/mount/lnwjud.app"
+        codesign --verify --deep --strict "$mountedApp"
+        cmp "$app/Contents/Info.plist" "$mountedApp/Contents/Info.plist"
+        cmp "$app/Contents/MacOS/lnwjud" "$mountedApp/Contents/MacOS/lnwjud"
+        cmp "$app/Contents/MacOS/lnwjud-runtime" "$mountedApp/Contents/MacOS/lnwjud-runtime"
+        hdiutil detach "$work/mount"
+        mounted=false
+        # Signing may change the executable byte hashes. Probe the signed
+        # executable from the archive, not the pre-signing input binaries.
+        node "$project/scripts/verify-native-desktop-candidate.mjs" \
+            --desktop "$app/Contents/MacOS/lnwjud" --runtime "$app/Contents/MacOS/lnwjud-runtime" \
+            --output "$evidence/packaged-desktop.json"
+        ;;
+    *) printf '%s\n' 'Unix package exercise requires Linux or macOS.' >&2; exit 1 ;;
+esac
+# Reuse the actual startup receipt and bind each candidate package to its hash.
+# On Linux the exercise covers the DEB; AppImage needs a separate verified tool/runtime.
+node --input-type=module - "$work/packages" "$evidence" <<'EOF'
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {createReadStream} from 'node:fs';
+import {readFile,readdir,stat,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import process from 'node:process';
+const [packages,evidence]=process.argv.slice(2);
+const launch=JSON.parse(await readFile(join(evidence,'packaged-desktop.json'),'utf8'));
+assert.equal(launch.rendererStarted,true);
+assert.equal(launch.releaseParityVerified,false);
+const names=(await readdir(packages)).filter(name=>/-candidate\.(deb|dmg|zip)$/.test(name)).sort();
+assert.equal(names.length,process.platform==='darwin'?2:1);
+const artifacts=[];
+for(const name of names){
+ const path=join(packages,name);
+ const hash=createHash('sha256');
+ for await(const chunk of createReadStream(path)) hash.update(chunk);
+ artifacts.push({name,bytes:(await stat(path)).size,sha256:hash.digest('hex')});
+}
+await writeFile(join(evidence,'unix-package.json'),JSON.stringify({
+ schemaVersion:1,mode:'native-package-fixture',releaseParity:false,
+ sourceCommit:launch.sourceCommit,sourceDirty:launch.sourceDirty,platform:launch.platform,architecture:launch.architecture,
+ artifacts,packagedBuild:launch.build,rendererStarted:true,
+ checks:process.platform==='darwin'?['archive-launch','dmg-bundle','ad-hoc-signature','stdio-launcher']:['deb-layout','extracted-launch','binary-digests','stdio-launcher'],
+ notCovered:process.platform==='darwin'?['notarization','real-upgrade','public-updater']:['AppImage','system-install','real-upgrade','public-updater'],
+},null,2)+'\n',{flag:'wx'});
+EOF

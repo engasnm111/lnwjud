@@ -12,6 +12,8 @@ The published release is v5.9.7. The v6 source includes the original React rende
 
 The Native Rust Candidate workflow checks Windows x64, macOS x64 and arm64, and Linux x64 and arm64. It builds the Rust binaries, runs the native contract and 5.x migration tests, and records the original React first launch for the checked-out commit. The evidence artifact records candidate startup and hashes. The publication workflow uses its own exact-commit package and provenance gates. [Native candidate workflow](../../.github/workflows/native-rust-candidate.yml)
 
+The candidate workflow also runs the three isolated native MCP suites and requires their digest-bound union to cover every default catalog tool. `mcp-coverage.json` records exactly which behavioral fixture covered each name, matching the source commit, target, version and runtime SHA-256. This baseline does not certify all input combinations, legacy feature equivalence, live scheduled tasks, or full renderer parity. Unix candidates exercise extracted DEB packages and macOS ZIP/DMG bundle layout, launch, launcher and ad-hoc signature; all fixture package filenames have a `-candidate` suffix and the reports explicitly retain `releaseParity: false`. AppImage, system installation/upgrade, notarization and production publication are separate checks.
+
 For this cutover, give the user the completed local installer and SHA-256 after local acceptance. Wait for the user's installed test result before pushing `dev`, opening the release pull request, tagging, publishing, or updating GitHub About. [Windows packaging](PACKAGING_WINDOWS.md)
 
 The release is built once on the host that owns each target. Windows, macOS,

@@ -2,6 +2,15 @@
 set -euo pipefail
 
 project=$(cd "$(dirname "$0")/.." && pwd -P)
+# A candidate is for the isolated package exercise only. It never receives
+# production filenames and does not weaken the default release parity gate.
+candidate=false
+suffix=
+if [ "$#" -eq 4 ] && [ "$1" = --fixture ]; then
+    candidate=true
+    suffix=-candidate
+    set -- "$2" "$3" "" "$4"
+fi
 if [ "$#" -eq 3 ] && [ "$1" = --build ]; then
     if [ ! -f "$2" ]; then
         printf '%s\n' 'Supply release parity evidence for the native desktop and runtime binaries.' >&2
@@ -30,7 +39,8 @@ if [ "$#" -eq 3 ] && [ "$1" = --build ]; then
 fi
 if [ "$#" -ne 4 ]; then
     printf '%s\n' 'Usage: build-native-unix-package.sh --build <parity evidence> <output directory>' \
-        '   or: build-native-unix-package.sh <runtime> <desktop> <parity evidence> <output directory>' >&2
+        '   or: build-native-unix-package.sh <runtime> <desktop> <parity evidence> <output directory>' \
+        '   or: build-native-unix-package.sh --fixture <runtime> <desktop> <output directory>' >&2
     exit 2
 fi
 
@@ -53,7 +63,12 @@ host_arch=$(uname -m)
 if [ "$host_arch" = arm64 ]; then host_arch=aarch64; fi
 target_arch=$host_arch
 version_command=("$runtime")
-build_info_args=(--desktop "$desktop" --runtime "$runtime" --evidence "$3")
+build_info_args=(--desktop "$desktop" --runtime "$runtime")
+if "$candidate"; then
+    build_info_args+=(--fixture)
+else
+    build_info_args+=(--evidence "$3")
+fi
 if [ "$platform" = Linux ]; then
     target_arch=$(architecture_of_elf "$runtime")
     if [ "$(architecture_of_elf "$desktop")" != "$target_arch" ]; then
@@ -86,6 +101,10 @@ fi
 build_info=$(node "$project/scripts/verify-native-desktop-package.mjs" "${build_info_args[@]}")
 mkdir -p "$4"
 output=$(cd "$4" && pwd -P)
+if "$candidate" && [ -n "$(ls -A "$output")" ]; then
+    printf '%s\n' 'Candidate output directory must be empty.' >&2
+    exit 1
+fi
 
 case "$target_arch" in
     x86_64) architecture=x64; deb_architecture=amd64 ;;
@@ -147,8 +166,8 @@ Icon=lnwjud
 Categories=Development;
 Terminal=false
 EOF
-        dpkg-deb --root-owner-group --build "$package" "$output/lnwjud-$version-$architecture.deb"
-        (cd "$output" && sha256sum "lnwjud-$version-$architecture.deb" > SHA256SUMS)
+        dpkg-deb --root-owner-group --build "$package" "$output/lnwjud-$version-$architecture$suffix.deb"
+        (cd "$output" && sha256sum "lnwjud-$version-$architecture$suffix.deb" > SHA256SUMS)
         if [ -n "${LNWJUD_APPIMAGETOOL:-}" ] || [ -n "${LNWJUD_APPIMAGE_RUNTIME:-}" ]; then
             : "${LNWJUD_APPIMAGETOOL:?Choose the verified appimagetool executable}"
             : "${LNWJUD_APPIMAGE_RUNTIME:?Choose the verified AppImage runtime for this architecture}"
@@ -176,14 +195,16 @@ fi
 exec "$directory/usr/bin/lnwjud" "$@"
 EOF
             chmod 0755 "$appdir/AppRun"
-            package_name="lnwjud-$version-$architecture.AppImage"
+            package_name="lnwjud-$version-$architecture$suffix.AppImage"
             ARCH="$target_arch" APPIMAGE_EXTRACT_AND_RUN=1 "$LNWJUD_APPIMAGETOOL" \
                 --runtime-file "$LNWJUD_APPIMAGE_RUNTIME" "$appdir" "$output/$package_name"
             (cd "$output" && sha256sum "$package_name" >> SHA256SUMS)
         fi
         ;;
     Darwin)
-        bundle="$work/lnwjud.app/Contents"
+        # DMG must contain the app bundle as a directory, not its bare Contents.
+        app="$work/dmg-root/lnwjud.app"
+        bundle="$app/Contents"
         mkdir -p "$bundle/MacOS" "$bundle/Resources"
         install -m 0755 "$runtime" "$bundle/MacOS/lnwjud-runtime"
         install -m 0755 "$desktop" "$bundle/MacOS/lnwjud"
@@ -205,10 +226,10 @@ EOF
 EOF
         plutil -lint "$bundle/Info.plist"
         codesign --force --sign - "$bundle/MacOS/lnwjud-runtime"
-        codesign --force --sign - "$work/lnwjud.app"
-        codesign --verify --deep --strict "$work/lnwjud.app"
-        ditto -c -k --keepParent "$work/lnwjud.app" "$output/lnwjud-$version-$architecture.zip"
-        hdiutil create -srcfolder "$work/lnwjud.app" -volname lnwjud -format UDZO "$output/lnwjud-$version-$architecture.dmg"
-        (cd "$output" && shasum -a 256 "lnwjud-$version-$architecture.zip" "lnwjud-$version-$architecture.dmg" > SHA256SUMS)
+        codesign --force --sign - "$app"
+        codesign --verify --deep --strict "$app"
+        ditto -c -k --keepParent "$app" "$output/lnwjud-$version-$architecture$suffix.zip"
+        hdiutil create -srcfolder "$work/dmg-root" -volname lnwjud -format UDZO "$output/lnwjud-$version-$architecture$suffix.dmg"
+        (cd "$output" && shasum -a 256 "lnwjud-$version-$architecture$suffix.zip" "lnwjud-$version-$architecture$suffix.dmg" > SHA256SUMS)
         ;;
 esac

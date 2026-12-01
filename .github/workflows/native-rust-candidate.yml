@@ -10,6 +10,7 @@ on:
       - 'packages/ipc-contracts/**'
       - 'packages/shared/**'
       - 'scripts/verify-native-*'
+      - 'scripts/build-native-unix-package.sh'
       - 'scripts/build-windows-containment-helper.ps1'
       - 'docs/architecture/TOOL_CONTRACT.md'
       - 'config/**'
@@ -24,6 +25,7 @@ on:
       - 'packages/ipc-contracts/**'
       - 'packages/shared/**'
       - 'scripts/verify-native-*'
+      - 'scripts/build-native-unix-package.sh'
       - 'scripts/build-windows-containment-helper.ps1'
       - 'docs/architecture/TOOL_CONTRACT.md'
       - 'config/**'
@@ -164,8 +166,11 @@ jobs:
         run: |
           runtime="$CARGO_TARGET_DIR/release/lnwjud-runtime"
           if [[ "$RUNNER_OS" == Windows ]]; then runtime="$runtime.exe"; fi
-          node scripts/verify-native-mcp.mjs "$runtime"
-          node scripts/verify-native-dev-tools.mjs "$runtime"
+          mkdir -p "$LNWJUD_CANDIDATE_EVIDENCE"
+          LNWJUD_VERIFY_NATIVE_SCHEDULED_PREPARE=1 node scripts/verify-native-mcp.mjs "$runtime" "$LNWJUD_CANDIDATE_EVIDENCE/mcp-contract.json"
+          node scripts/verify-native-dev-tools.mjs "$runtime" "$LNWJUD_CANDIDATE_EVIDENCE/dev-tools.json"
+          node scripts/verify-native-read-contract.mjs --runtime "$runtime" --output "$LNWJUD_CANDIDATE_EVIDENCE/read-contract.json"
+          node scripts/verify-native-evidence.mjs "$LNWJUD_CANDIDATE_EVIDENCE" "$runtime"
           node scripts/verify-native-legacy-profiles.mjs "$runtime" v5.0.0 v5.9.0 v5.9.7
           pnpm exec vitest run tests/packaging/native-desktop-package.test.ts
 
@@ -209,11 +214,17 @@ jobs:
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ExerciseDesktop -ExerciseRunningGuard
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -FlatLegacy -ExerciseDesktop
 
+      - name: Exercise the native Unix package layout and renderer
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash scripts/verify-native-unix-package.sh "$CARGO_TARGET_DIR/release/lnwjud-runtime" "$CARGO_TARGET_DIR/release/lnwjud" "$LNWJUD_CANDIDATE_EVIDENCE"
+
       - name: Upload candidate verification evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: native-rust-candidate-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
-          path: .local-artifacts/native-ci-evidence/candidate.json
+          path: .local-artifacts/native-ci-evidence/*.json
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 7
