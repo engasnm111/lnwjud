@@ -428,6 +428,151 @@ fn get_job(
     }))
 }
 
+/// Bounded read-only observation of durable native jobs. This runs in the
+/// profile owner, not an MCP request. Missing or uncertain service proof never
+/// clears a workspace's active-job fence, and no work is replayed or cancelled.
+pub(crate) async fn reconcile_terminal_jobs(store: &Store, after: &str) -> Result<String> {
+    let ids = {
+        let database = store.connection()?;
+        let mut statement = database.prepare(
+            "SELECT id, workspace_id, owner_client, goal_id FROM native_engineering_jobs
+             WHERE provider = ?1 AND state IN ('submitting', 'running', 'unknown')
+             AND id > ?2 ORDER BY id LIMIT 4",
+        )?;
+        statement
+            .query_map(params![PROVIDER, after], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if ids.is_empty() {
+        return Ok(String::new());
+    }
+    let authority = Authority::open()?;
+    for (id, workspace, actor, goal) in &ids {
+        let Some(job) = load_job(store, workspace, actor, goal, id)? else {
+            continue;
+        };
+        if job.terminal() {
+            continue;
+        }
+        let Ok(observation) = authority.inspect(&job.binding).await else {
+            continue;
+        };
+        let output_digest = if matches!(
+            observation,
+            Observation::Terminal {
+                completed: true,
+                exit_code: 0
+            }
+        ) {
+            // The service may still be finalizing output or temporarily fail.
+            // Do not downgrade a successful job or clear its fence yet.
+            match authority.output(&job.binding, MAX_OUTPUT as usize).await {
+                Ok(output) => {
+                    let mut digest = Sha256::new();
+                    digest.update((output.stdout.len() as u64).to_le_bytes());
+                    digest.update(&output.stdout);
+                    digest.update(&output.stderr);
+                    Some(hex::encode(digest.finalize()))
+                }
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
+        if let Some((state, exit_code)) =
+            maintenance_terminal(&observation, output_digest.is_some())
+        {
+            let database = store.connection()?;
+            database.execute(
+                "UPDATE native_engineering_jobs SET state = ?2, exit_code = ?3, output_digest = ?4,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = ?1 AND binding_json = ?5 AND state IN ('submitting', 'running', 'unknown')",
+                params![id, state, exit_code, output_digest, encode(&job.binding)?],
+            )?;
+        }
+    }
+    Ok(if ids.len() == 4 {
+        ids.last().unwrap().0.clone()
+    } else {
+        String::new()
+    })
+}
+
+fn maintenance_terminal(
+    observation: &Observation,
+    output_verified: bool,
+) -> Option<(&'static str, Option<i32>)> {
+    match observation {
+        Observation::NotStarted => Some(("not_started", None)),
+        Observation::Terminal {
+            completed: true,
+            exit_code: 0,
+        } if output_verified => Some(("completed", Some(0))),
+        Observation::Terminal {
+            completed: true,
+            exit_code: 0,
+        } => None,
+        Observation::Terminal { exit_code, .. } => Some(("failed", Some(*exit_code))),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_job_requires_authenticated_terminal_and_success_output() {
+        assert_eq!(maintenance_terminal(&Observation::Prepared, false), None);
+        assert_eq!(
+            maintenance_terminal(&Observation::Running { pid: 42 }, false),
+            None
+        );
+        assert_eq!(maintenance_terminal(&Observation::Unknown, false), None);
+        assert_eq!(
+            maintenance_terminal(
+                &Observation::Terminal {
+                    completed: false,
+                    exit_code: 1
+                },
+                false
+            ),
+            Some(("failed", Some(1)))
+        );
+        assert_eq!(
+            maintenance_terminal(
+                &Observation::Terminal {
+                    completed: true,
+                    exit_code: 0
+                },
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            maintenance_terminal(
+                &Observation::Terminal {
+                    completed: true,
+                    exit_code: 0
+                },
+                true
+            ),
+            Some(("completed", Some(0)))
+        );
+        assert_eq!(
+            maintenance_terminal(&Observation::NotStarted, false),
+            Some(("not_started", None))
+        );
+    }
+}
+
 async fn observe_existing(store: &Store, job: Job, cancel: bool) -> Result<Value> {
     if job.terminal() {
         return Ok(job.summary());

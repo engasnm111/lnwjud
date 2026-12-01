@@ -107,6 +107,8 @@ pub(crate) struct Broker {
     receipt: PathBuf,
     task: JoinHandle<()>,
     maintenance: JoinHandle<()>,
+    #[cfg(windows)]
+    job_maintenance: JoinHandle<()>,
     desktop: Arc<DesktopControl>,
 }
 
@@ -148,6 +150,8 @@ impl Broker {
             desktop: Arc::new(DesktopControl::new(profile)),
         };
         let desktop = state.desktop.clone();
+        #[cfg(windows)]
+        let job_store = state.store.clone();
         let mut app = Router::new()
             .route("/open", post(open_session))
             .route("/invoke", post(invoke))
@@ -183,10 +187,31 @@ impl Broker {
                 }
             })
         };
+        #[cfg(windows)]
+        let job_maintenance = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut cursor = String::new();
+            loop {
+                interval.tick().await;
+                if *job_store.update_shutdown.borrow() {
+                    break;
+                }
+                // Observe independently of the desktop request lock and MCP session.
+                // Failed service queries retain the existing durable job fence.
+                if let Ok(next) =
+                    crate::windows_jobs::reconcile_terminal_jobs(&job_store, &cursor).await
+                {
+                    cursor = next;
+                }
+            }
+        });
         Ok(Self {
             receipt,
             task,
             maintenance,
+            #[cfg(windows)]
+            job_maintenance,
             desktop,
         })
     }
@@ -195,6 +220,11 @@ impl Broker {
         let _drained = self.desktop.wait_for_detach().await;
         self.maintenance.abort();
         let _ = (&mut self.maintenance).await;
+        #[cfg(windows)]
+        {
+            self.job_maintenance.abort();
+            let _ = (&mut self.job_maintenance).await;
+        }
         let updating = self.desktop.host.lock().await.app_update_pending();
         if !updating {
             self.task.abort();
@@ -221,6 +251,8 @@ impl Broker {
 impl Drop for Broker {
     fn drop(&mut self) {
         self.maintenance.abort();
+        #[cfg(windows)]
+        self.job_maintenance.abort();
         self.task.abort();
         let _ = fs::remove_file(&self.receipt);
     }
