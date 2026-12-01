@@ -71,8 +71,14 @@ export function workspaceTools(context: McpToolContext): McpToolDefinition[] {
       description: 'Release an owned workspace writer lease only when no fenced invocation is active.',
       permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: false },
       inputSchema: workspaceWriterLeaseProofActionSchema,
-      handler: async (input) => context.services.workspaceWriterLease === undefined ? missingService()
-        : context.services.workspaceWriterLease.release(input.workspaceId, context.actor.clientId, context.actor.sessionId ?? context.actor.clientId, input.writerLease),
+      handler: async (input) => {
+        if (context.services.workspaceWriterLease === undefined) return missingService();
+        const result = await context.services.workspaceWriterLease.release(
+          input.workspaceId, context.actor.clientId, context.actor.sessionId ?? context.actor.clientId, input.writerLease,
+        );
+        if (!result.ok) return result;
+        return ok({ workspaceId: input.workspaceId, released: true, generation: input.writerLease.generation });
+      },
     }),
     defineTool({
       name: 'workspace_register',

@@ -2402,6 +2402,9 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     },
   };
 
+  const stopTerminalReconciliation = writerAdmission.startTerminalReconciliation(() => {
+    console.warn('Native writer terminal reconciliation failed; retained reservations will be retried');
+  });
   const closeRuntime = createRetryableShutdown(async (): Promise<void> => {
     // The tunnel shutdown is the one step allowed to defer quitting. Run it
     // before tearing down unrelated runtime services so a failed verification
@@ -2423,6 +2426,7 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     }
     logHub.stop();
     await mcpLifecycle.close();
+    await stopTerminalReconciliation();
     debugSessions.close();
     await extensionsService.close().catch(() => undefined);
     await workspaceIndex.close().catch(() => undefined);

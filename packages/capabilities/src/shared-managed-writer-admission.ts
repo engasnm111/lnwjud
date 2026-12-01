@@ -23,6 +23,30 @@ export interface ManagedWriterAdmissionLease {
  */
 export class SharedManagedWriterAdmission {
   private readonly index: DurableShellTaskIndex;
+  private reconciliationCursor = '';
+  private reconciliationPending: Promise<void> | undefined;
+
+  /** One bounded pass; concurrent ticks share the same observation. */
+  reconcileTerminalReservations(): Promise<void> {
+    if (this.reconciliationPending) return this.reconciliationPending;
+    this.reconciliationPending = this.index.reconcileNativeReservations(this.reconciliationCursor)
+      .then(cursor => { this.reconciliationCursor = cursor; })
+      .finally(() => { this.reconciliationPending = undefined; });
+    return this.reconciliationPending;
+  }
+
+  /** Owned by the host lifecycle, not by an individual MCP session. */
+  startTerminalReconciliation(onFailure: () => void): () => Promise<void> {
+    if (this.platform !== 'win32' && this.platform !== 'darwin') return async (): Promise<void> => {};
+    const tick = (): void => { void this.reconcileTerminalReservations().catch(onFailure); };
+    const timer = setInterval(tick, 15_000);
+    timer.unref();
+    tick();
+    return async (): Promise<void> => {
+      clearInterval(timer);
+      await this.reconciliationPending?.catch(onFailure);
+    };
+  }
 
   constructor(taskDirectory: string, private readonly nativeAuthority?: WindowsNativeAuthority, private readonly platform: NodeJS.Platform = process.platform,
     private readonly macosNativeAuthority?: import('@lnwjud/process').MacosNativeAuthority,
@@ -34,6 +58,7 @@ export class SharedManagedWriterAdmission {
       capacityClass: 'managed_writer',
       inspectTask: (taskId, owner): ReturnType<DurableShellTaskStore['inspectForWriterAdmission']> =>
         store.inspectForWriterAdmission(taskId, owner),
+      verifyTerminalForMaintenance: (taskId, owner): Promise<boolean> => store.verifyTerminalForMaintenance(taskId, owner),
       inspectNativeWriter: (reservation): Promise<NativeWriterInspection> => this.inspectNativeWriter(reservation),
       ...(workspaceRoot === undefined ? {} : { areWorkspacesDisjoint: async (leftId, rightId): Promise<boolean> => {
         const [left, right] = await Promise.all([workspaceRoot(leftId), workspaceRoot(rightId)]);

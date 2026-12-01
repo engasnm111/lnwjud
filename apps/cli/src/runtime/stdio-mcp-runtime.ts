@@ -163,6 +163,9 @@ export function createStdioMcpRuntime(
   const nativeAuthority = createHostWindowsNativeAuthority(dataPath);
   const writerAdmission = new SharedManagedWriterAdmission(path.join(dataPath, 'background-tasks'), nativeAuthority, process.platform, undefined,
     async (workspaceId) => (await workspaceRepository.get(workspaceId))?.realRootPath);
+  const stopTerminalReconciliation = writerAdmission.startTerminalReconciliation(() => {
+    console.warn('Native writer terminal reconciliation failed; retained reservations will be retried');
+  });
   const workspaceWriterLease = new SqliteWorkspaceWriterLease(path.join(dataPath, 'workspace-writer-leases.sqlite'), Date.now, writerAdmission);
   const processService = new ProcessService(workspaceRepository, {
     writerAdmission,
@@ -384,6 +387,7 @@ export function createStdioMcpRuntime(
     engineeringHarnessSettingsProvider: () => parseEngineeringHarnessSettings(settingsRepository.get(USER_SETTING_KEYS.engineeringHarnessSettings)),
     toolAvailabilityService,
     close: async (): Promise<void> => {
+      await stopTerminalReconciliation();
       debugSessions.close();
       stopToolAvailabilityWatch();
       await (await sharedActivityLease)?.close();

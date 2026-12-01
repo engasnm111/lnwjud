@@ -52,7 +52,9 @@ async function fixture(): Promise<{
 describe('workspace writer lease control through the registry', () => {
   it('releases a freshly acquired proof through the control handler', async () => {
     const f = await fixture();
-    expect((await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).isError).not.toBe(true);
+    const released = await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }));
+    expect(released.isError).not.toBe(true);
+    expect(released.structuredContent).toEqual({ workspaceId: 'workspace-a', released: true, generation: f.proof.generation });
     expect(await measure('inspect', () => f.lease.inspect('workspace-a'))).toMatchObject({ ok: true, value: { state: 'unleased' } });
     expect(JSON.stringify(f.recorded)).not.toContain(f.proof.leaseToken);
   });

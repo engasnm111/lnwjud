@@ -212,6 +212,59 @@ async function fixture(currentTime = 10_000): Promise<FixtureContext> {
 }
 
 describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle', () => {
+  it('reconciles a disconnected terminal task without admitting another writer, retaining active and unknown proof', async () => {
+    const f = await fixture();
+    const taskId = randomUUID();
+    const digest = createHash('sha256').update(taskId).digest('hex');
+    const clientId = 'client-disconnected';
+    const workspaceId = 'workspace-1';
+    const sessionId = 'session-disconnected';
+    await (f.store as unknown as { activeIndex: { initialize(): Promise<void> } }).activeIndex.initialize();
+    const binding = durableShellNativeBinding({
+      taskId, executable: 'node.exe', arguments: ['-e', '1'], cwd: f.root,
+      timeoutSeconds: 30, maxOutputBytes: 1024, includeStdout: true, includeStderr: true,
+      owner: { clientId, sessionId, workspaceId },
+    }, digest);
+    const taskDir = path.join(f.taskDirectory, taskId);
+    await mkdir(taskDir, { recursive: true });
+    f.mock.setPhase(3, { targetPid: 12345 });
+    await writeFile(path.join(taskDir, 'task.json'), JSON.stringify(makeCanonicalMetadata({
+      taskId, clientId, sessionId, workspaceId, state: 'running', binding,
+    })));
+    const index = (f.store as unknown as { activeIndex: {
+      reserve(input: unknown): Promise<{ ok: boolean }>;
+      hasReservation(taskId: string, digest: string): Promise<boolean>;
+    } }).activeIndex;
+    expect(await index.reserve({
+      taskId, capacityClass: 'durable_shell', requestDigest: digest, mutationKind: 'opaque',
+      nativeBinding: binding, nativeReceiptPath: path.join(taskDir, 'containment.receipt.json'),
+      ownerClientId: clientId, ownerWorkspaceId: workspaceId,
+    })).toMatchObject({ ok: true });
+    // The disconnected worker publishes terminal metadata after admission.
+    // That metadata alone must never be sufficient to drop the marker.
+    await writeFile(path.join(taskDir, 'task.json'), JSON.stringify(makeCanonicalMetadata({
+      taskId, clientId, sessionId, workspaceId, state: 'timed_out', exitCode: 1, binding,
+    })));
+    await f.admission.reconcileTerminalReservations();
+    expect(await index.hasReservation(taskId, digest)).toBe(true);
+    f.mock.setAttemptLost(true);
+    await f.admission.reconcileTerminalReservations();
+    expect(await index.hasReservation(taskId, digest)).toBe(true);
+    f.mock.setAttemptLost(false);
+    f.mock.setPhase(4, { outcome: 2, exitCode: 1 });
+    expect(await f.mock.authority.inspect({ directory: taskDir, binding })).toMatchObject({ state: 'terminal_verified', outcome: 'timed_out', exitCode: 1 });
+    const stored = await (await import('node:fs/promises')).readFile(path.join(taskDir, 'task.json'), 'utf8');
+    expect(JSON.parse(stored)).toMatchObject({ state: 'timed_out', exit_code: 1, request_digest: digest, containmentBinding: binding });
+    expect(await f.store.verifyTerminalForMaintenance(taskId, { requestDigest: digest, ownerClientId: clientId, ownerWorkspaceId: workspaceId, nativeBinding: binding })).toBe(true);
+    // A fresh host's initial maintenance pass must reconcile without a new
+    // shell call, lease request, or manual recovery.
+    const restarted = new SharedManagedWriterAdmission(f.taskDirectory, f.mock.authority, 'win32');
+    const stop = restarted.startTerminalReconciliation(() => { throw new Error('Maintenance failed'); });
+    await stop();
+    expect(await index.hasReservation(taskId, digest)).toBe(false);
+    expect(f.mock.getCancelledAttempts()).toEqual([]);
+  }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
+
   it('1. Expired Lease + Terminal Reservation: releases verified reservation and acquires lease', async () => {
     const f = await fixture(10_000);
     const workspaceId = 'workspace-1';
