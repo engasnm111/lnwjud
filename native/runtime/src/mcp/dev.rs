@@ -232,7 +232,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
 }
 
 impl Processes {
-    pub(super) fn has_active_in_workspace(&self, workspace: &str) -> Result<bool> {
+    pub(crate) fn has_active_in_workspace(&self, workspace: &str) -> Result<bool> {
         let mut entries = self.entries.lock().map_err(|_| RuntimeError::Unavailable)?;
         retain_processes(&mut entries);
         Ok(entries

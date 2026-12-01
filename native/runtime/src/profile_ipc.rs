@@ -106,6 +106,7 @@ struct RouterState {
 pub(crate) struct Broker {
     receipt: PathBuf,
     task: JoinHandle<()>,
+    maintenance: JoinHandle<()>,
     desktop: Arc<DesktopControl>,
 }
 
@@ -168,15 +169,31 @@ impl Broker {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        let maintenance = {
+            let desktop = desktop.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(5));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if let Ok(mut host) = desktop.host.try_lock() {
+                        host.maintain_remote_mcp().await;
+                    }
+                }
+            })
+        };
         Ok(Self {
             receipt,
             task,
+            maintenance,
             desktop,
         })
     }
 
     pub(crate) async fn stop(mut self) -> Result<()> {
         let _drained = self.desktop.wait_for_detach().await;
+        self.maintenance.abort();
+        let _ = (&mut self.maintenance).await;
         self.task.abort();
         let _ = (&mut self.task).await;
         self.desktop.host.lock().await.close_desktop().await
@@ -185,6 +202,7 @@ impl Broker {
 
 impl Drop for Broker {
     fn drop(&mut self) {
+        self.maintenance.abort();
         self.task.abort();
         let _ = fs::remove_file(&self.receipt);
     }

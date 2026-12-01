@@ -985,6 +985,15 @@ struct RecoveryMetadata {
 }
 
 pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) -> Result<Value> {
+    use cap_std::{
+        ambient_authority,
+        fs::{Dir, OpenOptions},
+    };
+    use std::{
+        io::{self, Read, Write},
+        path::{Path, PathBuf},
+    };
+
     if !args.user_confirmed {
         return Err(RuntimeError::Input(
             "Restoring a Recovery Trash item requires explicit user confirmation".to_owned(),
@@ -993,98 +1002,331 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
     if !valid_recovery_id(&args.recovery_id) || !valid_recovery_id(&args.workspace_id) {
         return Err(RuntimeError::Input("Recovery ID is invalid".to_owned()));
     }
-    let connection = store.connection()?;
-    let root: String = connection
-        .query_row(
-            "SELECT real_root_path FROM workspaces WHERE id = ?1",
-            [&args.workspace_id],
-            |row| row.get(0),
-        )
-        .optional()?
+    let _handoff = store.mcp_handoff.try_write().map_err(|_| {
+        RuntimeError::Conflict("Wait for active MCP calls before restoring a file".to_owned())
+    })?;
+    if store
+        .mcp_processes
+        .has_active_in_workspace(&args.workspace_id)?
+        || store.legacy_writer_is_active(&args.workspace_id)?
+    {
+        return Err(RuntimeError::Conflict(
+            "Another writer still owns this workspace".to_owned(),
+        ));
+    }
+    let workspace = store
+        .list_workspaces()?
+        .into_iter()
+        .find(|w| w.id == args.workspace_id)
         .ok_or_else(|| RuntimeError::NotFound("Workspace was not found".to_owned()))?;
-    drop(connection);
-    let item = store
-        .profile_dir()
-        .join("recovery-trash")
+    let files = crate::files::WorkspaceFiles::open(workspace)?;
+    let mut connection = store.connection()?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::goals::verify_file_mutation_lease(&transaction, &args.workspace_id, "desktop", None)?;
+    if crate::jobs::active_in_workspace(&transaction, &args.workspace_id)? {
+        return Err(RuntimeError::Conflict(
+            "A contained Engineering process is still active in this workspace".to_owned(),
+        ));
+    }
+
+    let profile = Dir::open_ambient_dir(store.profile_dir(), ambient_authority())?;
+    let item_path = PathBuf::from("recovery-trash")
         .join(&args.workspace_id)
         .join(&args.recovery_id);
-    let metadata_path = item.join("metadata.json");
-    let metadata_text = match std::fs::read_to_string(&metadata_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(RuntimeError::NotFound(
-                "Recovery item was not found".to_owned(),
-            ));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    if profile.canonicalize(&item_path)? != item_path {
+        return Err(RuntimeError::Denied(
+            "Recovery directory is linked".to_owned(),
+        ));
+    }
+    let item = profile.open_dir(&item_path)?;
+    let mut metadata_text = String::new();
+    recovery_regular_file(&item, Path::new("metadata.json"))?
+        .take(64 * 1024 + 1)
+        .read_to_string(&mut metadata_text)?;
+    if metadata_text.len() > 64 * 1024 {
+        return Err(RuntimeError::Limit(
+            "Recovery metadata exceeds its limit".to_owned(),
+        ));
+    }
     let metadata: RecoveryMetadata = serde_json::from_str(&metadata_text)
         .map_err(|_| RuntimeError::Conflict("Recovery metadata is invalid".to_owned()))?;
-    if metadata.version != 2
+    if !matches!(metadata.version, 1 | 2)
         || metadata.recovery_id != args.recovery_id
         || metadata.workspace_id != args.workspace_id
         || metadata.deleted_at.is_empty()
+        || !matches!(
+            metadata.kind.as_deref(),
+            None | Some("deleted" | "replacement_backup")
+        )
     {
         return Err(RuntimeError::Conflict(
             "Recovery metadata is invalid".to_owned(),
         ));
     }
-    if metadata.kind.as_deref() == Some("replacement_backup") {
-        return Err(RuntimeError::Conflict(
-            "Replacement backup restore is not available in this build".to_owned(),
-        ));
-    }
-    let relative = std::path::Path::new(&metadata.relative_path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
+    let replacement = metadata.kind.as_deref() == Some("replacement_backup");
+    if replacement && metadata.is_directory {
         return Err(RuntimeError::Input(
-            "Recovery metadata is invalid".to_owned(),
+            "Replacement backups must contain a file".to_owned(),
         ));
     }
-    let workspace = std::path::PathBuf::from(&root);
-    let target = workspace.join(relative);
-    let parent = target
-        .parent()
-        .ok_or_else(|| RuntimeError::Input("Recovery metadata is invalid".to_owned()))?;
-    std::fs::create_dir_all(parent)?;
-    let canonical_parent = dunce::canonicalize(parent)?;
-    let canonical_root = dunce::canonicalize(&workspace)?;
-    if !canonical_parent.starts_with(&canonical_root) {
+    let relative = Path::new(&metadata.relative_path);
+    if relative.is_absolute() {
         return Err(RuntimeError::Denied(
             "Recovery target escapes the workspace".to_owned(),
         ));
     }
-    if target.exists() {
+    let relative = files.scoped_path(relative)?;
+    let parent = relative
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let leaf = Path::new(
+        relative
+            .file_name()
+            .ok_or_else(|| RuntimeError::Input("Choose a recovery target".to_owned()))?,
+    );
+    let root = files.directory();
+    if parent != Path::new(".") {
+        root.create_dir_all(parent)?;
+        if root.canonicalize(parent)? != parent {
+            return Err(RuntimeError::Denied(
+                "Recovery target parent is linked".to_owned(),
+            ));
+        }
+    }
+    let target_dir = root.open_dir(parent)?;
+    let existing = match target_dir.symlink_metadata(leaf) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if existing.is_some() && !replacement {
         return Err(RuntimeError::Conflict(
             "Restore target already exists; refusing to overwrite it".to_owned(),
         ));
     }
-    let payload = item.join("payload");
-    let payload_metadata = std::fs::symlink_metadata(&payload)?;
+    let payload = Path::new("payload");
+    let payload_metadata = item.symlink_metadata(payload)?;
     if payload_metadata.file_type().is_symlink()
-        || payload_metadata.is_dir() != metadata.is_directory
+        || (metadata.is_directory && !payload_metadata.is_dir())
+        || (!metadata.is_directory && !payload_metadata.is_file())
     {
         return Err(RuntimeError::Conflict(
             "Recovery payload type does not match metadata".to_owned(),
         ));
     }
+    let mut rollback_id: Option<String> = None;
     if metadata.is_directory {
-        std::fs::rename(&payload, &target)?;
+        // The supported recoverable delete contract removes empty directories.
+        // Do not discard an unexpected non-empty legacy payload.
+        if item.read_dir(payload)?.next().is_some() {
+            return Err(RuntimeError::Conflict(
+                "Recovery directory is not empty; restore its contents manually".to_owned(),
+            ));
+        }
+        target_dir.create_dir(leaf)?;
     } else {
-        std::fs::rename(&payload, &target).or_else(|_| {
-            std::fs::copy(&payload, &target)?;
-            std::fs::remove_file(&payload)
-        })?;
+        let temporary = PathBuf::from(format!(".lnwjud-restore-{}.tmp", uuid::Uuid::new_v4()));
+        struct Staged<'a> {
+            directory: &'a Dir,
+            path: PathBuf,
+        }
+        impl Drop for Staged<'_> {
+            fn drop(&mut self) {
+                let _ = self.directory.remove_file(&self.path);
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut staged = target_dir.open_with(&temporary, &options)?;
+        let temporary = Staged {
+            directory: &target_dir,
+            path: temporary,
+        };
+        io::copy(&mut recovery_regular_file(&item, payload)?, &mut staged)?;
+        if let Some(existing) = &existing {
+            if existing.file_type().is_symlink() || !existing.is_file() {
+                return Err(RuntimeError::Conflict(
+                    "Replacement restore target must be a regular file".to_owned(),
+                ));
+            }
+            staged.set_permissions(existing.permissions())?;
+        }
+        staged.sync_all()?;
+        drop(staged);
+        if existing.is_some() {
+            let rollback = uuid::Uuid::new_v4().to_string();
+            let rollback_path = PathBuf::from("recovery-trash")
+                .join(&args.workspace_id)
+                .join(&rollback);
+            profile.create_dir(&rollback_path)?;
+            let saved = profile.open_dir(&rollback_path)?;
+            let mut backup = saved.open_with("payload", &options)?;
+            io::copy(&mut recovery_regular_file(&target_dir, leaf)?, &mut backup)?;
+            backup.sync_all()?;
+            drop(backup);
+            let mut description = saved.open_with("metadata.json", &options)?;
+            serde_json::to_writer_pretty(
+                &mut description,
+                &json!({
+                    "version": 2, "recoveryId": rollback, "workspaceId": args.workspace_id,
+                    "relativePath": relative, "deletedAt": now(), "isDirectory": false,
+                    "kind": "replacement_backup",
+                }),
+            )
+            .map_err(|_| RuntimeError::Unavailable)?;
+            description.flush()?;
+            description.sync_all()?;
+            // Retain the rollback even if the subsequent replacement fails.
+            if recovery_digest(recovery_regular_file(&target_dir, leaf)?)?
+                != recovery_digest(recovery_regular_file(&saved, Path::new("payload"))?)?
+            {
+                return Err(RuntimeError::Conflict(
+                    "Restore target changed while its rollback backup was staged".to_owned(),
+                ));
+            }
+            target_dir.rename(&temporary.path, &target_dir, leaf)?;
+            rollback_id = Some(rollback);
+        } else {
+            // No-clobber publication, including races with an external writer.
+            target_dir.hard_link(&temporary.path, &target_dir, leaf)?;
+        }
     }
-    std::fs::remove_dir_all(&item)?;
+    // The original recovery item is removed only after publishing the target.
+    // A cleanup failure retains its data rather than silently losing it.
+    // Windows cannot remove a directory while its capability handle is open.
+    drop(item);
+    let cleanup_pending = profile.remove_dir_all(&item_path).is_err();
+    transaction.commit()?;
     Ok(json!({
         "restored": true,
-        "path": target.to_string_lossy(),
-        "rollbackRecoveryId": null,
+        "path": relative,
+        "rollbackRecoveryId": rollback_id,
+        "cleanupPending": cleanup_pending,
     }))
+}
+
+fn recovery_regular_file(
+    directory: &cap_std::fs::Dir,
+    path: &std::path::Path,
+) -> Result<cap_std::fs::File> {
+    if !directory.symlink_metadata(path)?.is_file() || directory.canonicalize(path)? != path {
+        return Err(RuntimeError::Denied(
+            "Recovery payload must be an ordinary file".to_owned(),
+        ));
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = directory.open_with(path, &options)?;
+    if !file.metadata()?.is_file() {
+        return Err(RuntimeError::Denied(
+            "Recovery payload must be an ordinary file".to_owned(),
+        ));
+    }
+    Ok(file)
+}
+
+fn recovery_digest(mut file: cap_std::fs::File) -> Result<[u8; 32]> {
+    use std::io::Read;
+    let mut hash = Sha256::new();
+    let mut bytes = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&bytes[..count]);
+    }
+    Ok(hash.finalize().into())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn replacement_recovery_restores_binary_and_retains_a_rollback() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let workspace = store.register_workspace(project.path())?;
+        let original = [0x50, 0x4b, 0x03, 0x04, 0x00, 0x10];
+        let replaced = [0x50, 0x4b, 0x03, 0x04, 0x00, 0x20];
+        let target = project.path().join("report.docx");
+        fs::write(&target, replaced)?;
+        let recovery_id = uuid::Uuid::new_v4().to_string();
+        let item = store
+            .profile_dir()
+            .join("recovery-trash")
+            .join(&workspace.id)
+            .join(&recovery_id);
+        fs::create_dir_all(&item)?;
+        let make_metadata = |kind: &str, path: &str| -> Result<()> {
+            fs::write(
+                item.join("metadata.json"),
+                json!({
+                    "version":2,"kind":kind,"recoveryId":recovery_id,"workspaceId":workspace.id,
+                    "relativePath":path,"deletedAt":now(),"isDirectory":false
+                })
+                .to_string(),
+            )?;
+            Ok(())
+        };
+        fs::write(item.join("payload"), original)?;
+        make_metadata("deleted", "report.docx")?;
+        let args = |confirmed| RestoreRecoveryArgs {
+            workspace_id: workspace.id.clone(),
+            recovery_id: recovery_id.clone(),
+            user_confirmed: confirmed,
+        };
+        assert!(restore_recovery_item(&store, args(false)).is_err());
+        assert!(restore_recovery_item(&store, args(true)).is_err());
+        assert_eq!(fs::read(&target)?, replaced);
+        make_metadata("replacement_backup", "../outside.docx")?;
+        assert!(restore_recovery_item(&store, args(true)).is_err());
+        make_metadata("replacement_backup", "report.docx")?;
+        let result = restore_recovery_item(&store, args(true))?;
+        assert_eq!(result["restored"], true);
+        assert_eq!(fs::read(&target)?, original);
+        assert!(!item.exists());
+        let rollback = result["rollbackRecoveryId"].as_str().unwrap();
+        let backup = store
+            .profile_dir()
+            .join("recovery-trash")
+            .join(&workspace.id)
+            .join(rollback);
+        assert_eq!(fs::read(backup.join("payload"))?, replaced);
+        let summary = recovery_summary(
+            &store,
+            RecoverySummaryArgs {
+                workspace_id: workspace.id.clone(),
+            },
+        )?;
+        assert!(
+            summary["trashItems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["recoveryId"] == rollback && item["kind"] == "replacement_backup")
+        );
+        restore_recovery_item(
+            &store,
+            RestoreRecoveryArgs {
+                workspace_id: workspace.id.clone(),
+                recovery_id: rollback.to_owned(),
+                user_confirmed: true,
+            },
+        )?;
+        assert_eq!(fs::read(&target)?, replaced);
+        Ok(())
+    }
 }
 
 fn valid_recovery_id(value: &str) -> bool {
@@ -1394,6 +1636,11 @@ pub(crate) struct RecoverySummaryArgs {
 }
 
 pub(crate) fn recovery_summary(store: &Store, args: RecoverySummaryArgs) -> Result<Value> {
+    if !valid_recovery_id(&args.workspace_id) {
+        return Err(RuntimeError::Input(
+            "Recovery workspace ID is invalid".to_owned(),
+        ));
+    }
     let root = store.profile_dir().join("recovery-trash");
     let mut trash = Vec::new();
     let workspace_root = root.join(&args.workspace_id);
@@ -1407,7 +1654,7 @@ pub(crate) fn recovery_summary(store: &Store, args: RecoverySummaryArgs) -> Resu
             let Ok(metadata) = serde_json::from_str::<RecoveryMetadata>(&text) else {
                 continue;
             };
-            if metadata.version != 2 || metadata.workspace_id != args.workspace_id {
+            if !matches!(metadata.version, 1 | 2) || metadata.workspace_id != args.workspace_id {
                 continue;
             }
             trash.push(json!({

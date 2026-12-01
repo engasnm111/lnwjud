@@ -1,6 +1,8 @@
 //! Remote MCP connectivity status and the managed ngrok process.
 
 mod gateway;
+#[cfg(windows)]
+mod legacy_windows;
 mod oauth;
 
 use std::{
@@ -28,6 +30,8 @@ use crate::{
 const TOKEN_FILE: &str = "ngrok-authtoken.secret";
 const TRANSPORT: &str = "remote_mcp_transport";
 const ORIGIN: &str = "remote_mcp_public_origin";
+const NGROK_ORIGIN: &str = "remote_mcp_ngrok_origin";
+const EXTERNAL_ORIGIN: &str = "remote_mcp_external_origin";
 const AUTOSTART: &str = "remote_mcp_autostart";
 const GATEWAY_PORT: &str = "remote_mcp_gateway_port";
 const DESIRED: &str = "remote_mcp_desired_running";
@@ -45,6 +49,8 @@ struct Inner {
     message: Option<String>,
     gateway: Option<Gateway>,
     ngrok: Option<Child>,
+    retry_after: Option<Instant>,
+    retry_attempts: u32,
 }
 impl Inner {
     async fn close(&mut self) {
@@ -59,6 +65,20 @@ impl Inner {
 }
 
 impl RemoteMcp {
+    #[cfg(windows)]
+    pub(crate) fn initialize_legacy(&self, store: &Store) {
+        let message = match legacy_windows::migrate(store) {
+            Ok(true) => Some("Legacy Remote MCP settings and available ngrok credentials migrated. Authorize ChatGPT once on the selected public origin.".to_owned()),
+            Ok(false) => None,
+            Err(_) => Some("Legacy Remote MCP settings could not be imported. Original files are unchanged; review the provider settings and save the authtoken again if needed.".to_owned()),
+        };
+        if let Some(message) = message
+            && let Ok(mut inner) = self.inner.try_lock()
+        {
+            inner.message = Some(message);
+        }
+    }
+
     pub(crate) async fn status(
         &self,
         store: &Store,
@@ -250,13 +270,21 @@ impl RemoteMcp {
             ));
         }
         {
-            let connection = store.connection()?;
+            let mut connection = store.connection()?;
+            let transaction = connection.transaction()?;
+            let key = origin_key(&transport).ok_or(RuntimeError::Unavailable)?;
             match normalized {
-                Some(ref origin) => write_setting(&connection, ORIGIN, origin)?,
+                Some(ref origin) => {
+                    write_setting(&transaction, key, origin)?;
+                    write_setting(&transaction, ORIGIN, origin)?;
+                }
                 None => {
-                    connection.execute("DELETE FROM settings WHERE key = ?1", [ORIGIN])?;
+                    // Empty dedicated value is an intentional clear, not a legacy fallback.
+                    write_setting(&transaction, key, "")?;
+                    transaction.execute("DELETE FROM settings WHERE key = ?1", [ORIGIN])?;
                 }
             }
+            transaction.commit()?;
         }
         let message = match (&normalized, transport.as_str()) {
             (None, "ngrok") => {
@@ -298,17 +326,36 @@ impl RemoteMcp {
             }
         }
         {
-            let connection = store.connection()?;
-            write_setting(&connection, TRANSPORT, transport)?;
+            let (previous, previous_origin, _, _) = persisted(store)?;
+            let mut connection = store.connection()?;
+            let transaction = connection.transaction()?;
+            if let Some(key) = origin_key(&previous)
+                && setting_from(&transaction, key)?.is_none()
+            {
+                write_setting(&transaction, key, previous_origin.as_deref().unwrap_or(""))?;
+            }
+            write_setting(&transaction, TRANSPORT, transport)?;
+            let next_origin = if let Some(key) = origin_key(transport) {
+                setting_from(&transaction, key)?.filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if let Some(origin) = next_origin {
+                write_setting(&transaction, ORIGIN, &origin)?;
+            } else {
+                transaction.execute("DELETE FROM settings WHERE key = ?1", [ORIGIN])?;
+            }
             if matches!(transport, "cloudflare" | "custom") {
-                let existing = setting_from(&connection, GATEWAY_PORT)?
-                    .and_then(|value| value.parse::<u16>().ok());
+                let existing = setting_from(&transaction, GATEWAY_PORT)?
+                    .and_then(|value| value.parse::<u16>().ok())
+                    .filter(|port| *port != 0);
                 if existing.is_none() {
                     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
                     let port = listener.local_addr()?.port();
-                    write_setting(&connection, GATEWAY_PORT, &port.to_string())?;
+                    write_setting(&transaction, GATEWAY_PORT, &port.to_string())?;
                 }
             }
+            transaction.commit()?;
         }
         let message = match transport {
             "ngrok" => "ngrok selected. Save an authtoken before starting Remote MCP.",
@@ -418,6 +465,8 @@ impl RemoteMcp {
         match result {
             Ok(()) => {
                 inner.state = Some("running");
+                inner.retry_after = None;
+                inner.retry_attempts = 0;
                 inner.message = Some(
                     if transport == "local" {
                         "Local MCP is available on the loopback listener only."
@@ -442,6 +491,40 @@ impl RemoteMcp {
         Ok(persisted(store)?.2)
     }
 
+    // The profile owner invokes this periodically. Reserving the retry before
+    // attempting it also backs off failures in the local MCP host startup.
+    pub(crate) async fn reserve_reconnect(
+        &self,
+        store: &Store,
+        local: Option<String>,
+    ) -> Result<bool> {
+        if !self.auto_start_enabled(store)? {
+            return Ok(false);
+        }
+        let status = self.status(store, local).await?;
+        if !matches!(status["state"].as_str(), Some("error" | "stopped")) {
+            return Ok(false);
+        }
+        let mut inner = self.inner.lock().await;
+        let now = Instant::now();
+        if inner.retry_after.is_some_and(|next| next > now) {
+            return Ok(false);
+        }
+        let seconds = (5u64 << inner.retry_attempts.min(4)).min(60);
+        inner.retry_attempts = inner.retry_attempts.saturating_add(1);
+        inner.retry_after = Some(now + Duration::from_secs(seconds));
+        Ok(true)
+    }
+
+    pub(crate) async fn reconnect_failed(&self, message: String) {
+        let mut inner = self.inner.lock().await;
+        inner.close().await;
+        inner.state = Some("error");
+        inner.message = Some(format!(
+            "Remote MCP reconnect failed: {message}. Automatic retry remains enabled."
+        ));
+    }
+
     pub(crate) async fn close(&self) {
         let mut inner = self.inner.lock().await;
         inner.close().await;
@@ -451,9 +534,15 @@ impl RemoteMcp {
     pub(crate) async fn stop(&self, store: &Store, local_mcp_url: Option<String>) -> Result<Value> {
         desired(store, false)?;
         self.close().await;
-        self.inner.lock().await.message = Some(
-            "Remote MCP stopped. Automatic start is disabled until you start it again.".to_owned(),
-        );
+        {
+            let mut inner = self.inner.lock().await;
+            inner.retry_after = None;
+            inner.retry_attempts = 0;
+            inner.message = Some(
+                "Remote MCP stopped. Automatic start is disabled until you start it again."
+                    .to_owned(),
+            );
+        }
         self.status(store, local_mcp_url).await
     }
 
@@ -477,12 +566,26 @@ impl RemoteMcp {
     }
 }
 
+fn origin_key(transport: &str) -> Option<&'static str> {
+    match transport {
+        "ngrok" => Some(NGROK_ORIGIN),
+        "cloudflare" | "custom" => Some(EXTERNAL_ORIGIN),
+        _ => None,
+    }
+}
+
 fn persisted(store: &Store) -> Result<(String, Option<String>, bool, Option<u16>)> {
     let connection = store.connection()?;
     let transport = setting_from(&connection, TRANSPORT)?
         .filter(|value| matches!(value.as_str(), "ngrok" | "cloudflare" | "custom" | "local"))
         .unwrap_or_else(|| "ngrok".to_owned());
-    let origin = setting_from(&connection, ORIGIN)?;
+    let origin = if let Some(key) = origin_key(&transport) {
+        setting_from(&connection, key)?
+            .or(setting_from(&connection, ORIGIN)?)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let desired = setting_from(&connection, DESIRED)?
         .as_deref()
         .and_then(parse_flag)
@@ -700,6 +803,66 @@ mod tests {
                 false
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_transports_preserves_each_public_origin_and_explicit_clear() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let remote = RemoteMcp::default();
+        // Upgrade from a native build with just one shared origin.
+        write_setting(
+            &*store.connection()?,
+            ORIGIN,
+            "https://ngrok.example.invalid",
+        )?;
+        assert_eq!(
+            remote.set_transport(&store, None, "custom").await?["configuredPublicOrigin"],
+            Value::Null
+        );
+        remote
+            .set_origin(&store, None, "https://proxy.example.invalid")
+            .await?;
+        assert_eq!(
+            remote.set_transport(&store, None, "ngrok").await?["configuredPublicOrigin"],
+            "https://ngrok.example.invalid"
+        );
+        remote.set_origin(&store, None, "").await?;
+        assert_eq!(
+            remote.set_transport(&store, None, "cloudflare").await?["configuredPublicOrigin"],
+            "https://proxy.example.invalid"
+        );
+        assert_eq!(
+            remote.set_transport(&store, None, "local").await?["configuredPublicOrigin"],
+            Value::Null
+        );
+        assert_eq!(
+            remote.set_transport(&store, None, "ngrok").await?["configuredPublicOrigin"],
+            Value::Null
+        );
+        assert_eq!(
+            remote.set_transport(&store, None, "custom").await?["configuredPublicOrigin"],
+            "https://proxy.example.invalid"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_reservation_backs_off_and_respects_explicit_stop() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let remote = RemoteMcp::default();
+        desired(&store, true)?;
+        assert!(remote.reserve_reconnect(&store, None).await?);
+        remote.reconnect_failed("fixture".to_owned()).await;
+        assert!(!remote.reserve_reconnect(&store, None).await?);
+        remote.inner.lock().await.retry_after = Some(Instant::now());
+        assert!(remote.reserve_reconnect(&store, None).await?);
+        assert_eq!(remote.inner.lock().await.retry_attempts, 2);
+        remote.stop(&store, None).await?;
+        assert!(!remote.reserve_reconnect(&store, None).await?);
+        assert_eq!(remote.inner.lock().await.retry_attempts, 0);
         Ok(())
     }
 

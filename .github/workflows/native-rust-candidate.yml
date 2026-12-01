@@ -123,7 +123,7 @@ jobs:
         shell: bash
         run: |
           pnpm install --frozen-lockfile
-          pnpm --filter '@lnwjud/ipc-contracts...' --filter '@lnwjud/shared...' build
+          pnpm --filter '@lnwjud/ipc-contracts...' --filter '@lnwjud/shared...' --filter '@lnwjud/storage...' build
           pnpm --filter @lnwjud/desktop build:renderer:native
 
       - name: Build and pin the Windows containment payload

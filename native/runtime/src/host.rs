@@ -1485,6 +1485,8 @@ pub(crate) fn encode_desktop_reply(request_id: u64, reply: &Value) -> Result<Vec
 impl ProfileHost {
     fn initialize_desktop(&mut self) -> Result<()> {
         if !self.desktop_initialized {
+            #[cfg(windows)]
+            self.remote_mcp.initialize_legacy(&self.state);
             self.resume_dependency_checks();
             self.watcher.resume(&self.state)?;
             self.desktop_initialized = true;
@@ -1518,6 +1520,36 @@ impl ProfileHost {
             .unwrap_or(false)
         {
             let _ = self.start_remote_mcp().await;
+        }
+    }
+
+    pub(crate) async fn maintain_remote_mcp(&mut self) {
+        // Do not start services in a headless STDIO-only profile or after
+        // the Desktop detached. Initial restoration belongs to snapshot.
+        if !self.desktop_initialized || self.desktop_startup {
+            return;
+        }
+        let local = self
+            .mcp
+            .as_ref()
+            .filter(|mcp| !mcp.task.is_finished())
+            .map(|mcp| mcp.endpoint.url.clone());
+        if !self
+            .remote_mcp
+            .reserve_reconnect(&self.state, local)
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(24), self.start_remote_mcp()).await {
+            Ok(Ok(_)) => (),
+            Ok(Err(error)) => self.remote_mcp.reconnect_failed(error.to_string()).await,
+            Err(_) => {
+                self.remote_mcp
+                    .reconnect_failed("Provider readiness timed out".to_owned())
+                    .await
+            }
         }
     }
 
@@ -2504,6 +2536,40 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_maintenance_restores_only_desired_desktop_service() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        host.state.connection()?.execute(
+            "INSERT INTO settings VALUES (?1, ?2)",
+            (ACTIVE_WORKSPACES, json!([&workspace.id]).to_string()),
+        )?;
+        host.remote_mcp
+            .set_transport(&host.state, None, "local")
+            .await?;
+        host.start_remote_mcp().await?;
+        host.stop_mcp().await?;
+        // No desktop has initialized: no background service should start.
+        host.maintain_remote_mcp().await;
+        assert!(host.snapshot()?.mcp_url.is_none());
+        host.desktop_initialized = true;
+        host.desktop_startup = false;
+        host.maintain_remote_mcp().await;
+        assert!(host.snapshot()?.mcp_url.is_some());
+        let local = host.snapshot()?.mcp_url;
+        assert_eq!(
+            host.remote_mcp.status(&host.state, local.clone()).await?["state"],
+            "running"
+        );
+        host.remote_mcp.stop(&host.state, local).await?;
+        host.stop_mcp().await?;
+        host.maintain_remote_mcp().await;
+        assert!(host.snapshot()?.mcp_url.is_none());
         Ok(())
     }
 
