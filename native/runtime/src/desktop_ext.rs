@@ -1118,14 +1118,21 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
     }
     let mut rollback_id: Option<String> = None;
     if metadata.is_directory {
-        // The supported recoverable delete contract removes empty directories.
-        // Do not discard an unexpected non-empty legacy payload.
-        if item.read_dir(payload)?.next().is_some() {
-            return Err(RuntimeError::Conflict(
-                "Recovery directory is not empty; restore its contents manually".to_owned(),
+        if item.canonicalize(payload)? != payload {
+            return Err(RuntimeError::Denied(
+                "Recovery directory is linked".to_owned(),
             ));
         }
+        // The legacy runtime supports non-empty directory recovery. Create the
+        // destination exclusively and retain the original payload on any error.
         target_dir.create_dir(leaf)?;
+        crate::profiles::copy_recovery_tree(&item.open_dir(payload)?, &target_dir.open_dir(leaf)?)
+            .map_err(|error| {
+                RuntimeError::Conflict(format!(
+                    "Directory restore did not finish; original recovery data was retained: {}",
+                    error
+                ))
+            })?;
     } else {
         let temporary = PathBuf::from(format!(".lnwjud-restore-{}.tmp", uuid::Uuid::new_v4()));
         struct Staged<'a> {
@@ -1325,6 +1332,62 @@ mod recovery_tests {
             },
         )?;
         assert_eq!(fs::read(&target)?, replaced);
+        let corrupt = store
+            .profile_dir()
+            .join("recovery-trash")
+            .join(&workspace.id)
+            .join("corrupt");
+        fs::create_dir_all(&corrupt)?;
+        fs::write(corrupt.join("metadata.json"), b"not json")?;
+        let foreign = corrupt.with_file_name("foreign");
+        fs::create_dir_all(&foreign)?;
+        fs::write(
+            foreign.join("metadata.json"),
+            json!({
+                "version": 2, "recoveryId": "wrong-id", "workspaceId": workspace.id,
+                "relativePath": "report.docx", "deletedAt": now(), "isDirectory": false
+            })
+            .to_string(),
+        )?;
+        let before = recovery_summary(
+            &store,
+            RecoverySummaryArgs {
+                workspace_id: workspace.id.clone(),
+            },
+        )?;
+        assert_eq!(before["trashItems"].as_array().unwrap().len(), 1);
+        assert_eq!(purge_recovery_trash(&store)?, 1);
+        assert_eq!(purge_recovery_trash(&store)?, 0);
+        assert!(corrupt.exists());
+        assert!(foreign.exists());
+        assert_eq!(fs::read(&target)?, replaced);
+
+        // A legacy directory payload can contain real files, not only an empty folder.
+        let folder = corrupt.with_file_name("folder-recovery");
+        fs::create_dir_all(folder.join("payload/nested"))?;
+        fs::write(folder.join("payload/nested/report.docx"), original)?;
+        fs::write(
+            folder.join("metadata.json"),
+            json!({
+                "version": 2, "recoveryId": "folder-recovery", "workspaceId": workspace.id,
+                "relativePath": "restored-folder", "deletedAt": now(), "isDirectory": true
+            })
+            .to_string(),
+        )?;
+        let result = restore_recovery_item(
+            &store,
+            RestoreRecoveryArgs {
+                workspace_id: workspace.id.clone(),
+                recovery_id: "folder-recovery".to_owned(),
+                user_confirmed: true,
+            },
+        )?;
+        assert_eq!(result["restored"], true);
+        assert_eq!(
+            fs::read(project.path().join("restored-folder/nested/report.docx"))?,
+            original
+        );
+        assert!(!folder.exists());
         Ok(())
     }
 }
@@ -1635,42 +1698,143 @@ pub(crate) struct RecoverySummaryArgs {
     pub workspace_id: String,
 }
 
+fn recovery_metadata(
+    profile: &cap_std::fs::Dir,
+    path: &std::path::Path,
+    workspace: &str,
+    id: &str,
+) -> Result<RecoveryMetadata> {
+    use std::io::Read;
+    if !valid_recovery_id(workspace)
+        || !valid_recovery_id(id)
+        || profile.canonicalize(path)? != path
+    {
+        return Err(RuntimeError::Denied(
+            "Recovery directory is linked or invalid".to_owned(),
+        ));
+    }
+    let item = profile.open_dir(path)?;
+    let mut text = String::new();
+    recovery_regular_file(&item, std::path::Path::new("metadata.json"))?
+        .take(64 * 1024 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > 64 * 1024 {
+        return Err(RuntimeError::Limit(
+            "Recovery metadata exceeds its limit".to_owned(),
+        ));
+    }
+    let metadata: RecoveryMetadata = serde_json::from_str(&text)
+        .map_err(|_| RuntimeError::Conflict("Recovery metadata is invalid".to_owned()))?;
+    if !matches!(metadata.version, 1 | 2)
+        || metadata.workspace_id != workspace
+        || metadata.recovery_id != id
+        || metadata.deleted_at.is_empty()
+        || !matches!(
+            metadata.kind.as_deref(),
+            None | Some("deleted" | "replacement_backup")
+        )
+        || (metadata.is_directory && metadata.kind.as_deref() == Some("replacement_backup"))
+    {
+        return Err(RuntimeError::Conflict(
+            "Recovery metadata is invalid".to_owned(),
+        ));
+    }
+    Ok(metadata)
+}
+
+fn recovery_directory_names(
+    profile: &cap_std::fs::Dir,
+    path: &std::path::Path,
+) -> Result<Vec<String>> {
+    let metadata = match profile.symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_dir() || profile.canonicalize(path)? != path {
+        return Err(RuntimeError::Denied(
+            "Recovery directory is linked or invalid".to_owned(),
+        ));
+    }
+    let directory = profile.open_dir(path)?;
+    let mut names = Vec::new();
+    for entry in directory.entries()? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && let Ok(name) = entry.file_name().into_string()
+            && valid_recovery_id(&name)
+        {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+pub(crate) fn purge_recovery_trash(store: &Store) -> Result<u64> {
+    use cap_std::{ambient_authority, fs::Dir};
+    use std::path::Path;
+    let _handoff = store.mcp_handoff.try_write().map_err(|_| {
+        RuntimeError::Conflict("Wait for active MCP calls before deleting recovery data".to_owned())
+    })?;
+    let profile = Dir::open_ambient_dir(store.profile_dir(), ambient_authority())?;
+    let root = Path::new("recovery-trash");
+    let mut deleted = 0;
+    for workspace in recovery_directory_names(&profile, root)? {
+        let workspace_root = root.join(&workspace);
+        for id in recovery_directory_names(&profile, &workspace_root)? {
+            let item = workspace_root.join(&id);
+            // Do not remove corrupt, foreign, or linked recovery records.
+            if recovery_metadata(&profile, &item, &workspace, &id).is_ok() {
+                profile.remove_dir_all(&item)?;
+                deleted += 1;
+            }
+        }
+    }
+    Ok(deleted)
+}
+
 pub(crate) fn recovery_summary(store: &Store, args: RecoverySummaryArgs) -> Result<Value> {
+    use cap_std::{ambient_authority, fs::Dir};
+    use std::path::Path;
     if !valid_recovery_id(&args.workspace_id) {
         return Err(RuntimeError::Input(
             "Recovery workspace ID is invalid".to_owned(),
         ));
     }
-    let root = store.profile_dir().join("recovery-trash");
-    let mut trash = Vec::new();
+    let profile = Dir::open_ambient_dir(store.profile_dir(), ambient_authority())?;
+    let root = Path::new("recovery-trash");
     let workspace_root = root.join(&args.workspace_id);
-    if workspace_root.is_dir() {
-        for entry in std::fs::read_dir(&workspace_root)? {
-            let entry = entry?;
-            let metadata_path = entry.path().join("metadata.json");
-            let Ok(text) = std::fs::read_to_string(&metadata_path) else {
-                continue;
-            };
-            let Ok(metadata) = serde_json::from_str::<RecoveryMetadata>(&text) else {
-                continue;
-            };
-            if !matches!(metadata.version, 1 | 2) || metadata.workspace_id != args.workspace_id {
-                continue;
+    let mut trash = Vec::new();
+    for id in recovery_directory_names(&profile, &workspace_root)? {
+        let item = workspace_root.join(&id);
+        let Ok(metadata) = recovery_metadata(&profile, &item, &args.workspace_id, &id) else {
+            continue;
+        };
+        let payload = item.join("payload");
+        let payload_available = profile.symlink_metadata(&payload).is_ok_and(|meta| {
+            if metadata.is_directory {
+                meta.is_dir()
+            } else {
+                meta.is_file()
             }
-            trash.push(json!({
-                "recoveryId": metadata.recovery_id,
-                "workspaceId": metadata.workspace_id,
-                "relativePath": metadata.relative_path,
-                "deletedAt": metadata.deleted_at,
-                "isDirectory": metadata.is_directory,
-                "payloadAvailable": entry.path().join("payload").exists(),
-                "kind": metadata.kind.unwrap_or_else(|| "deleted".to_owned()),
-            }));
-        }
+        }) && profile
+            .canonicalize(&payload)
+            .is_ok_and(|resolved| resolved == payload);
+        trash.push(json!({
+            "recoveryId": metadata.recovery_id,
+            "workspaceId": metadata.workspace_id,
+            "relativePath": metadata.relative_path,
+            "deletedAt": metadata.deleted_at,
+            "isDirectory": metadata.is_directory,
+            "payloadAvailable": payload_available,
+            "kind": metadata.kind.unwrap_or_else(|| "deleted".to_owned()),
+        }));
     }
     let checkpoints = crate::file_checkpoints::desktop_list(store, &args.workspace_id)?;
     Ok(json!({
-        "trashRoot": root.is_dir().then(|| root.to_string_lossy().into_owned()),
+        "trashRoot": profile.symlink_metadata(root).is_ok_and(|meta| meta.is_dir())
+            .then(|| store.profile_dir().join(root).to_string_lossy().into_owned()),
         "trashItems": trash,
         "checkpoints": checkpoints,
     }))

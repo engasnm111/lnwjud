@@ -100,6 +100,18 @@ async function verifyTag(tag, fixtureRoot) {
     original.close();
   }
 
+  const recoveryRelative = join('recovery-trash', 'recorded-workspace', 'fixture-recovery');
+  const recoveryDir = join(profile, recoveryRelative);
+  const recoveryBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0xff]);
+  await mkdir(join(recoveryDir, 'payload', 'nested'), { recursive: true });
+  const recoveryMetadata = JSON.stringify({
+    version: 2, kind: 'deleted', recoveryId: 'fixture-recovery',
+    workspaceId: 'recorded-workspace', relativePath: 'restored-folder',
+    deletedAt: '2026-01-01T00:00:00.000Z', isDirectory: true,
+  });
+  await writeFile(join(recoveryDir, 'metadata.json'), recoveryMetadata);
+  await writeFile(join(recoveryDir, 'payload', 'nested', 'report.docx'), recoveryBytes);
+
   const originalBytes = await readFile(source);
   const fixtureKey = Buffer.from('lnwjud-secret:synthetic-checkpoint-key');
   const keyFilename = 'checkpoint-master.key';
@@ -129,6 +141,10 @@ async function verifyTag(tag, fixtureRoot) {
   assert.deepEqual(JSON.parse(await readFile(join(dirname(receipt.preparedDataPath), 'prepared.json'), 'utf8')), receipt);
   assert.deepEqual(await readFile(join(profile, keyFilename)), fixtureKey);
   assert.deepEqual(await readFile(source), originalBytes, `${tag}: source database bytes changed`);
+  for (const root of [profile, receipt.preparedDataPath, dirname(receipt.backupDatabase)]) {
+    assert.equal(await readFile(join(root, recoveryRelative, 'metadata.json'), 'utf8'), recoveryMetadata);
+    assert.deepEqual(await readFile(join(root, recoveryRelative, 'payload', 'nested', 'report.docx')), recoveryBytes);
+  }
 
   const before = new DatabaseSync(source, { readOnly: true });
   const backup = new DatabaseSync(receipt.backupDatabase, { readOnly: true });

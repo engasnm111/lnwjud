@@ -96,6 +96,7 @@ enum ShellCommand {
     ChooseFile(FilePicker),
     OpenLogViewer,
     ScheduleRestoreBackup(String),
+    RestoreRecovery(Map<String, Value>),
     FactoryReset,
     ExportWorkLog(Value),
     CaptureIncident,
@@ -152,6 +153,26 @@ impl ShellCommand {
                     })
                     .ok_or_else(invalid)?;
                 return Ok(Some(Self::ScheduleRestoreBackup(id.to_owned())));
+            }
+            "restoreRecoveryItem" | "restoreCheckpoint" => {
+                let id_key = if name == "restoreRecoveryItem" {
+                    "recoveryId"
+                } else {
+                    "checkpointId"
+                };
+                let valid_id = |key: &str| {
+                    request.get(key).and_then(Value::as_str).is_some_and(|id| {
+                        !id.is_empty()
+                            && id.len() <= 128
+                            && id.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+                            })
+                    })
+                };
+                if request.len() != 3 || !valid_id("workspaceId") || !valid_id(id_key) {
+                    return Err(invalid());
+                }
+                return Ok(Some(Self::RestoreRecovery(request.clone())));
             }
             "openAppRelease" if request.len() == 2 => {
                 let version = request
@@ -225,6 +246,13 @@ impl ShellCommand {
                     .try_acquire()
                     .map_err(|_| IpcError::new("CONFLICT", "A desktop dialog is already open"))?;
                 return shell::schedule_backup_restore(window, &desktop.runtime, id).await;
+            }
+            Self::RestoreRecovery(request) => {
+                let _dialog = desktop
+                    .picking_file
+                    .try_acquire()
+                    .map_err(|_| IpcError::new("CONFLICT", "A desktop dialog is already open"))?;
+                return shell::confirm_recovery_restore(window, &desktop.runtime, request).await;
             }
             Self::FactoryReset => {
                 let _dialog = desktop
@@ -596,6 +624,28 @@ mod tests {
             assert!(
                 ShellCommand::from_request("exportWorkLog", invalid.as_object().unwrap()).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn recovery_requires_the_native_confirmation_boundary() {
+        for (command, key) in [
+            ("restoreRecoveryItem", "recoveryId"),
+            ("restoreCheckpoint", "checkpointId"),
+        ] {
+            assert!(renderer_may_request(MAIN_WINDOW, command));
+            assert!(!renderer_may_request(LOG_WINDOW, command));
+            let mut request = Map::from_iter([
+                ("command".to_owned(), Value::from(command)),
+                ("workspaceId".to_owned(), Value::from("workspace-1")),
+                (key.to_owned(), Value::from("item-1")),
+            ]);
+            assert!(matches!(
+                ShellCommand::from_request(command, &request),
+                Ok(Some(ShellCommand::RestoreRecovery(_)))
+            ));
+            request.insert("userConfirmed".to_owned(), Value::Bool(true));
+            assert!(ShellCommand::from_request(command, &request).is_err());
         }
     }
 

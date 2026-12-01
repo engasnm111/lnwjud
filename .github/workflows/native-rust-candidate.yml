@@ -185,6 +185,30 @@ jobs:
             "${command[@]}"
           fi
 
+      - name: Exercise isolated native Windows clean installation and upgrade
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nsis = Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue
+          if (-not $nsis) {
+            $nsisDir = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+            if (-not (Test-Path (Join-Path $nsisDir 'makensis.exe'))) {
+              choco install nsis --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            $env:PATH = "$nsisDir;$env:PATH"
+          }
+          $payload = Join-Path $PWD '.local-artifacts/native-ci-desktop-payload'
+          $resources = Join-Path $payload 'resources'
+          New-Item -ItemType Directory -Path $resources -Force | Out-Null
+          Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud.exe') $payload
+          Copy-Item $env:LNWJUD_CI_CONTAINMENT (Join-Path $resources 'native-containment') -Recurse
+          $runtime = Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud-runtime.exe'
+          & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -CleanInstall -ExerciseDesktop
+          & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ExerciseDesktop -ExerciseRunningGuard
+          & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -FlatLegacy -ExerciseDesktop
+
       - name: Upload candidate verification evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

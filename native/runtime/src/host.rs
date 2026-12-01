@@ -751,10 +751,7 @@ fn purge_recovery_data(
         ));
     }
     let (name, deleted) = match category {
-        RecoveryCategory::Trash => (
-            "trash",
-            purge_ordinary_directory(&store.profile_dir().join("recovery-trash-v1"))?,
-        ),
+        RecoveryCategory::Trash => ("trash", desktop_ext::purge_recovery_trash(store)?),
         RecoveryCategory::Checkpoints => (
             "checkpoints",
             purge_ordinary_directory(&store.profile_dir().join("file-checkpoints-v1"))?,
@@ -1619,17 +1616,31 @@ impl ProfileHost {
                 workspace_id,
                 recovery_id,
                 user_confirmed,
-            } => (
-                request_id,
-                payload(desktop_ext::restore_recovery_item(
-                    &host.state,
-                    desktop_ext::RestoreRecoveryArgs {
-                        workspace_id,
-                        recovery_id,
-                        user_confirmed,
-                    },
-                )),
-            ),
+            } => {
+                let selected = match host.project_snapshot() {
+                    Ok(snapshot) => snapshot.selected_workspace_id,
+                    Err(error) => return (desktop_reply(request_id, Err(error)), resume_tunnel),
+                };
+                let result = if selected.as_deref() != Some(workspace_id.as_str()) {
+                    Err(RuntimeError::Denied(
+                        "Recovery item does not belong to the selected workspace".to_owned(),
+                    ))
+                } else if host.processes.has_active_in_workspace(&workspace_id).await {
+                    Err(RuntimeError::Conflict(
+                        "Stop the workspace process before restoring recovery data".to_owned(),
+                    ))
+                } else {
+                    desktop_ext::restore_recovery_item(
+                        &host.state,
+                        desktop_ext::RestoreRecoveryArgs {
+                            workspace_id,
+                            recovery_id,
+                            user_confirmed,
+                        },
+                    )
+                };
+                (request_id, payload(result))
+            }
             DesktopRequest::ClearWorkLog {
                 request_id,
                 workspace_id,

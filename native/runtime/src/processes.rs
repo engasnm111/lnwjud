@@ -168,6 +168,14 @@ impl ManagedProcesses {
         Ok(summary)
     }
 
+    pub(crate) async fn has_active_in_workspace(&self, workspace_id: &str) -> bool {
+        let mut entries = self.entries.lock().await;
+        retain_processes(&mut entries);
+        entries
+            .values()
+            .any(|entry| entry.workspace_id == workspace_id && !terminal(entry.state))
+    }
+
     pub(crate) async fn list(&self) -> Vec<Value> {
         let mut entries = self.entries.lock().await;
         retain_processes(&mut entries);

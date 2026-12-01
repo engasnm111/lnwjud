@@ -203,6 +203,7 @@ pub fn stage_legacy_profile(
 
     let summary = stage_legacy_database(&backup_path, &prepared)?;
     let checkpoint_key_copied = copy_checkpoint_key(&source, &backup, &prepared)?;
+    copy_legacy_recovery_trash(&source, &backup, &prepared)?;
     #[cfg(windows)]
     let mut migrated_secrets = crate::windows_secrets::migrate_staged_profile(&source, &prepared)?;
     #[cfg(not(windows))]
@@ -343,6 +344,105 @@ pub(crate) fn copy_profile_file(source: &Path, destination: &Path, limit: u64) -
     }
     output.sync_all()?;
     Ok(true)
+}
+
+/// Copy an ordinary directory tree into a newly created destination without
+/// following links or overwriting entries. The source always remains intact.
+pub(crate) fn copy_recovery_tree(
+    source: &cap_std::fs::Dir,
+    destination: &cap_std::fs::Dir,
+) -> Result<()> {
+    fn visit(
+        source: &cap_std::fs::Dir,
+        destination: &cap_std::fs::Dir,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 128 {
+            return Err(RuntimeError::Limit(
+                "Recovery directory nesting exceeds its limit".to_owned(),
+            ));
+        }
+        for entry in source.entries()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = Path::new(&name);
+            let metadata = source.symlink_metadata(path)?;
+            if source.canonicalize(path)? != path || metadata.file_type().is_symlink() {
+                return Err(RuntimeError::Denied(
+                    "Recovery directory contains linked content".to_owned(),
+                ));
+            }
+            if metadata.is_dir() {
+                destination.create_dir(path)?;
+                visit(
+                    &source.open_dir(path)?,
+                    &destination.open_dir(path)?,
+                    depth + 1,
+                )?;
+            } else if metadata.is_file() {
+                let mut read_options = cap_std::fs::OpenOptions::new();
+                read_options.read(true);
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::OpenOptionsExt;
+                    read_options.custom_flags(libc::O_NONBLOCK);
+                }
+                let mut input = source.open_with(path, &read_options)?;
+                if !input.metadata()?.is_file() {
+                    return Err(RuntimeError::Denied(
+                        "Recovery payload must be an ordinary file".to_owned(),
+                    ));
+                }
+                let mut write_options = cap_std::fs::OpenOptions::new();
+                write_options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::OpenOptionsExt;
+                    write_options.mode(0o600);
+                }
+                let mut output = destination.open_with(path, &write_options)?;
+                if io::copy(&mut input, &mut output)? != metadata.len()
+                    || input.metadata()?.len() != metadata.len()
+                {
+                    return Err(RuntimeError::Conflict(
+                        "Recovery payload changed during copy".to_owned(),
+                    ));
+                }
+                output.sync_all()?;
+            } else {
+                return Err(RuntimeError::Denied(
+                    "Recovery directory contains a special file".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+    visit(source, destination, 0)
+}
+
+fn copy_legacy_recovery_trash(source: &Path, backup: &Path, prepared: &Path) -> Result<()> {
+    use cap_std::{ambient_authority, fs::Dir};
+    let profile = Dir::open_ambient_dir(source, ambient_authority())?;
+    let root = Path::new("recovery-trash");
+    let metadata = match profile.symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_dir() || profile.canonicalize(root)? != root {
+        return Err(RuntimeError::Denied(
+            "Legacy recovery directory is linked or invalid".to_owned(),
+        ));
+    }
+    let original = profile.open_dir(root)?;
+    let backup = Dir::open_ambient_dir(backup, ambient_authority())?;
+    let prepared = Dir::open_ambient_dir(prepared, ambient_authority())?;
+    backup.create_dir(root)?;
+    let saved = backup.open_dir(root)?;
+    copy_recovery_tree(&original, &saved)?;
+    prepared.create_dir(root)?;
+    copy_recovery_tree(&saved, &prepared.open_dir(root)?)?;
+    Ok(())
 }
 
 fn copy_checkpoint_key(source: &Path, backup: &Path, prepared: &Path) -> Result<bool> {

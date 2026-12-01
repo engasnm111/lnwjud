@@ -285,6 +285,94 @@ pub async fn factory_reset(parent: &WebviewWindow, runtime: &RuntimeSession) -> 
         .await
 }
 
+pub async fn confirm_recovery_restore(
+    parent: &WebviewWindow,
+    runtime: &RuntimeSession,
+    mut request: Map<String, Value>,
+) -> IpcResult<Value> {
+    let invalid = || IpcError::new("INVALID_INPUT", "Invalid recovery restore request");
+    let workspace = request
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    let checkpoint = request.get("command").and_then(Value::as_str) == Some("restoreCheckpoint");
+    let id = request
+        .get(if checkpoint {
+            "checkpointId"
+        } else {
+            "recoveryId"
+        })
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    let summary = runtime
+        .request(Map::from_iter([
+            ("command".to_owned(), Value::from("getRecoverySummary")),
+            ("workspaceId".to_owned(), Value::from(workspace)),
+        ]))
+        .await?;
+    let item = summary[if checkpoint {
+        "checkpoints"
+    } else {
+        "trashItems"
+    }]
+    .as_array()
+    .and_then(|items| {
+        items.iter().find(|item| {
+            item[if checkpoint { "id" } else { "recoveryId" }].as_str() == Some(id)
+                && item["workspaceId"].as_str() == Some(workspace)
+        })
+    })
+    .ok_or_else(|| IpcError::new("NOT_FOUND", "Recovery item is no longer available"))?;
+    let paths = if checkpoint {
+        item["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file["path"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        item["relativePath"].as_str().unwrap_or_default().to_owned()
+    };
+    if paths.is_empty() {
+        return Err(invalid());
+    }
+    let (title, description) = if runtime.english() {
+        (
+            "Confirm file recovery",
+            format!(
+                "Restore the selected recovery item in workspace {workspace}? Existing file content may be replaced.\n\n{paths}"
+            ),
+        )
+    } else {
+        (
+            "ยืนยันการกู้คืนไฟล์",
+            format!("กู้คืนรายการที่เลือกในโปรเจกต์ {workspace} หรือไม่? เนื้อหาไฟล์ปัจจุบันอาจถูกแทนที่\n\n{paths}"),
+        )
+    };
+    if AsyncMessageDialog::new()
+        .set_parent(parent)
+        .set_title(title)
+        .set_description(description)
+        .set_level(MessageLevel::Warning)
+        .set_buttons(MessageButtons::YesNo)
+        .show()
+        .await
+        != MessageDialogResult::Yes
+    {
+        return Err(IpcError::new(
+            "CANCELLED",
+            if runtime.english() {
+                "Recovery cancelled"
+            } else {
+                "ยกเลิกการกู้คืน"
+            },
+        ));
+    }
+    request.insert("userConfirmed".to_owned(), Value::Bool(true));
+    runtime.request(request).await
+}
+
 pub async fn schedule_backup_restore(
     parent: &WebviewWindow,
     runtime: &RuntimeSession,
