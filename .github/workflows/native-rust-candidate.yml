@@ -11,6 +11,9 @@ on:
       - 'packages/shared/**'
       - 'scripts/verify-native-*'
       - 'scripts/build-native-unix-package.sh'
+      - 'scripts/prepare-native-appimage-tools.sh'
+      - 'scripts/build-native-windows-setup.ps1'
+      - 'scripts/package-windows.ps1'
       - 'scripts/build-windows-containment-helper.ps1'
       - 'docs/architecture/TOOL_CONTRACT.md'
       - 'config/**'
@@ -26,6 +29,9 @@ on:
       - 'packages/shared/**'
       - 'scripts/verify-native-*'
       - 'scripts/build-native-unix-package.sh'
+      - 'scripts/prepare-native-appimage-tools.sh'
+      - 'scripts/build-native-windows-setup.ps1'
+      - 'scripts/package-windows.ps1'
       - 'scripts/build-windows-containment-helper.ps1'
       - 'docs/architecture/TOOL_CONTRACT.md'
       - 'config/**'
@@ -146,6 +152,18 @@ jobs:
             "LNWJUD_CI_CONTAINMENT=$containment"
           )
 
+      - name: Verify protected attempt ledger capacity and crash recovery
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet build native/windows-containment-helper/tests/ContainmentNativeTests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fixture = 'native/windows-containment-helper/tests/bin/Release/net8.0/win-x64/ContainmentNativeTests.exe'
+          & $fixture attempt-history-capacity-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $fixture attempt-history-rpc-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build and test the Rust apps
         shell: bash
         run: |
@@ -214,6 +232,7 @@ jobs:
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -CleanInstall -ExerciseDesktop
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ExerciseDesktop -ExerciseRunningGuard
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -FlatLegacy -ExerciseDesktop
+          & scripts/verify-native-windows-portable.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -EvidenceDirectory $env:LNWJUD_CANDIDATE_EVIDENCE
 
       - name: Exercise the native Unix package layout and renderer
         if: runner.os != 'Windows'

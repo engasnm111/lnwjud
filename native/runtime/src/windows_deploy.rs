@@ -189,13 +189,17 @@ pub fn activate_stdio(root: &Path, release: &str) -> Result<()> {
         return Err(invalid_payload());
     }
     let legacy_desktop = desktop_payload::uses_legacy_desktop_stdio(&payload)?;
+    let portable = portable_layout(&root)?;
+    if portable && legacy_desktop {
+        return Err(invalid_payload());
+    }
     let rollback = checked_subdirectory(&native, "rollback")?;
     let receipt_path = rollback.join(STDIO_RECEIPT);
     let launcher = root.join(STDIO_LAUNCHER);
     let current = read_small_file(&launcher, LAUNCHER_LIMIT)?;
     let mut receipt = match read_stdio_receipt(&receipt_path)? {
         Some(receipt) => {
-            check_stdio_state(&receipt, current.as_deref())?;
+            check_stdio_state(&receipt, current.as_deref(), portable)?;
             receipt
         }
         None => StdioReceipt {
@@ -211,7 +215,11 @@ pub fn activate_stdio(root: &Path, release: &str) -> Result<()> {
         let bytes = serde_json::to_vec(&receipt).map_err(|_| invalid_payload())?;
         replace_small_file(&rollback, &receipt_path, &bytes)?;
     }
-    let next = stdio_launcher(release, legacy_desktop);
+    let next = if portable {
+        portable_stdio_launcher(release)
+    } else {
+        stdio_launcher(release, legacy_desktop)
+    };
     if current.as_deref() != Some(next.as_bytes()) {
         replace_small_file(&root, &launcher, next.as_bytes())?;
     }
@@ -228,7 +236,7 @@ pub fn restore_stdio(root: &Path) -> Result<()> {
     };
     let launcher = root.join(STDIO_LAUNCHER);
     let current = read_small_file(&launcher, LAUNCHER_LIMIT)?;
-    check_stdio_state(&receipt, current.as_deref())?;
+    check_stdio_state(&receipt, current.as_deref(), portable_layout(&root)?)?;
     if current == receipt.original {
         return Ok(());
     }
@@ -240,12 +248,16 @@ pub fn restore_stdio(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_stdio_state(receipt: &StdioReceipt, current: Option<&[u8]>) -> Result<()> {
+fn check_stdio_state(receipt: &StdioReceipt, current: Option<&[u8]>, portable: bool) -> Result<()> {
     if current == receipt.original.as_deref()
         || receipt.releases.iter().any(|release| {
-            [false, true]
-                .into_iter()
-                .any(|desktop| current == Some(stdio_launcher(release, desktop).as_bytes()))
+            if portable {
+                current == Some(portable_stdio_launcher(release).as_bytes())
+            } else {
+                [false, true]
+                    .into_iter()
+                    .any(|desktop| current == Some(stdio_launcher(release, desktop).as_bytes()))
+            }
         })
     {
         return Ok(());
@@ -280,6 +292,23 @@ fn stdio_launcher(release: &str, legacy_desktop: bool) -> String {
     };
     format!(
         "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"%~dp0native\\releases\\{release}\\{program}\" --mcp-stdio %*\r\nexit /b %ERRORLEVEL%\r\n"
+    )
+}
+
+fn portable_layout(root: &Path) -> Result<bool> {
+    match read_small_file(&root.join("portable-layout.txt"), 64)? {
+        None => Ok(false),
+        Some(marker) if marker == b"lnwjud-portable-v1" => Ok(true),
+        Some(_) => Err(invalid_payload()),
+    }
+}
+
+fn portable_stdio_launcher(release: &str) -> String {
+    // Environment default avoids duplicate --data-path arguments from clients,
+    // while keeping an unconfigured portable launcher out of the installed profile.
+    stdio_launcher(release, false).replace(
+        "setlocal DisableDelayedExpansion\r\n",
+        "setlocal DisableDelayedExpansion\r\nset \"LNWJUD_DATA_PATH=%~dp0data\"\r\n",
     )
 }
 
@@ -407,6 +436,17 @@ mod tests {
         fs::remove_file(root.join("native/rollback").join(STDIO_RECEIPT))?;
         fs::remove_file(&launcher)?;
         activate_stdio(&root, release)?;
+        restore_stdio(&root)?;
+        assert!(!launcher.exists());
+        // A portable layout has a separate profile even when STDIO clients
+        // supply no data-path. Retrying activation must preserve that contract.
+        fs::remove_file(root.join("native/rollback").join(STDIO_RECEIPT))?;
+        fs::write(root.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
+        activate_stdio(&root, release)?;
+        activate_stdio(&root, release)?;
+        let script = fs::read_to_string(&launcher)?;
+        assert!(script.contains("set \"LNWJUD_DATA_PATH=%~dp0data\"\r\n"));
+        assert!(script.contains("--mcp-stdio %*"));
         restore_stdio(&root)?;
         assert!(!launcher.exists());
         Ok(())

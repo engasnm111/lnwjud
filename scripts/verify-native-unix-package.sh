@@ -27,6 +27,11 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$work/packages" "$work/extracted"
+if [ "$(uname -s)" = Linux ]; then
+    bash "$project/scripts/prepare-native-appimage-tools.sh" "$work/appimage-tools"
+    export LNWJUD_APPIMAGETOOL="$work/appimage-tools/appimagetool"
+    export LNWJUD_APPIMAGE_RUNTIME="$work/appimage-tools/runtime"
+fi
 bash "$project/scripts/build-native-unix-package.sh" --fixture "$runtime" "$desktop" "$work/packages"
 base="lnwjud-$version-$arch-candidate"
 case "$(uname -s)" in
@@ -48,6 +53,18 @@ case "$(uname -s)" in
         dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
             --desktop "$install/lnwjud" --runtime "$install/lnwjud-runtime" \
             --output "$evidence/packaged-desktop.json"
+        image="$work/packages/$base.AppImage"
+        test -x "$image"
+        mkdir "$work/appimage"
+        (cd "$work/appimage" && "$image" --appimage-extract >/dev/null)
+        appdir="$work/appimage/squashfs-root"
+        cmp "$runtime" "$appdir/usr/bin/lnwjud-runtime"
+        cmp "$desktop" "$appdir/usr/bin/lnwjud"
+        test -s "$appdir/usr/share/licenses/lnwjud/LICENSE-lnwjud.txt"
+        test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$image" --mcp-stdio --version)" = "lnwjud-runtime $version"
+        APPIMAGE_EXTRACT_AND_RUN=1 dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
+            --desktop "$image" --runtime "$appdir/usr/bin/lnwjud-runtime" \
+            --output "$evidence/appimage-launch.json"
         ;;
     Darwin)
         (cd "$work/packages" && shasum -a 256 -c SHA256SUMS)
@@ -78,7 +95,7 @@ case "$(uname -s)" in
     *) printf '%s\n' 'Unix package exercise requires Linux or macOS.' >&2; exit 1 ;;
 esac
 # Reuse the actual startup receipt and bind each candidate package to its hash.
-# On Linux the exercise covers the DEB; AppImage needs a separate verified tool/runtime.
+# Linux exercises the DEB and the actual pinned-runtime AppImage launcher.
 node --input-type=module - "$work/packages" "$evidence" <<'EOF'
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -90,8 +107,15 @@ const [packages,evidence]=process.argv.slice(2);
 const launch=JSON.parse(await readFile(join(evidence,'packaged-desktop.json'),'utf8'));
 assert.equal(launch.rendererStarted,true);
 assert.equal(launch.releaseParityVerified,false);
-const names=(await readdir(packages)).filter(name=>/-candidate\.(deb|dmg|zip)$/.test(name)).sort();
-assert.equal(names.length,process.platform==='darwin'?2:1);
+const names=(await readdir(packages)).filter(name=>/-candidate\.(deb|dmg|zip|AppImage)$/.test(name)).sort();
+assert.equal(names.length,2);
+if(process.platform==='linux'){
+ const image=JSON.parse(await readFile(join(evidence,'appimage-launch.json'),'utf8'));
+ assert.equal(image.rendererStarted,true);
+ assert.equal(image.releaseParityVerified,false);
+ assert.equal(image.build.rendererSha256,launch.build.rendererSha256);
+ assert.equal(image.build.runtimeSha256,launch.build.runtimeSha256);
+}
 const artifacts=[];
 for(const name of names){
  const path=join(packages,name);
@@ -103,7 +127,7 @@ await writeFile(join(evidence,'unix-package.json'),JSON.stringify({
  schemaVersion:1,mode:'native-package-fixture',releaseParity:false,
  sourceCommit:launch.sourceCommit,sourceDirty:launch.sourceDirty,platform:launch.platform,architecture:launch.architecture,
  artifacts,packagedBuild:launch.build,rendererStarted:true,
- checks:process.platform==='darwin'?['archive-launch','dmg-bundle','ad-hoc-signature','stdio-launcher']:['deb-layout','extracted-launch','binary-digests','stdio-launcher'],
- notCovered:process.platform==='darwin'?['notarization','real-upgrade','public-updater']:['AppImage','system-install','real-upgrade','public-updater'],
+ checks:process.platform==='darwin'?['archive-launch','dmg-bundle','ad-hoc-signature','stdio-launcher']:['deb-layout','extracted-launch','binary-digests','stdio-launcher','appimage-extract','appimage-launch','appimage-stdio'],
+ notCovered:process.platform==='darwin'?['notarization','real-upgrade','public-updater']:['system-install','real-upgrade','public-updater','appimage-fuse-mount'],
 },null,2)+'\n',{flag:'wx'});
 EOF

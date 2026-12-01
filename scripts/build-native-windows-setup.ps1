@@ -10,7 +10,8 @@ param(
     [ValidatePattern('^lnwjud-native-fixture-[0-9a-f]{32}$')][string] $FixtureId,
     [string] $FixtureInstallFolder,
     [switch] $Trial,
-    [switch] $LocalDevelopment
+    [switch] $LocalDevelopment,
+    [switch] $PortableOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,9 @@ if (-not $FixtureId -and -not $Trial -and -not $LocalDevelopment -and -not $Pari
 }
 if (($Trial -or $LocalDevelopment) -and -not $DesktopDirectory) {
     throw 'A local package requires the verified Rust desktop payload directory.'
+}
+if ($PortableOnly -and ($FixtureId -or $Trial -or -not $DesktopDirectory)) {
+    throw 'Portable requires a full native desktop payload and cannot use a setup fixture or trial.'
 }
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if ($FixtureId) {
@@ -149,11 +153,12 @@ if ($desktopPayload) {
     $desktopSha = (Get-FileHash -LiteralPath $desktopManifest -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 $releaseId = "$version-$($runtimeSha.Substring(0, 12))-$($desktopSha.Substring(0, 12))"
-$name = if ($FixtureId) { 'lnwjud-native-fixture.exe' } elseif ($Trial) { "lnwjud-Setup-$version-trial.exe" } else { "lnwjud-Setup-$version.exe" }
+$name = if ($PortableOnly) { "lnwjud-Portable-$version.exe" } elseif ($FixtureId) { 'lnwjud-native-fixture.exe' } elseif ($Trial) { "lnwjud-Setup-$version-trial.exe" } else { "lnwjud-Setup-$version.exe" }
 $setup = Join-Path $output $name
 $arguments = @(
     '/V2', '/INPUTCHARSET', 'UTF8',
-    "/DAPP_VERSION=$version", "/DRELEASE_ID=$releaseId", "/DSETUP_EXE=$setup",
+    "/DAPP_VERSION=$version", "/DRELEASE_ID=$releaseId",
+    $(if ($PortableOnly) { "/DPORTABLE_EXE=$setup" } else { "/DSETUP_EXE=$setup" }),
     "/DWIN_VERSION=$windowsVersion",
     "/DRUNTIME_EXE=$runtime", "/DDESKTOP_EXE=$desktop",
     "/DRUNTIME_SHA=$runtimeSha", "/DDESKTOP_SHA=$desktopSha",
@@ -177,7 +182,8 @@ if ($FixtureId) {
 if ($Trial) {
     $arguments += @('/DTRIAL_BUILD=1')
 }
-$arguments += (Join-Path $repository 'native/windows-setup/setup.nsi')
+if ($PortableOnly -and -not $containmentPin) { throw 'Portable requires the verified containment payload.' }
+$arguments += (Join-Path $repository $(if ($PortableOnly) { 'native/windows-setup/portable.nsi' } else { 'native/windows-setup/setup.nsi' }))
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setup -PathType Leaf)) {
     throw "NSIS failed with exit code $LASTEXITCODE."
@@ -200,6 +206,15 @@ $receipt = [ordered]@{
         @{ path = if ($desktopPayload) { 'desktop/lnwjud.exe' } else { 'lnwjud-native.exe' }; sha256 = $desktopExecutableSha; bytes = (Get-Item -LiteralPath $desktop).Length }
     )
 }
-$receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $output 'native-windows-setup.json') -Encoding utf8
-Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS') -Value "$setupSha  $name" -Encoding ascii
+if ($PortableOnly) {
+    $receipt['portable'] = $setup
+    $receipt['portableSha256'] = $setupSha
+    $receipt.Remove('setup')
+    $receipt.Remove('setupSha256')
+    $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $output 'native-windows-portable.json') -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS.portable') -Value "$setupSha  $name" -Encoding ascii
+} else {
+    $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $output 'native-windows-setup.json') -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS') -Value "$setupSha  $name" -Encoding ascii
+}
 $receipt | ConvertTo-Json -Depth 6

@@ -22,6 +22,12 @@ An all-users installation registers the verified helper from protected Program F
 
 Production packaging remains gated on full native parity evidence. The user's installed acceptance and exact-commit CI artifacts gate publication. [Release process](RELEASE_PROCESS.md)
 
+### Windows Portable
+
+Version 6 uses a self-extracting native EXE, `lnwjud-Portable-<version>.exe`. Run it from a writable local folder. It verifies the same immutable payload as Setup and keeps its profile in the adjacent `lnwjud-portable/data` directory. The adjacent MCP launcher defaults to this profile, not the installed application's data. It does not register an uninstall entry, create shortcuts or install a protected service. WebView2 must already be installed. Protected service-dependent capabilities require an existing compatible trusted service; Portable does not silently elevate or provide this service on a clean system. Move the entire portable directory with the launcher to preserve local data. Close portable-owned Desktop and MCP processes before replacing the EXE.
+
+`scripts/package-windows.ps1` builds Setup and Portable from the same exact production parity evidence. For a local development build, use the command below with `-PortableOnly` added. `scripts/verify-native-windows-portable.ps1` exercises the isolated extraction, payload identity, profile preservation, actual Desktop launch and rejection of running or damaged releases. The fixture never authorizes public release.
+
 ### Build a normal local Setup before parity is complete
 
 Use `-LocalDevelopment` to build the standard installer named `lnwjud-Setup-<version>.exe` with no Trial label, using the normal per-user/all-users installer flow. The receipt accurately records `mode: local-development`; this is a complete installer of the current development binaries, not certification that all retained features are implemented. The public release path requires exact parity evidence and records `mode: release`. Neither path requires a paid Windows signing certificate.

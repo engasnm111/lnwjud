@@ -20,6 +20,18 @@ if ([int]($rootPackage.version -split '\.', 2)[0] -ge 6) {
     if (-not $OutputDirectory) { $OutputDirectory = $installerDirectory }
     & (Join-Path $PSScriptRoot 'build-native-windows-setup.ps1') -RuntimeExe $RuntimeExe `
         -DesktopDirectory $DesktopDirectory -ParityEvidence $ParityEvidence -OutputDirectory $OutputDirectory -Makensis $Makensis
+    & (Join-Path $PSScriptRoot 'build-native-windows-setup.ps1') -RuntimeExe $RuntimeExe `
+        -DesktopDirectory $DesktopDirectory -ParityEvidence $ParityEvidence -OutputDirectory $OutputDirectory -Makensis $Makensis -PortableOnly
+    $setupReceipt = Get-Content -LiteralPath (Join-Path $OutputDirectory 'native-windows-setup.json') -Raw | ConvertFrom-Json
+    $portableReceipt = Get-Content -LiteralPath (Join-Path $OutputDirectory 'native-windows-portable.json') -Raw | ConvertFrom-Json
+    if ($setupReceipt.releaseId -cne $portableReceipt.releaseId -or $setupReceipt.mode -cne 'release' -or $portableReceipt.mode -cne 'release') {
+        throw 'Setup and Portable must contain the same verified release.'
+    }
+    $assets = @(
+        "$($setupReceipt.setupSha256)  $(Split-Path $setupReceipt.setup -Leaf)",
+        "$($portableReceipt.portableSha256)  $(Split-Path $portableReceipt.portable -Leaf)"
+    )
+    Set-Content -LiteralPath (Join-Path $OutputDirectory 'SHA256SUMS') -Value $assets -Encoding ascii
     return
 }
 $expectedArtifacts = @(
