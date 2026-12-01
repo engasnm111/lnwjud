@@ -8,12 +8,12 @@ Use these documents together:
 - [../../.github/RELEASE_CHECKLIST.md](../../.github/RELEASE_CHECKLIST.md) — current-version automated and manual acceptance evidence.
 - [PACKAGING_WINDOWS.md](PACKAGING_WINDOWS.md) — Windows packaging and clean-machine validation details.
 
-The local authoritative release gate remains:
+For source and test verification on Windows, use the local release gate.
 
 ```powershell
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1 -SkipWindowsPackaging
 ```
 
-Pull-request/non-main CI may use the same gate with `-SkipWindowsPackaging` so expensive NSIS/Portable packaging is not performed twice. The exact `main` SHA must run the full gate, produce the SHA-scoped Windows artifact, and succeed before the version tag is created. Normally that run is the protected `main` push; when a merge credential suppresses the downstream push event, explicitly dispatch `ci.yml` on `main` and require the same exact-SHA artifacts.
+The native Windows build verifies renderer and MCP parity before it writes the production installer. The isolated installer verifier covers clean install, upgrade, and rollback. Publication requires the user's installed confirmation and the exact artifacts from a successful `main` push of `ci.yml`. [Windows packaging](PACKAGING_WINDOWS.md)
 
 Historical verification records in old planning/handoff documents are evidence only. They do not override the canonical release process above.

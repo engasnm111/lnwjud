@@ -63,10 +63,6 @@ import {
   type PdfProviderInstallResult,
   type McpConnectionStatus,
   type PermissionProfileName,
-  type PonytailPolicyContext,
-  type GetPonytailPolicyContextRequest,
-  type SetWorkspacePonytailModeRequest,
-  type SetGoalPonytailModeRequest,
   type ProcessSummary,
   type PurgeRecoveryDataRequest,
   type RestoreCheckpointRequest,
@@ -92,6 +88,7 @@ import {
   type StartProcessRequest,
   type StopProcessRequest,
   type TunnelAuthStatus,
+  type TunnelClientVersions,
   type TunnelOAuthCapabilityStatus,
   type TunnelOAuthLoginStatus,
   type TunnelStatus,
@@ -305,6 +302,14 @@ function tunnelOAuthCapabilityStatus(value: unknown): TunnelOAuthCapabilityStatu
   };
 }
 
+function tunnelClientVersions(value: unknown): TunnelClientVersions | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || (value.selection !== 'auto' && value.selection !== 'manual' && value.selection !== 'bundled')) {
+    throw new Error('Invalid IPC response');
+  }
+  return { selection: value.selection, selected: nullableString(value.selected), latest: nullableString(value.latest) };
+}
+
 function tunnelStatus(value: unknown): TunnelStatus {
   if (!isRecord(value)) throw new Error('Invalid IPC response');
   const state = value.state;
@@ -318,6 +323,7 @@ function tunnelStatus(value: unknown): TunnelStatus {
   const auth = tunnelAuthStatus(value.auth);
   const oauth = tunnelOAuthCapabilityStatus(value.oauth);
   const configuredClientPath = value.configuredClientPath === undefined ? undefined : nullableString(value.configuredClientPath);
+  const clientVersions = tunnelClientVersions(value.clientVersions);
   return {
     state,
     source,
@@ -328,6 +334,7 @@ function tunnelStatus(value: unknown): TunnelStatus {
     ...(oauth === undefined ? {} : { oauth }),
     clientPath: nullableString(value.clientPath),
     ...(configuredClientPath === undefined ? {} : { configuredClientPath }),
+    ...(clientVersions === undefined ? {} : { clientVersions }),
     profileExists: booleanField(value, 'profileExists'),
     message: nullableString(value.message),
     logPath: nullableString(value.logPath),
@@ -345,6 +352,7 @@ function remoteMcpStatus(value: unknown): RemoteMcpStatus {
     || (transport !== 'ngrok' && transport !== 'cloudflare' && transport !== 'custom' && transport !== 'local')) throw new Error('Invalid IPC response');
   const automaticInstallMethod = value.automaticInstallMethod;
   if (automaticInstallMethod !== 'windows_store' && automaticInstallMethod !== 'homebrew' && automaticInstallMethod !== null) throw new Error('Invalid IPC response');
+  const cloudflaredVersions = tunnelClientVersions(value.cloudflaredVersions);
   return {
     state,
     provider,
@@ -354,6 +362,7 @@ function remoteMcpStatus(value: unknown): RemoteMcpStatus {
     automaticInstallMethod,
     hasAuthtoken: booleanField(value, 'hasAuthtoken'),
     ngrokPath: nullableString(value.ngrokPath),
+    ...(cloudflaredVersions === undefined ? {} : { cloudflaredVersions }),
     localMcpUrl: nullableString(value.localMcpUrl),
     localGatewayUrl: nullableString(value.localGatewayUrl),
     configuredGatewayUrl: nullableString(value.configuredGatewayUrl),
@@ -502,42 +511,6 @@ function engineeringHarnessDiagnosticResponse(value: unknown): Exclude<UserSetti
 function ponytailModeResponse(value: unknown): 'off' | 'lite' | 'full' | 'ultra' {
   if (value === 'off' || value === 'lite' || value === 'full' || value === 'ultra') return value;
   throw new Error('Invalid IPC response');
-}
-
-function ponytailModeOverrideResponse(value: unknown): 'inherit' | 'off' | 'lite' | 'full' | 'ultra' {
-  if (value === 'inherit') return value;
-  return ponytailModeResponse(value);
-}
-
-function ponytailPolicySourceResponse(value: unknown): 'goal' | 'workspace' | 'global' | 'default' {
-  if (value === 'goal' || value === 'workspace' || value === 'global' || value === 'default') return value;
-  throw new Error('Invalid IPC response');
-}
-
-function ponytailPolicyContext(value: unknown): PonytailPolicyContext {
-  if (!isRecord(value) || !Array.isArray(value.activeGoals)) throw new Error('Invalid IPC response');
-  return {
-    workspaceId: stringField(value, 'workspaceId'),
-    globalMode: ponytailModeResponse(value.globalMode),
-    workspaceMode: ponytailModeOverrideResponse(value.workspaceMode),
-    effectiveWorkspaceMode: ponytailModeResponse(value.effectiveWorkspaceMode),
-    effectiveWorkspaceSource: ponytailPolicySourceResponse(value.effectiveWorkspaceSource),
-    activeGoals: value.activeGoals.map((goal) => {
-      if (!isRecord(goal)) throw new Error('Invalid IPC response');
-      const blocked = goal.editBlockedReason;
-      if (blocked !== null && blocked !== 'live_lease' && blocked !== 'live_continuation' && blocked !== 'live_mutation') throw new Error('Invalid IPC response');
-      return {
-        goalId: stringField(goal, 'goalId'),
-        goalKey: stringField(goal, 'goalKey'),
-        mode: ponytailModeOverrideResponse(goal.mode),
-        revision: integerField(goal, 'revision'),
-        effectiveMode: ponytailModeResponse(goal.effectiveMode),
-        effectiveSource: ponytailPolicySourceResponse(goal.effectiveSource),
-        editable: booleanField(goal, 'editable'),
-        editBlockedReason: blocked,
-      };
-    }),
-  };
 }
 
 function integerField(value: Record<string, unknown>, field: string): number {
@@ -842,7 +815,7 @@ function installActivitySnapshot(value: unknown): InstallActivitySnapshot {
       if (!isRecord(entry)) throw new Error('Invalid IPC response');
       const kind = entry.kind;
       const phase = entry.phase;
-      if (kind !== 'app_update' && kind !== 'ngrok' && kind !== 'pdf_provider') throw new Error('Invalid IPC response');
+      if (kind !== 'app_update' && kind !== 'ngrok' && kind !== 'pdf_provider' && kind !== 'tunnel-client' && kind !== 'cloudflared') throw new Error('Invalid IPC response');
       if (phase !== 'preparing' && phase !== 'downloading' && phase !== 'verifying' && phase !== 'installing' && phase !== 'finalizing') throw new Error('Invalid IPC response');
       const progress = entry.progressPercent;
       if (progress !== null && (typeof progress !== 'number' || !Number.isFinite(progress) || progress < 0 || progress > 100)) throw new Error('Invalid IPC response');
@@ -1341,23 +1314,6 @@ function setUserSettings(request: SetUserSettingsRequest): Promise<{ readonly se
   });
 }
 
-function getPonytailPolicyContext(request: GetPonytailPolicyContextRequest): Promise<PonytailPolicyContext> {
-  if (!isRecord(request) || typeof request.workspaceId !== 'string' || request.workspaceId.trim().length === 0) return Promise.reject(new Error('Invalid IPC request'));
-  return invoke(ipcChannels.getPonytailPolicyContext, { workspaceId: request.workspaceId }).then(ponytailPolicyContext);
-}
-
-function setWorkspacePonytailMode(request: SetWorkspacePonytailModeRequest): Promise<PonytailPolicyContext> {
-  if (!isRecord(request) || typeof request.workspaceId !== 'string' || request.workspaceId.trim().length === 0) return Promise.reject(new Error('Invalid IPC request'));
-  const mode = ponytailModeOverrideResponse(request.mode);
-  return invoke(ipcChannels.setWorkspacePonytailMode, { workspaceId: request.workspaceId, mode }).then(ponytailPolicyContext);
-}
-
-function setGoalPonytailMode(request: SetGoalPonytailModeRequest): Promise<PonytailPolicyContext> {
-  if (!isRecord(request) || typeof request.workspaceId !== 'string' || request.workspaceId.trim().length === 0 || typeof request.goalId !== 'string' || request.goalId.trim().length === 0 || !Number.isSafeInteger(request.expectedRevision) || request.expectedRevision < 0) return Promise.reject(new Error('Invalid IPC request'));
-  const mode = ponytailModeOverrideResponse(request.mode);
-  return invoke(ipcChannels.setGoalPonytailMode, { workspaceId: request.workspaceId, goalId: request.goalId, expectedRevision: request.expectedRevision, mode }).then(ponytailPolicyContext);
-}
-
 function chooseWorkflowDataFile(): Promise<{ readonly filePath: string | null }> {
   return invoke(ipcChannels.chooseWorkflowDataFile).then((value: unknown) => {
     if (!isRecord(value)) throw new Error('Invalid IPC response');
@@ -1676,9 +1632,6 @@ const api: LnwjudApi = {
   setTunnelClientPath,
   setLocale,
   setUserSettings,
-  getPonytailPolicyContext,
-  setWorkspacePonytailMode,
-  setGoalPonytailMode,
   chooseTunnelClientPath,
   chooseWorkflowDataFile,
   generateWorkflowMapping: (request: {workspaceId:string;templatePath:string;sheet:string}): Promise<{filePath:string}> => {

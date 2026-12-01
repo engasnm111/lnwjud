@@ -1,31 +1,19 @@
-# คู่มือใช้งาน lnwjud v5.9.7 (ภาษาไทย)
+# คู่มือใช้งาน lnwjud v6.0.0 (ภาษาไทย)
 
 lnwjud คือ cross-platform local AI-agent runtime / MCP gateway สำหรับให้ ChatGPT, Codex และ MCP client อื่นทำงานกับเครื่องของคุณ เช่น อ่าน/ค้น/แก้ไฟล์, Git, รันโปรเซส และเครื่องมือพัฒนาอื่น ๆ โดยงานจริงยังทำบนเครื่องของคุณ ความสามารถ Windows-only เช่น WSL, Registry และ Windows Sandbox จะไม่แสดงเป็นพร้อมใช้งานบน macOS/Linux
 
-คู่มือนี้อัปเดตตาม source `v5.9.7`; public release `v5.9.7` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v5.9.7)
+คู่มือนี้อัปเดตตาม source `v6.0.0` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release `v5.9.7` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v5.9.7)
 
-> สำหรับผู้ใช้ package ของ lnwjud **ไม่ต้องติดตั้ง Node.js และไม่ต้องดาวน์โหลด `tunnel-client` เอง** ตัว build จาก source `v5.8.1` รวม official OpenAI `tunnel-client v0.0.16` ที่ตรงกับ OS/architecture พร้อม SHA-256/provenance ส่วน release รุ่นก่อนหน้าอาจ bundle เวอร์ชันต่างกัน ให้ยึดหลักฐานของไฟล์ที่ดาวน์โหลดจริง
+รุ่น Rust ใช้ Tauri เปิดหน้า React Agent Control Center เดิม การทดสอบแบบแยกข้อมูลบน Windows ครอบคลุมการติดตั้งใหม่และการอัปเกรดโปรไฟล์ 5.x ทั้งแบบ flat และ slots โปรแกรมทำงานบนโปรไฟล์ใหม่พร้อมสำรองข้อมูลที่ตรวจ SHA-256 แล้ว เมื่อย้อนกลับ ระบบคืนทางลัดและตัวเปิด MCP เดิมพร้อมเก็บโปรไฟล์ทั้งสองไว้ [การทดสอบตัวติดตั้ง Windows](development/PACKAGING_WINDOWS.md)
 
-## Auto Updater v5.9.2: ติดตั้งอัปเดตได้จากในแอป ด้วยการยืนยันหนึ่งครั้ง
+โหมด **Auto** ของรุ่น Rust ตรวจสอบและดาวน์โหลด OpenAI หรือ Cloudflare tunnel dependency ที่ขาดให้ตรงสถาปัตยกรรม โหมด **Manual** เก็บพาธที่ผู้ใช้ตั้งไว้ หากเตรียมไฟล์อัปเดตแล้วและ Tunnel กำลังทำงาน โปรแกรมจะรอให้ผู้ใช้ยืนยันก่อนรีสตาร์ต Tunnel การเผยแพร่รุ่น Rust ยังต้องผ่านการทดสอบความสามารถ Desktop และ MCP ที่คงไว้ รวมถึงการติดตั้งทดสอบจากผู้ใช้ [ขั้นตอนเผยแพร่](development/RELEASE_PROCESS.md)
 
-v5.9.2 ใช้ **ปุ่มเลขเวอร์ชันมุมซ้ายบนเพียงจุดเดียว** สำหรับตรวจ GitHub Releases ดาวน์โหลดแพ็กเกจรุ่นใหม่ และขอให้ยืนยันเวอร์ชันเป้าหมายหนึ่งครั้ง เมื่อยืนยันแล้ว lnwjud จะรอให้งานที่กำลังทำจบ หยุด Tunnel ตรวจไฟล์ที่ดาวน์โหลดด้วย SHA-256 ที่บันทึกไว้ตอนดาวน์โหลด ติดตั้งแบบ Silent ผ่านตัวติดตั้งของแพลตฟอร์ม แล้วเปิดแอปใหม่ให้เอง UAC หรือสิทธิ์ของระบบปฏิบัติการยังต้องอนุญาตตามปกติ
+แพ็กเกจที่เผยแพร่แล้วมี runtime สำหรับ Desktop และตัวเปิด MCP ในตัว ผู้ใช้จึงเปิดแอปได้โดยไม่ต้องติดตั้ง Node.js แยกหรือดาวน์โหลด `tunnel-client` เอง ให้ยึดเวอร์ชันและหลักฐานของไฟล์บนหน้า Release ที่ดาวน์โหลดจริง
 
-การติดตั้งอัตโนมัติแบบ zero-click (ติดตั้งเองเมื่อปิดโปรแกรมโดยไม่มีการยืนยัน) ยัง **ปิดอยู่** และ macOS ยังไม่มีการปล่อยไบนารีจนกว่าการทดสอบ native containment ของ #216 จะผ่าน Windows Setup ใช้ `latest.yml` ส่วน Portable ใช้ `portable.yml` และแทนที่ไฟล์ตัวเองแทนการใช้ตัวติดตั้ง
-
-## ข้อจำกัดและสถานะรับมอบ v5.9.0
-
-Issue #213–#217 และ #219 ยังไม่รับมอบครบทั้งชุด โดย #216 ยังขาด native containment ที่ควบคุม process ลูกซึ่งหลุด process group บน macOS ได้อย่างปลอดภัย ปัจจุบัน macOS จึงปฏิเสธ durable shell และ managed process writer ใหม่ก่อนเปิด process และเก็บ reservation ที่ยังพิสูจน์ไม่ได้ ส่วน Windows ยังต้องตรวจ installer และบริการจากโค้ดสุดท้าย ดู [สถานะรับมอบและหลักฐานตามรุ่น](codebase/2026-10-20-v5.9.0-issues-213-217-acceptance.md)
-
-## Ponytail สำหรับงานเขียนโค้ด (รวมใน Source v5.9.0)
-
-Source รุ่น v5.9.0 มี Skill แบบเอกสารของ [Ponytail v5.3.2](https://github.com/DietrichGebert/ponytail/releases/tag/v5.3.2) รุ่น Stable ล่าสุด ณ 21 ตุลาคม 2026 ครบ 6 รายการ ได้แก่ `ponytail`, `ponytail-review`, `ponytail-audit`, `ponytail-debt`, `ponytail-gain` และ `ponytail-help` โดยตรึง Commit และ MIT License เพื่อให้ตรวจสอบแหล่งที่มาได้ ไม่ติดตั้ง Hook หรือสคริปต์ภายนอกโดยอัตโนมัติ
-
-โหมดเริ่มต้นคือ **OFF** ผู้ใช้เลือก Lite, Full หรือ Ultra ได้ผ่านการตั้งค่าที่รองรับ โดยลำดับการตั้งค่าคือ **Goal > Workspace > Global** โหมด Ponytail ไม่ข้าม Writer Lease หรือข้อบังคับความปลอดภัย การทดสอบการทำงานบนแพ็กเกจที่ติดตั้งยังเป็นส่วนหนึ่งของ Release Acceptance v5.9.0 และ **ไม่ได้ถือว่าผ่าน** เพียงเพราะมี Skill อยู่ใน Source อ่านรายละเอียดได้ใน [คู่มือ Ponytail](PONYTAIL.md)
-
-คู่มือ target ใหม่:
+คู่มือติดตั้งแพ็กเกจที่เผยแพร่แล้ว
 
 - [ติดตั้งบน macOS 13+](INSTALL_MACOS.md) (arm64/x64)
-- [ติดตั้งบน Linux](INSTALL_LINUX.md) (Ubuntu 24.04 LTS x64; arm64 เป็น preview ที่ใช้ artifact ตรงสถาปัตยกรรม)
+- [ติดตั้งบน Linux](INSTALL_LINUX.md) (Ubuntu 24.04 LTS x64 และ arm64)
 
 ทั้งสามระบบใช้ core MCP/Workspace ชุดเดียวกันและเลือก provider ตาม host ตอน
 เริ่มโปรแกรม ส่วน WSL, Registry, Windows Sandbox, Windows PDF installer และ
@@ -40,7 +28,7 @@ Outlook/COM ยังคงเป็น Windows-only และจะรายง
 
 - Windows 10/11 x64
 - macOS 13+ arm64/x64
-- Linux x64 บน Ubuntu 24.04 LTS (Linux arm64 มี artifact แยก แต่ยังเป็น preview)
+- Linux x64 หรือ arm64 บน Ubuntu 24.04 LTS
 
 สำหรับ v4.11.0 ตัวโปรแกรมแยก compatibility profile ตามระบบ: Windows 10 x64 ใช้ software rendering เป็นค่าเริ่มต้นเพื่อลดปัญหาหน้าจอ Electron/Chromium ค้าง, วาดไม่ครบ หรือบาง control กดไม่ได้บน GPU/driver รุ่นเก่า ส่วน Windows 11 x64 ยังใช้ hardware acceleration ตามปกติ
 
@@ -57,7 +45,7 @@ Outlook/COM ยังคงเป็น Windows-only และจะรายง
 - การโหลด ZIP `tunnel-client` เอง
 - การพิมพ์ `tunnel-client init` ใน PowerShell เอง
 
-Windows release ปัจจุบันเป็น **x64 เท่านั้น** ไม่รองรับ Windows 32-bit และไม่ได้ทำ target สำหรับ Windows 7/8/8.1. macOS มี package arm64/x64 และ Linux มี package x64 พร้อม Linux arm64 preview ที่ต้องเลือก artifact ให้ตรงสถาปัตยกรรม
+Windows release ปัจจุบันเป็น **x64 เท่านั้น** ไม่รองรับ Windows 32-bit และไม่ได้ทำ target สำหรับ Windows 7/8/8.1. macOS มี package arm64/x64 และ Linux มีแพ็กเกจ x64 และ arm64 ให้เลือกตามสถาปัตยกรรม
 
 Node.js, pnpm และ Git จำเป็นเฉพาะกรณีพัฒนา/build จาก source ตามหัวข้อท้ายเอกสาร
 
@@ -249,6 +237,10 @@ ChatGPT → OpenAI Secure MCP Tunnel → bundled tunnel-client → lnwjud Deskto
 
 หน้า **บันทึกการทำงาน / Work Log** แสดง TASK / RESULT / ERROR พร้อม Workspace และ Session เพื่อแยกงานหลายแชท/หลายโปรเจกต์
 
+ใน Native Runtime รุ่น 6.0.0 รายการใหม่ของ shell, project runner, Git และ managed process เก็บรายละเอียดที่เกี่ยวข้อง เช่น คำสั่ง, executable, arguments, working directory, exit code, timeout, stdout/stderr หรือ process log แบบจำกัดขนาด กดดูเพิ่มเพื่ออ่านหลายบรรทัด ค้นหา คัดลอก หรือส่งออกข้อมูลที่บันทึกไว้ได้ การแก้ไฟล์จะแสดงพาธ จำนวน bytes/บรรทัด และตัวอย่างข้อความก่อน–หลังแบบจำกัดขนาดเมื่อไม่พบลักษณะข้อมูลอ่อนไหว ไม่เก็บเนื้อหาไฟล์ที่เขียนทั้งหมด
+
+คำสั่งและผลลัพธ์ที่ตรวจพบลักษณะ credential จะถูกละไว้ทั้งฟิลด์ การตรวจนี้เป็น best-effort ไม่สามารถรับประกันว่าจะตรวจพบความลับทุกรูปแบบ ข้อมูลละเอียดถูกเก็บใน local audit database และอาจอยู่ในไฟล์ export/backup ที่ผู้ใช้สร้าง ควรตรวจข้อมูลก่อนแชร์ ไม่ควรใส่ความลับลงในคำสั่งหรือ output โดยตรง ประวัติที่เคยเก็บเพียงจำนวน bytes ไม่สามารถกู้ข้อความเดิมย้อนหลังจาก Work Log ได้
+
 ตั้งแต่ v4.61.0 เมื่อเริ่มพิมพ์ค้นหา Work Log ระบบจะตรึงรายการเป็น snapshot ณ ตอนเริ่มค้นหา ข้อความใหม่ที่เข้ามาจะไม่แทรกหรือดันผลลัพธ์ให้กระโดดระหว่างค้นหา; เมื่อล้างคำค้นจึงกลับไปแสดง feed ล่าสุดทันที. Live Logs ทุกแท็บใช้พฤติกรรมเดียวกัน และปุ่ม **Pause** จะตรึง feed จริง ๆ; **Follow** จะกลับไปรับรายการใหม่เมื่อไม่มีคำค้นค้างอยู่. ตั้งแต่ v4.62.0 snapshot จะตรึงข้อมูล Workspace ที่ใช้กรอง/แสดงผลไปพร้อมกันด้วย จึงไม่เกิดการโหลด full-detail search ซ้ำทุกครั้งที่ dashboard refresh ขณะกำลังค้นหา
 
 ใน v4.11.0:
@@ -433,38 +425,8 @@ lnwjud-mcp-stdio.cmd --workspace E:\projects\my-app
 
 ครั้งแรกต้องระบุ `--workspace` (หรือเพิ่มโปรเจกต์ไว้ก่อน) ระบบจะไม่เดา drive เริ่มต้นจาก `C:`/home/current directory
 
-launcher ใช้ packaged Electron host และไม่ต้องลง Node.js system-wide
+สำหรับรุ่นเผยแพร่ 5.9.7 launcher ใช้ Electron host; สำหรับ source 6.0.0 launcher ใช้ `lnwjud-runtime.exe --mcp-stdio` โดยตรง ทั้งสองแบบไม่ต้องลง Node.js system-wide สำหรับการใช้งาน MCP ที่ติดตั้งแล้ว
 
-## 15. Build จาก source
+## 15. Build Rust จาก source
 
-เฉพาะนักพัฒนา:
-
-- Windows 10/11 x64
-- Node.js 24.x
-- Git
-- Corepack
-- pnpm 10.15.0 ตาม repo
-
-```powershell
-git clone https://github.com/engasnm111/lnwjud.git
-Set-Location .\lnwjud
-corepack enable
-corepack pnpm@10.15.0 install --frozen-lockfile
-corepack pnpm@10.15.0 typecheck
-corepack pnpm@10.15.0 test
-corepack pnpm@10.15.0 build
-corepack pnpm@10.15.0 package:windows
-```
-
-`package:windows`, `package:macos` และ `package:linux` จะเลือกและดาวน์โหลด official OpenAI tunnel-client v0.0.16 สำหรับ **OS/architecture target นั้น** เท่านั้น ตรวจ SHA-256/provenance/version ที่ pin ไว้ แล้ว bundle binary เข้า package อัตโนมัติ ถ้า target tuple ไม่ตรงหรือหลักฐานไม่ผ่าน build จะหยุดทันที End user ที่ใช้ release ไม่ต้องทำขั้นตอนนี้
-
-ไฟล์ที่ได้จะอยู่ที่:
-
-```text
-apps/desktop/dist/installers/lnwjud-Setup-5.9.7.exe
-apps/desktop/dist/installers/lnwjud-Portable-5.9.7.exe
-apps/desktop/dist/installers/latest.yml
-apps/desktop/dist/installers/portable.yml
-```
-
-ดูรายละเอียด architecture/tool catalog เพิ่มเติมที่ `README.md`, `docs/mcp/MCP_TOOL_CATALOG.md` และ `docs/architecture/`
+ทำตามขั้นตอนใน [คู่มือ build Rust Desktop](../FULL_README.md#build-the-rust-desktop-from-source) เพื่อเปิดแอปด้วยโปรไฟล์แยกสำหรับทดสอบ จากนั้นใช้ [คู่มือแพ็กเกจ Windows](development/PACKAGING_WINDOWS.md) เพื่อตรวจตัวติดตั้งและการย้อนกลับ รุ่นที่เผยแพร่แล้วมีขั้นตอน build จาก tag ของตัวเอง [Build the published 5.x reference](../FULL_README.md#build-the-published-5x-reference)

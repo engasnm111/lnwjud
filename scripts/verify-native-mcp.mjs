@@ -1,0 +1,762 @@
+import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import console from 'node:console';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import process from 'node:process';
+import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
+
+const { fetch } = globalThis;
+const binary = resolve(process.argv[2] ?? `native/runtime/target/debug/lnwjud-runtime${process.platform === 'win32' ? '.exe' : ''}`);
+const legacy = '2025-11-25';
+const modern = '2026-07-28';
+const clientInfo = { name: 'lnwjud-native-contract', version: '1.0.0' };
+const fixtureText = 'ข้อความทดสอบ\r\nsecond line\r\n';
+const tempRoot = await realpath(tmpdir());
+const folder = await mkdtemp(join(tempRoot, 'lnwjud-native-mcp-'));
+const verifyWindowsEngineering = process.platform === 'win32' && process.env.LNWJUD_VERIFY_WINDOWS_ENGINEERING === '1';
+const timeout = globalThis.AbortSignal.timeout(verifyWindowsEngineering ? 120_000 : 20_000);
+let requestId = 0;
+
+try {
+  const workspace = join(folder, 'workspace');
+  await mkdir(workspace);
+  await writeFile(join(workspace, 'fixture.txt'), fixtureText);
+  await mkdir(join(workspace, 'build'));
+  await writeFile(join(workspace, 'build', 'artifact.txt'), fixtureText);
+  await writeFile(join(workspace, 'sample.generated.txt'), fixtureText);
+  await writeFile(join(folder, 'outside.txt'), 'outside the approved directory');
+  const git = (...args) => promisify(execFile)('git', ['-C', workspace,
+    '-c', 'user.name=lnwjud fixture', '-c', 'user.email=fixture@invalid.example', '-c', 'commit.gpgSign=false', ...args],
+  { windowsHide: true, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(folder, 'empty.gitconfig') } });
+  await git('init', '--initial-branch=main');
+  await writeFile(join(workspace, 'tracked.md'), 'original\n');
+  await git('add', '--', 'tracked.md');
+  await git('commit', '-m', 'Native contract fixture');
+  await writeFile(join(workspace, 'tracked.md'), 'updated content\n');
+
+  const args = ['--workspace', workspace, '--data-path', join(folder, 'data')];
+  await withHost([...args, '--mcp-stdio'], verifyStdio);
+  const desktopProfile = join(folder, 'desktop-profile');
+  await withHost(['--desktop-ipc', '--data-path', desktopProfile], async (desktop) => {
+    const lines = createInterface({ input: desktop.stdout });
+    try {
+      const desktopRequest = desktopRequests(desktop, lines);
+      const project = await desktopRequest('addProject', { path: workspace });
+      assert.ok(project.id);
+      const marker = join(desktopProfile, 'profile-stdio-v1.json');
+      assert.ok((await readFile(marker, 'utf8')).trim().length > 32);
+      await withHost(['--mcp-stdio', '--data-path', desktopProfile, '--workspace', workspace], (adapter) =>
+        verifyStdio(adapter, undefined, async (send) => {
+          const args = { workspaceId: project.id, path: 'approved.md', content: 'อนุมัติแล้ว\n', userConfirmed: true };
+          const write = (extra = {}) => send('tools/call', { name: 'write_file', arguments: { ...args, ...extra } });
+          const requested = await write();
+          assert.equal(requested.structuredContent.error.code, 'APPROVAL_REQUIRED');
+          const approvalId = requested.structuredContent.error.approvalId;
+          await assert.rejects(readFile(join(workspace, 'approved.md')), { code: 'ENOENT' });
+          const snapshot = await desktopRequest('snapshot', {});
+          assert.ok(snapshot.pendingApprovals.some((entry) => entry.approvalId === approvalId && entry.target === args.path));
+          assert.equal(await desktopRequest('decideApproval', { approvalId, allow: true }), true);
+          const mismatch = await write({ approvalId, content: 'different content' });
+          assert.equal(mismatch.structuredContent.error.code, 'PERMISSION_DENIED');
+          const accepted = await write({ approvalId });
+          assert.equal(accepted.structuredContent.created, true);
+          assert.equal(await readFile(join(workspace, 'approved.md'), 'utf8'), args.content);
+          const call = async (name, arguments_) =>
+            (await send('tools/call', { name, arguments: arguments_ })).structuredContent;
+          const toolNames = async () => (await send('tools/list', {})).tools.map((tool) => tool.name);
+          const history = await desktopRequest('getCallHistory', {
+            workspaceId: project.id, toolName: 'write_file', transport: 'local_stdio', limit: 20,
+          });
+          assert.ok(history.items.some(item => item.resultCode === 'SUCCESS'));
+          assert.ok(history.items.every(item => item.transport === 'local_stdio'));
+          assert.ok(!(await toolNames()).includes('office_list_worksheets'));
+          await desktopRequest('setOptionalProvider', { provider: 'office', enabled: true });
+          assert.ok((await toolNames()).includes('office_list_worksheets'));
+          await desktopRequest('setOptionalProvider', { provider: 'office', enabled: false });
+          assert.ok(!(await toolNames()).includes('office_list_worksheets'));
+          assert.ok(!(await toolNames()).includes('inspect_workbook'));
+          await desktopRequest('setNativeToolAvailability', { name: 'inspect_workbook', enabled: true });
+          assert.ok((await toolNames()).includes('inspect_workbook'));
+          assert.ok(!(await toolNames()).includes('office_list_worksheets'));
+          await desktopRequest('setNativeToolAvailability', { name: 'inspect_workbook' });
+          assert.ok(!(await toolNames()).includes('inspect_workbook'));
+          await desktopRequest('setNativeToolAvailability', { name: 'search_text', enabled: false });
+          assert.ok(!(await toolNames()).includes('search_text'));
+          assert.equal((await call('search_text', { query: 'updated' })).error.code, 'PERMISSION_DENIED');
+          await desktopRequest('setNativeToolAvailability', { name: 'search_text' });
+          assert.ok((await toolNames()).includes('search_text'));
+          await desktopRequest('setOptionalProvider', { provider: 'browser', enabled: true });
+          const refusedUrl = await call('browser_open_url', { workspaceId: project.id, url: 'file:///outside' });
+          assert.equal(refusedUrl.error.code, 'INVALID_INPUT');
+          await desktopRequest('setOptionalProvider', { provider: 'browser', enabled: false });
+          const editArgs = { workspaceId: project.id, path: args.path, oldText: 'อนุมัติแล้ว', newText: 'แก้ไขแล้ว' };
+          const stale = await call('edit_file', { ...editArgs, expectedOccurrences: 2 });
+          assert.equal(stale.error.code, 'CONFLICT');
+          const awaitingEdit = await call('edit_file', editArgs);
+          assert.equal(awaitingEdit.error.code, 'APPROVAL_REQUIRED');
+          const editApproval = awaitingEdit.error.approvalId;
+          await desktopRequest('decideApproval', { approvalId: editApproval, allow: true });
+          const edited = await call('edit_file', { ...editArgs, approvalId: editApproval });
+          assert.equal(edited.replacements, 1);
+          assert.equal(await readFile(join(workspace, 'approved.md'), 'utf8'), 'แก้ไขแล้ว\n');
+          const activity = await desktopRequest('getActivitySummary');
+          const editRow = activity.workLog.find(row => row.toolName === 'edit_file' && row.kind === 'result' && row.resultCode === 'SUCCESS');
+          assert.ok(editRow?.targetDetail?.detailRef);
+          const full = await desktopRequest('resolveActivityTargetDetail', { detailRef: editRow.targetDetail.detailRef });
+          assert.equal(full.status, 'complete');
+          assert.ok(full.detail.items.includes('oldText: อนุมัติแล้ว'));
+          assert.ok(full.detail.items.includes('newText: แก้ไขแล้ว'));
+          const matches = await desktopRequest('searchActivityTargetDetails', { query: 'แก้ไขแล้ว', candidates: [{id: editRow.id, detailRef: editRow.targetDetail.detailRef}] });
+          assert.deepEqual(matches.matchingIds, [editRow.id]);
+          const exported = await desktopRequest('exportWorkLog', { rowIds: ['audit:' + editRow.id], locale: 'th' });
+          assert.ok(exported.includes('newText: แก้ไขแล้ว'));
+          const checkpoints = await call('list_checkpoints', { workspaceId: project.id });
+          assert.ok(checkpoints.checkpoints.some((item) => item.checkpointId === edited.checkpointId));
+          assert.ok(!JSON.stringify(checkpoints).includes('อนุมัติแล้ว'));
+          const restore = { workspaceId: project.id, checkpointId: edited.checkpointId };
+          const awaitingRestore = await call('restore_checkpoint', restore);
+          assert.equal(awaitingRestore.error.code, 'APPROVAL_REQUIRED');
+          const restoreApproval = awaitingRestore.error.approvalId;
+          await desktopRequest('decideApproval', { approvalId: restoreApproval, allow: true });
+          const restored = await call('restore_checkpoint', { ...restore, approvalId: restoreApproval });
+          assert.notEqual(restored.checkpointId, edited.checkpointId);
+          assert.equal(await readFile(join(workspace, 'approved.md'), 'utf8'), args.content);
+          if (verifyWindowsEngineering) {
+            await verifyContainedJob(send, desktopProfile, workspace, project.id);
+          }
+        }));
+      const denied = spawnSync(binary,
+        ['--mcp-stdio', '--data-path', desktopProfile, '--workspace', folder],
+        { encoding: 'utf8', timeout: 5_000, windowsHide: true });
+      assert.equal(denied.status, 1, JSON.stringify(denied));
+      assert.match(denied.stderr, /outside its configured allowed roots|registered Active Project/);
+      const exited = once(desktop, 'exit');
+      desktop.stdin.end();
+      const [status] = await exited;
+      assert.equal(status, 0);
+      await assert.rejects(readFile(marker), {code: 'ENOENT'});
+    } finally {
+      lines.close();
+    }
+  });
+  await verifyDesktopAttachesToHeadlessProfile(desktopProfile);
+  if (process.env.LNWJUD_VERIFY_NATIVE_SCHEDULED_PREPARE === '1') {
+    await verifySchedulePreparation(join(folder, 'native-scheduled-profile'), workspace);
+  }
+  const token = randomBytes(32).toString('hex');
+  const tokenPath = join(folder, 'http.token');
+  await writeFile(tokenPath, token, { mode: 0o600 });
+  await withHost(
+    [...args, '--listen', '127.0.0.1:0', '--http-token-file', tokenPath],
+    (child) => verifyHttp(child, token),
+  );
+  if (process.env.LNWJUD_VERIFY_LEGACY === '1') await verifyLegacyProfile(workspace);
+  process.stdout.write('Native MCP verified over STDIO and Streamable HTTP (2025-11-25 and 2026-07-28).\n');
+} finally {
+  assert.equal(dirname(await realpath(folder)), tempRoot);
+  await rm(folder, { recursive: true, force: true });
+}
+
+async function withHost(args, verify) {
+  const child = spawn(binary, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk).slice(-8192);
+  });
+  const abort = () => child.kill();
+  timeout.addEventListener('abort', abort, { once: true });
+  try {
+    await once(child, 'spawn');
+    await verify(child);
+  } catch (error) {
+    if (stderr.trim()) console.error(stderr.trim());
+    throw error;
+  } finally {
+    timeout.removeEventListener('abort', abort);
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const closed = once(child, 'exit');
+      child.kill();
+      await closed;
+    }
+  }
+}
+
+function desktopRequests(child, lines) {
+  const reader = lines[Symbol.asyncIterator]();
+  let sequence = 0;
+  return async (command, fields = {}) => {
+    child.stdin.write(`${JSON.stringify({ command, requestId: ++sequence, ...fields })}\n`);
+    const reply = await reader.next();
+    assert.equal(reply.done, false, 'desktop runtime exited before replying');
+    const { value, error, requestId } = JSON.parse(reply.value);
+    assert.equal(requestId, sequence);
+    assert.equal(error, undefined, JSON.stringify(error));
+    return value;
+  };
+}
+
+async function verifyDesktopAttachesToHeadlessProfile(profile) {
+  const args = ['--data-path', profile];
+  const marker = join(profile, 'profile-stdio-v1.json');
+  await withHost([...args, '--mcp-stdio'], async (owner) => {
+    const send = await openStdio(owner);
+    const readMarker = () => readFile(marker, 'utf8');
+    const original = await readMarker();
+    const port = JSON.parse(original).port;
+    const local = `http://127.0.0.1:${port}/desktop`;
+    assert.equal((await fetch(local, { signal: timeout })).status, 401);
+    assert.equal((await fetch(local, { headers: { Origin: 'https://fixture.invalid' }, signal: timeout })).status, 403);
+
+    await withHost([...args, '--desktop-ipc'], async (desktop) => {
+      const lines = createInterface({ input: desktop.stdout });
+      const request = desktopRequests(desktop, lines);
+      try {
+        const snapshot = await request('snapshot');
+        const [workspaceId] = snapshot.activeWorkspaces;
+        assert.ok(workspaceId);
+        assert.equal(await readMarker(), original);
+
+        const change = { workspaceId, path: 'headless-approved.md', content: 'From shared runtime\n' };
+        const call = async (name, arguments_) =>
+          (await send('tools/call', { name, arguments: arguments_ })).structuredContent;
+        const pending = (await call('write_file', change)).error;
+        assert.equal(pending.code, 'APPROVAL_REQUIRED');
+        const { approvalId } = pending;
+        assert.ok((await request('snapshot')).pendingApprovals.some((entry) => entry.approvalId === approvalId));
+        await request('decideApproval', { approvalId, allow: true });
+        assert.equal((await call('write_file', { ...change, approvalId })).created, true);
+
+        await request('setProjectAccess', { workspaceId, enabled: false });
+        assert.equal((await call('read_file', { path: change.path })).error.code, 'PERMISSION_DENIED');
+        await request('setProjectAccess', { workspaceId, enabled: true });
+        assert.equal((await call('read_file', { path: change.path })).content, change.content);
+
+        const endpoint = await request('startMcp', { workspaceId });
+        const ownerExited = once(owner, 'exit');
+        owner.stdin.end();
+        assert.equal((await request('snapshot')).mcpUrl, endpoint.url);
+        assert.equal(await readMarker(), original);
+        assert.equal(owner.exitCode, null);
+
+        const desktopExited = once(desktop, 'exit');
+        desktop.stdin.end();
+        assert.deepEqual(await desktopExited, [0, null]);
+        assert.deepEqual(await ownerExited, [0, null]);
+        await assert.rejects(readMarker, { code: 'ENOENT' });
+      } finally {
+        lines.close();
+      }
+    });
+  });
+}
+
+async function verifySchedulePreparation(profile, workspace) {
+  const args = ['--mcp-stdio', '--data-path', profile, '--workspace', workspace];
+  await withHost(args, async (runtime) => {
+    const send = await openStdio(runtime);
+    const call = async (name, arguments_) =>
+      (await send('tools/call', { name, arguments: arguments_ })).structuredContent;
+    const start = (goalKey, scheduledContinuation) => call('run_goal', {
+      goalKey, objective: 'Validate a new hourly Goal', scheduledContinuation,
+    });
+    const preparedInput = (goal, input = {}) => ({
+      goalId: goal.goalId, leaseToken: goal.leaseToken, expectedRevision: goal.revision,
+      currentPhase: 'Validation', summary: 'Prepared known work', nextAction: 'Continue private validation',
+      blockers: [], stepUpdates: [], evidence: [], activeTaskIds: [], ...input,
+    });
+    const prepare = (request) => call('prepare_scheduled_continuation', request);
+    const refused = await start('scheduled-explicit-off', 'off');
+    assert.equal((await prepare(preparedInput(refused))).error.code, 'CONFLICT');
+    assert.equal((await call('get_goal', { goalId: refused.goalId })).revision, refused.revision);
+
+    const goal = await start('scheduled-explicit-auto', 'auto');
+    const request = preparedInput(goal, { connectorMention: '@lnwjud' });
+    assert.equal((await prepare({ ...request, connectorMention: '@untrusted /other' })).error.code, 'INVALID_INPUT');
+    const reserved = await prepare(request);
+    assert.equal(reserved.outcome, 'prepared');
+    assert.equal(reserved.handoffReady, false);
+    assert.equal(reserved.watchdogAction, 'create');
+    assert.equal(reserved.goal.revision, goal.revision + 1);
+    assert.match(reserved.scheduleRequest.schedule, /RRULE:FREQ=HOURLY;INTERVAL=1/);
+    assert.match(reserved.scheduleRequest.prompt, /@lnwjud/);
+    const { continuationId, dueAt } = reserved.continuation;
+    const duplicate = await prepare(request);
+    assert.equal(duplicate.outcome, 'already_prepared');
+    assert.equal(duplicate.continuation.continuationId, continuationId);
+    assert.equal(duplicate.watchdogAction, 'reconcile');
+    assert.equal(duplicate.scheduleRequest, undefined);
+    assert.equal((await call('claim_scheduled_continuation', { continuationId })).outcome, 'receipt_required');
+
+    const nativeTaskId = 'fixture-native-schedule';
+    const receipt = (expectedVersion, fields) => call('record_scheduled_continuation_receipt', {
+      continuationId, expectedVersion, ...fields,
+    });
+    const confirmation = { outcome: 'created', nativeTaskId, dueAt, runsOn: 'unverified' };
+    const differentTime = new Date(Date.parse(dueAt) + 60_000).toISOString();
+    assert.equal((await receipt(0, { ...confirmation, dueAt: differentTime })).error.code, 'CONFLICT');
+    const unconfirmed = await receipt(0, { outcome: 'create_uncertain', nativeTaskId });
+    assert.equal(unconfirmed.status, 'create_uncertain');
+    assert.equal((await receipt(1, { ...confirmation, nativeTaskId: 'replacement-task' })).error.code, 'CONFLICT');
+    const confirmed = await receipt(1, confirmation);
+    assert.equal(confirmed.status, 'scheduled');
+    assert.equal(confirmed.dueAt, dueAt);
+    assert.equal((await call('claim_scheduled_continuation', { continuationId })).outcome, 'not_due');
+    const reuse = await prepare({ ...request, expectedRevision: reserved.goal.revision });
+    assert.equal(reuse.watchdogAction, 'reuse');
+    assert.equal(reuse.handoffReady, true);
+    assert.equal(reuse.continuation.nativeTaskId, nativeTaskId);
+    assert.equal(reuse.continuation.dueAt, dueAt);
+
+    const ending = await call('cancel_scheduled_continuation', { continuationId, expectedVersion: 2 });
+    assert.equal(ending.cancellation.nativeTaskId, nativeTaskId);
+    const cancelled = await receipt(3, { outcome: 'cancelled', nativeCancellationReceipt: {
+      provider: 'chatgpt_scheduled_task', operation: 'delete', state: 'deleted', nativeTaskId,
+      observedAt: new Date().toISOString(),
+    } });
+    assert.equal(cancelled.status, 'cancelled');
+    console.log('Native hourly task preparation is opt-in and idempotent, with exact creation and cleanup receipts.');
+  });
+}
+
+function rpc(method, params, notification = false) {
+  return {
+    jsonrpc: '2.0',
+    ...(notification ? {} : { id: ++requestId }),
+    method,
+    ...(params === undefined ? {} : { params }),
+  };
+}
+
+async function openStdio(child) {
+  const reader = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function send(method, params, notification = false) {
+    const request = rpc(method, params, notification);
+    child.stdin.write(`${JSON.stringify(request)}\n`);
+    if (notification) return;
+    for (;;) {
+      const line = await reader.next();
+      assert.equal(line.done, false, 'server exited before returning a response');
+      const message = JSON.parse(line.value);
+      if (message.id === request.id) return unwrap(message);
+    }
+  }
+
+  const greeting = await send('initialize', { protocolVersion: legacy, capabilities: {}, clientInfo });
+  assert.equal(greeting.protocolVersion, legacy);
+  await send('notifications/initialized', undefined, true);
+  return send;
+}
+
+async function verifyStdio(child, imported, extra) {
+  const send = await openStdio(child);
+  await verifyTools(send);
+  if (extra) await extra(send);
+  if (imported) {
+    const workspace = await send('tools/call', { name: 'workspace_list', arguments: {} });
+    assert.equal(workspace.structuredContent.value[0].id, imported.workspaceId);
+    const goal = await send('tools/call', { name: 'get_goal', arguments: { goalId: imported.goalId } });
+    assert.equal(goal.structuredContent.objective, 'Preserve the old goal');
+    assert.equal(goal.structuredContent.status, 'active');
+  }
+}
+
+async function verifyContainedJob(send, profile, workspace, workspaceId) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const database = new DatabaseSync(join(profile, 'lnwjud.sqlite'));
+  try {
+    database.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(
+      'engineering_harness_settings_v1',
+      JSON.stringify({ schemaVersion: 1, enabled: true, profile: 'senior', applyTo: 'all_workspaces', autoProjectAssessment: true }),
+    );
+  } finally {
+    database.close();
+  }
+  const call = async (name, args) => (await send('tools/call', { name, arguments: args })).structuredContent;
+  const goal = await call('engineering_start_task', {
+    goalKey: 'contained-test-fixture',
+    workspaceId,
+    objective: 'Refactor database migration and verify restart persistence',
+    leaseSeconds: 120,
+  });
+  assert.equal(goal.acquired, true);
+  const access = {
+    goalId: goal.goalId,
+    leaseToken: goal.leaseToken,
+    expectedRevision: goal.revision,
+    expectedUserIntentRevision: goal.userIntentRevision,
+  };
+  const jobId = randomUUID();
+  function job(action, expectedRevision = access.expectedRevision) {
+    const child = spawnSync(binary, ['--data-path', profile, '--workspace', workspace, '--engineering-job'], {
+      input: JSON.stringify({ client: 'stdio', access: { ...access, expectedRevision }, jobId, action }),
+      windowsHide: true, encoding: 'utf8', timeout: 25000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  }
+  try {
+    const run = {
+      type: 'run', gateId: 'restart_persistence', executable: process.execPath,
+      arguments: ['-e', "const fs=require('node:fs'); if (!fs.readFileSync('fixture.txt').equals(fs.readFileSync('build/artifact.txt'))) process.exit(3); process.stdout.write('verified');"],
+      timeoutMs: 10000,
+    };
+    let result = job(run);
+    if (result.state === 'running') {
+      const blocked = await call('finish_goal', { ...access, status: 'blocked', summary: 'Fixture active' });
+      assert.equal(blocked.error.code, 'CONFLICT');
+    }
+    const deadline = Date.now() + 20000;
+    while (['running', 'unknown'].includes(result.state) && Date.now() < deadline) {
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 150));
+      result = job({ type: 'inspect' });
+    }
+    assert.equal(result.state, 'completed', JSON.stringify(result));
+    assert.equal(result.exitCode, 0);
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64LE(8n);
+    assert.equal(result.outputDigest, createHash('sha256').update(length).update('verified').digest('hex'));
+    assert.deepEqual(job(run), result, 'Retrying an existing job ID must observe the original result');
+    const recorded = job({ type: 'record' });
+    assert.equal(recorded.evidence.jobId, jobId);
+    assert.equal(recorded.evidence.source, 'host_observed');
+    assert.equal(recorded.evidence.outputDigest, result.outputDigest);
+    assert.deepEqual(job({ type: 'record' }, recorded.revision), recorded);
+    const status = await call('engineering_get_status', { goalId: goal.goalId });
+    assert.equal(status.goalId, goal.goalId);
+    const reviewer = 'lnwjud fixture reviewer';
+    const review = spawnSync(binary, ['--data-path', profile, '--workspace', workspace, '--engineering-review'], {
+      input: JSON.stringify({
+        client: 'stdio', access: { ...access, expectedRevision: recorded.revision }, reviewId: randomUUID(),
+        gateId: 'docs_impact', reviewer, note: 'Reviewed the fixture documentation and its local regression scope.',
+      }),
+      windowsHide: true, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(review.status, 0, review.stderr);
+    const verifiedReview = JSON.parse(review.stdout);
+    assert.equal(verifiedReview.evidence.source, 'local_review');
+    assert.equal(verifiedReview.evidence.reviewer, reviewer);
+    const revised = await call('revise_goal_intent', {
+      ...access, expectedRevision: verifiedReview.revision, steering: 'Verify restart persistence again.',
+      staleEngineeringGateIds: ['restart_persistence'],
+    });
+    assert.equal(revised.userIntentRevision, access.expectedUserIntentRevision + 1);
+    const staleGate = revised.engineering.gates.find((gate) => gate.id === 'restart_persistence');
+    assert.equal(staleGate.status, 'stale');
+    assert.equal(revised.engineering.gates.find((gate) => gate.id === 'docs_impact').status, 'passed');
+    console.log('Verified the Windows containment service, immutable job retry, local review, and selective intent revision.');
+  } catch (error) {
+    try {
+      job({ type: 'cancel' });
+    } catch {
+      console.error('The isolated Windows proof fixture could not cancel its check.');
+    }
+    throw error;
+  }
+}
+
+async function verifyLegacyProfile(workspacePath) {
+  const { SqliteDatabase, SqliteSettingsRepository, SqliteWorkspaceRepository } = await import('@lnwjud/storage');
+  const { WorkspaceService } = await import('@lnwjud/workspace');
+  const oldDatabase = join(folder, 'legacy.sqlite');
+  const old = new SqliteDatabase(oldDatabase);
+  const goalId = '5457c298-b44c-49e1-a2fc-1b09a6e11188';
+  const manual = join(folder, 'user-selected', process.platform === 'win32' ? 'tunnel-client.exe' : 'tunnel-client');
+  let workspaceId;
+  try {
+    const result = await new WorkspaceService(new SqliteWorkspaceRepository(old)).add('Legacy workspace', workspacePath);
+    assert.equal(result.ok, true);
+    workspaceId = result.value.id;
+    new SqliteSettingsRepository(old).set('tunnel_client_path', manual);
+    old.connection.prepare(`
+      INSERT INTO goals (id, workspace_id, goal_key, owner_client_id, objective, plan_json,
+        status, revision, current_phase, next_action, blockers_json, active_task_ids_json, created_at, updated_at)
+      VALUES (?, ?, 'old-goal', 'cli-mcp-stdio', 'Preserve the old goal', '{
+        "steps": [{"id":"old","title":"Resume the old work","status":"pending"}]
+      }', 'active', 0, 'Legacy', 'Resume work', '[]', '[]',
+      '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z')`
+    ).run(goalId, workspaceId);
+  } finally {
+    old.close();
+  }
+
+  const originalBytes = await readFile(oldDatabase);
+  const destination = join(folder, 'migrated');
+  const result = await promisify(execFile)(binary, [
+    '--stage-legacy-database', oldDatabase, '--data-path', destination,
+  ], { windowsHide: true, signal: timeout });
+  assert.deepEqual(JSON.parse(result.stdout), { workspaceCount: 1, settingCount: 1 });
+  assert.deepEqual(await readFile(oldDatabase), originalBytes);
+
+  const { DatabaseSync } = await import('node:sqlite');
+  const staged = new DatabaseSync(join(destination, 'lnwjud.sqlite'), { readOnly: true });
+  try {
+    assert.equal(staged.prepare("SELECT value FROM settings WHERE key = 'tunnel_client_path'").get().value, manual);
+  } finally {
+    staged.close();
+  }
+  await withHost(
+    ['--workspace', workspacePath, '--data-path', destination, '--mcp-stdio'],
+    (child) => verifyStdio(child, { workspaceId, goalId }),
+  );
+  process.stdout.write('Legacy application schema import preserved workspace identity, manual path, and durable goal.\n');
+}
+
+async function verifyHttp(child, token) {
+  const endpoint = await readEndpoint(child);
+  const contentType = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+  const init = { protocolVersion: legacy, capabilities: {}, clientInfo };
+  const refused = await globalThis.fetch(endpoint, {
+    method: 'POST',
+    headers: contentType,
+    body: JSON.stringify(rpc('initialize', init)),
+    signal: timeout,
+  });
+  assert.equal(refused.status, 401);
+  await refused.text();
+
+  const headers = { ...contentType, authorization: `Bearer ${token}` };
+  async function post(method, params, headers, notification = false) {
+    const response = await globalThis.fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(rpc(method, params, notification)),
+      signal: timeout,
+    });
+    const body = await response.text();
+    assert.ok(response.ok, `${method} HTTP ${response.status}: ${body}`);
+    const isEventStream = response.headers.get('content-type')?.startsWith('text/event-stream');
+    return [body && parseResponse(body, isEventStream), response.headers];
+  }
+
+  const [legacyBody, legacyHeaders] = await post('initialize', init, headers);
+  assert.equal(unwrap(legacyBody).protocolVersion, legacy);
+  const session = legacyHeaders.get('mcp-session-id');
+  assert.ok(session, 'the legacy transport should establish a session');
+  const sessionHeaders = { ...headers, 'mcp-session-id': session, 'mcp-protocol-version': legacy };
+  await post('notifications/initialized', undefined, sessionHeaders, true);
+  await verifyTools(async (method, params) => unwrap((await post(method, params, sessionHeaders))[0]));
+
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': modern,
+    'io.modelcontextprotocol/clientInfo': clientInfo,
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  await verifyTools(async (method, params) => {
+    const [body, responseHeaders] = await post(method, { ...params, _meta: meta }, {
+      ...headers,
+      'mcp-protocol-version': modern,
+      'mcp-method': method,
+      ...(method === 'tools/call' ? { 'mcp-name': params.name } : {}),
+    });
+    assert.equal(responseHeaders.get('mcp-session-id'), null);
+    return unwrap(body);
+  });
+}
+
+function parseResponse(body, isEventStream) {
+  if (!isEventStream) return JSON.parse(body);
+  for (const event of body.split(/\r?\n\r?\n/)) {
+    const data = event.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5)).join('\n').trim();
+    if (!data) continue;
+    const message = JSON.parse(data);
+    if (message.id !== undefined) return message;
+  }
+  assert.fail(`Expected a JSON-RPC response in the event stream: ${body}`);
+}
+
+async function readEndpoint(child) {
+  const lines = createInterface({ input: child.stderr });
+  for await (const line of lines) {
+    const match = line.match(/lnwjud MCP listening at (http:\/\/127\.0\.0\.1:\d+\/mcp)$/);
+    if (match) return match[1];
+  }
+  assert.fail('HTTP host closed before announcing its local endpoint');
+}
+
+async function verifyTools(request) {
+  const listing = await request('tools/list', {});
+  assert.ok(listing.tools.some((tool) => tool.name === 'read_file'));
+  assert.ok(listing.tools.some((tool) => tool.name === 'read_files'));
+  assert.ok(!listing.tools.some((tool) => tool.name === 'read_many_files'));
+  const workspaces = await request('tools/call', { name: 'workspace_list', arguments: {} });
+  assert.equal(workspaces.isError, false, JSON.stringify(workspaces));
+  assert.ok(workspaces.structuredContent, JSON.stringify(workspaces));
+  const [workspace] = workspaces.structuredContent.value;
+  assert.deepEqual(JSON.parse(workspaces.content[0].text), [workspace]);
+  assert.ok(workspace.id);
+
+  const read = await request('tools/call', {
+    name: 'read_file',
+    arguments: { path: 'fixture.txt', workspaceId: workspace.id, startLine: 1, endLine: 1 },
+  });
+  assert.equal(read.structuredContent.content, 'ข้อความทดสอบ\r\n');
+  assert.equal(read.structuredContent.endLine, 1);
+  assert.equal(read.structuredContent.mimeType, 'text/plain');
+
+  const outside = await request('tools/call', {
+    name: 'read_file',
+    arguments: { path: '../outside.txt', workspaceId: workspace.id },
+  });
+  assert.equal(outside.isError, true);
+  assert.equal(outside.structuredContent.error.code, 'PATH_OUTSIDE_WORKSPACE');
+
+  const search = (name, args) => request('tools/call', {
+    name, arguments: { workspaceId: workspace.id, ...args },
+  });
+  const found = await search('search_files', { glob: '*.txt', maxResults: 1 });
+  assert.deepEqual(found.structuredContent, { paths: ['fixture.txt'], truncated: false });
+  const expanded = await search('search_files', { glob: '*.txt', includeIgnored: true, maxResults: 2 });
+  assert.deepEqual(expanded.structuredContent, { paths: ['build/artifact.txt', 'fixture.txt'], truncated: true });
+  const exact = await search('search_text', { query: '^ข้อความ', path: 'fixture.txt' });
+  assert.deepEqual(exact.structuredContent, { matches: [], truncated: false });
+  const pattern = await search('search_text', { query: '^ข้อความ', regex: true, maxResults: 1 });
+  assert.deepEqual(pattern.structuredContent, {
+    matches: [{ path: 'fixture.txt', line: 1, text: 'ข้อความทดสอบ' }], truncated: false,
+  });
+  const denied = await search('search_text', { query: 'outside', path: '../outside.txt' });
+  assert.equal(denied.structuredContent.error.code, 'PATH_OUTSIDE_WORKSPACE');
+  const tree = await search('workspace_tree', { path: 'build', maxDepth: 1, maxEntries: 1 });
+  assert.deepEqual(tree.structuredContent, { entries: [{ path: 'artifact.txt', type: 'file' }], truncated: false });
+  const status = await search('git_status', {});
+  assert.deepEqual(status.structuredContent.entries.find((entry) => entry.path === 'tracked.md'), {
+    path: 'tracked.md', kind: 'modified', indexStatus: ' ', worktreeStatus: 'M',
+  });
+  const diff = await search('git_diff', { path: 'tracked.md' });
+  assert.match(diff.structuredContent.patch, /-original\r?\n\+updated content/);
+  const clipped = await search('git_diff', { path: 'tracked.md', maxBytes: 12 });
+  assert.equal(clipped.structuredContent.truncated, true);
+  assert.equal(clipped.structuredContent.patch.length, 12);
+  const log = await search('git_log', { maxCommits: 1 });
+  assert.equal(log.structuredContent.entries[0].subject, 'Native contract fixture');
+  const prepared = await search('engineering_prepare_task', { objective: 'Refactor database migration, do not push' });
+  assert.equal(prepared.structuredContent.policy.enabled, false);
+  assert.equal(prepared.structuredContent.workflow.riskTier, 'high');
+  assert.equal(prepared.structuredContent.workflow.deliveryScope, 'local');
+  assert.deepEqual(prepared.structuredContent.assessment.instructions, []);
+
+  const files = [{ path: 'fixture.txt', endLine: 1 }, { path: 'missing.txt' }];
+  const compatibility = await request('tools/call', {
+    name: 'read_many_files',
+    arguments: { workspaceId: workspace.id, files },
+  });
+  assert.equal(compatibility.isError, false);
+  assert.equal(compatibility.structuredContent.files[0].result.content, 'ข้อความทดสอบ\r\n');
+  assert.equal(compatibility.structuredContent.files[1].error.code, 'FILE_NOT_FOUND');
+  assert.equal(compatibility.structuredContent.completeness, 'partial');
+  assert.equal(compatibility.structuredContent.totalFiles, 2);
+  assert.equal(compatibility.structuredContent.failedFiles, 1);
+  assert.equal(compatibility.structuredContent.observations[0].state, 'complete');
+  const strict = await request('tools/call', {
+    name: 'read_files',
+    arguments: { workspaceId: workspace.id, files },
+  });
+  assert.equal(strict.isError, true);
+
+  const observe = (name, arguments_ = {}) =>
+    request('tools/call', { name, arguments: arguments_ }).then((result) => {
+      assert.equal(result.isError, false, JSON.stringify(result));
+      return result.structuredContent;
+    });
+  const available = await observe('tool_search', { query: 'read_file', topK: 3, reranker: 'local' });
+  assert.equal(available.rankedCandidates[0].name, 'read_file');
+  assert.equal(available.rankedCandidates[0].permissionMetadata.authorization, 'not_granted_by_ranking');
+  assert.equal(available.reranker.deterministicFallbackApplied, true);
+  assert.ok(available.matches.every((match) => listing.tools.some((tool) => tool.name === match.name)));
+  const contract = await observe('tool_describe', { name: 'read_file' });
+  assert.deepEqual(contract.inputSchema, listing.tools.find((tool) => tool.name === 'read_file').inputSchema);
+  assert.match(contract.schemaDiagnostic.inputSchemaSha256, /^[a-f0-9]{64}$/);
+  const permission = await observe('permission_check', { tool: 'read_file', input: { path: 'fixture.txt' } });
+  assert.equal(permission.decision, 'allow');
+  assert.equal(permission.sideEffectsStarted, false);
+  assert.equal((await observe('permission_profile')).goalLeaseFenceRemains, true);
+  const failedRead = await observe('live_logs_query', {
+    workspaceId: workspace.id, toolName: 'read_file', phase: 'completed',
+    resultCode: 'PATH_OUTSIDE_WORKSPACE', limit: 10,
+  });
+  assert.ok(failedRead.events.length > 0, 'live logs preserve the actual read failure code');
+  assert.ok(failedRead.events.every(event => event.resultCode === 'PATH_OUTSIDE_WORKSPACE'
+    && typeof event.sessionId === 'string' && event.sessionId.length > 0));
+  const page = await observe('read_file_page', { workspaceId: workspace.id, path: 'fixture.txt', pageSize: 1 });
+  assert.equal(page.content, 'ข้อความทดสอบ\r\n');
+  assert.equal(typeof page.continuationToken, 'string');
+  const next = await observe('read_file_page_continue', { continuationToken: page.continuationToken });
+  assert.match(next.content, /^second line/);
+
+  await verifyGoal(request, workspace.id);
+}
+
+async function verifyGoal(request, workspaceId) {
+  const call = (name, args) => request('tools/call', { name, arguments: args });
+  const read = async (name, args) => {
+    const result = await call(name, args);
+    assert.equal(result.isError, false, JSON.stringify(result));
+    return result.structuredContent;
+  };
+  const goalKey = `fixture-${randomBytes(8).toString('hex')}`;
+  const draft = {
+    workspaceId,
+    goalKey,
+    objective: 'Verify persistence over this transport',
+    plan: { steps: [{ id: 'probe', title: 'Check the protocol' }] },
+    acceptanceCriteria: [{ id: 'verified', title: 'Evidence captured' }],
+    scheduledContinuation: 'off',
+  };
+  const goal = await read('run_goal', draft);
+  assert.equal(goal.acquired, true);
+  assert.equal(goal.revision, 0);
+  const inUse = await read('run_goal', draft);
+  assert.equal(inUse.acquired, false);
+  assert.equal(inUse.leaseToken, undefined);
+
+  const resumed = await read('run_goal', {
+    workspaceId, goalKey,
+    resumeLease: { expectedRevision: goal.revision, expectedLeaseGeneration: goal.leaseGeneration, userConfirmed: true },
+  });
+  assert.equal(resumed.acquired, true);
+  assert.equal(resumed.goalId, goal.goalId);
+  assert.equal(resumed.revision, goal.revision);
+  assert.equal(resumed.leaseGeneration, goal.leaseGeneration + 1);
+  const lease = { goalId: goal.goalId, leaseToken: resumed.leaseToken, expectedRevision: 0 };
+  const checkpoint = {
+    ...lease,
+    currentPhase: 'Verification',
+    summary: 'Read scoped data through the native host',
+    nextAction: 'Review acceptance',
+    blockers: [],
+    stepUpdates: [{ stepId: 'probe', status: 'completed' }],
+    evidence: [{ kind: 'note', value: 'Native MCP fixture read passed' }],
+    resumeContext: { changedFiles: ['fixture.txt'] },
+  };
+  assert.equal((await call('checkpoint_goal', { ...checkpoint, leaseToken: goal.leaseToken })).isError, true);
+  const invalidLease = await call('checkpoint_goal', { ...checkpoint, leaseToken: 'invalid' });
+  assert.equal(invalidLease.isError, true);
+  const updated = await read('checkpoint_goal', checkpoint);
+  assert.equal(updated.revision, 1);
+  assert.equal(updated.completedSteps[0].id, 'probe');
+  assert.deepEqual(updated.lastCheckpoint.resumeContext.changedFiles, ['fixture.txt']);
+  assert.equal((await call('checkpoint_goal', checkpoint)).isError, true);
+  assert.equal((await call('finish_goal', { ...lease, expectedRevision: 1, status: 'completed', summary: 'Done' })).isError, true);
+
+  const accepted = await read('update_goal_acceptance', {
+    ...lease,
+    expectedRevision: 1,
+    updates: [{ criterionId: 'verified', status: 'completed' }],
+  });
+  assert.equal(accepted.revision, 2);
+  const finished = await read('finish_goal', { ...lease, expectedRevision: 2, status: 'completed', summary: 'Done' });
+  const persisted = await read('get_goal', { goalId: goal.goalId });
+  assert.equal(finished.status, 'completed');
+  assert.equal(persisted.revision, 3);
+  assert.equal(persisted.terminalSummary, 'Done');
+}
+
+function unwrap(response) {
+  assert.equal(response.error, undefined, JSON.stringify(response.error));
+  return response.result;
+}

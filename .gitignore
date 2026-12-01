@@ -20,6 +20,9 @@ apps/desktop/build/*.mjs
 apps/desktop/build/*.sh
 apps/desktop/build/*.exe
 native/linux-host/target/
+native/runtime/target/
+native/desktop/target/
+native/desktop-preview/target/
 native/macos-host/.build/
 native/windows-secret-migrator/bin/
 native/windows-secret-migrator/obj/
@@ -148,3 +151,4 @@ apps/desktop/build/runtime-tools/
 apps/desktop/build/ecc-runtime/
 apps/desktop/build/vendor/
 .tmp
+native/desktop-preview/gen/

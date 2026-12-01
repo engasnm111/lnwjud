@@ -54,7 +54,7 @@ describe('MVP release verification gate', () => {
     ];
     let previousIndex = -1;
     for (const stage of stages) {
-      const index = script.indexOf(stage);
+      const index = script.indexOf(`Invoke-ReleaseStage '${stage}'`);
       expect(index, `missing release stage: ${stage}`).toBeGreaterThan(previousIndex);
       previousIndex = index;
     }
@@ -128,7 +128,8 @@ describe('MVP release verification gate', () => {
     expect(workflow).not.toContain('corepack prepare pnpm@10.15.0 --activate');
     expect(script).toContain('[switch]$SkipWindowsPackaging');
     expect(script).toContain("if ($SkipWindowsPackaging)");
-    expect(script).toContain("package:windows (skipped for non-main CI)");
+    expect(script).toContain('package:windows (omitted by -SkipWindowsPackaging)');
+    expect(script).toContain('Source and test verification completed. Windows packaging was omitted.');
     expect(script).toContain('[switch]$SkipWorkspaceTests');
     expect(script).toContain("if ($SkipWorkspaceTests)");
     expect(script).toContain("Invoke-ReleaseStage 'test:release' @('test:release')");
@@ -221,7 +222,9 @@ describe('MVP release verification gate', () => {
     const contributing = await readFile(path.join(repositoryRoot, 'CONTRIBUTING.md'), 'utf8');
 
     for (const required of [
-      'dev -> PR -> main CI -> tag -> Release -> dev sync',
+      'Push `dev` and verify its exact CI run',
+      "Wait for the user's installed test result before pushing `dev`",
+      'successful `ci.yml` push run on `main` for the exact tag SHA',
       'Never create or push the release tag before',
       'windows-release-<main merge SHA>',
       '-SkipWindowsPackaging',

@@ -71,6 +71,7 @@ export function WorkLogPanel(props: WorkLogPanelProps): ReactElement {
   const [copyErrorId, setCopyErrorId] = useState<string | null>(null);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [clearPending, setClearPending] = useState(false);
   const [visibleCount, setVisibleCount] = useState(PROGRESSIVE_PAGE_SIZE);
   const [detailSearchState, dispatchDetailSearch] = useReducer(reduceDetailSearchState, undefined, createDetailSearchState);
   const detailSearchGeneration = useRef(0);
@@ -160,6 +161,20 @@ export function WorkLogPanel(props: WorkLogPanelProps): ReactElement {
     window.setTimeout(() => setCopiedId((current) => current === row.id ? null : current), 1_200);
   }
 
+  async function clearScope(scope: LogScopeSelection): Promise<void> {
+    if (clearPending) return;
+    setClearPending(true);
+    try {
+      await props.onClear(scope);
+      setFeedFreeze(null);
+      setVisibleCount(PROGRESSIVE_PAGE_SIZE);
+    } catch {
+      // The caller presents the actual backend error; retain the existing feed.
+    } finally {
+      setClearPending(false);
+    }
+  }
+
   return (
     <section className={`panel worklog-panel${props.compact ? ' compact' : ''}`} aria-label={props.title}>
       <div className="section-heading">
@@ -186,10 +201,10 @@ export function WorkLogPanel(props: WorkLogPanelProps): ReactElement {
           >
             {props.filterErrorLabel}
           </ActionButton>
-          {props.onExport === undefined ? null : <ActionButton type="button" onClick={() => { void props.onExport?.(rows.map(workLogRowIdentity)); }}>{props.exportLabel ?? 'Export'}</ActionButton>}
-          <ActionButton type="button" disabled={sessionId === null} onClick={() => { if (sessionId !== null) void props.onClear({ workspaceId: null, sessionId }); }}>{props.clearSessionLabel}</ActionButton>
-          <ActionButton type="button" disabled={workspaceId === null} onClick={() => { if (workspaceId !== null) void props.onClear({ workspaceId, sessionId: null }); }}>{props.clearWorkspaceLabel}</ActionButton>
-          <ActionButton type="button" onClick={() => { void props.onClear({ workspaceId: null, sessionId: null }); }}>{props.clearAllLabel}</ActionButton>
+          {props.onExport === undefined ? null : <ActionButton type="button" disabled={rows.length === 0} onClick={() => { void props.onExport?.(rows.map(workLogRowIdentity)); }}>{props.exportLabel ?? 'Export'}</ActionButton>}
+          <ActionButton type="button" disabled={clearPending || sessionId === null} onClick={() => { if (sessionId !== null) void clearScope({ workspaceId: null, sessionId }); }}>{props.clearSessionLabel}</ActionButton>
+          <ActionButton type="button" disabled={clearPending || workspaceId === null} onClick={() => { if (workspaceId !== null) void clearScope({ workspaceId, sessionId: null }); }}>{props.clearWorkspaceLabel}</ActionButton>
+          <ActionButton type="button" disabled={clearPending} onClick={() => { void clearScope({ workspaceId: null, sessionId: null }); }}>{props.clearAllLabel}</ActionButton>
         </div>
       </div>
       <div className="scope-filter-bar">

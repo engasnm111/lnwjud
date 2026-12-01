@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactElement, type UIEvent } from 'react';
-import { EMPTY_REMOTE_MCP_STATUS, type DashboardSnapshot, type DestructiveDeletePolicy, type ExternalSetupTarget, type PdfProviderInstallResult, type PermissionProfileName, type PonytailModeOverride, type PonytailPolicyContext, type RemoteMcpTransport, type TunnelOAuthLoginStatus, type TunnelStatus, type UiLocale, type UserSettings } from '@lnwjud/ipc-contracts';
+import { EMPTY_REMOTE_MCP_STATUS, type DashboardSnapshot, type DestructiveDeletePolicy, type ExternalSetupTarget, type PdfProviderInstallResult, type PermissionProfileName, type RemoteMcpTransport, type TunnelClientVersions, type TunnelOAuthLoginStatus, type TunnelStatus, type UiLocale, type UserSettings } from '@lnwjud/ipc-contracts';
 import { parseDelimitedList } from '@lnwjud/shared/text-list';
 import { formatDateTime } from '../../date-time.js';
 import { createTranslator, type Translator } from '../../i18n/index.js';
@@ -9,7 +9,7 @@ import { GuidedTunnelSetup } from '../onboarding/GuidedTunnelSetup.js';
 import { isTunnelRunning, tunnelControlAvailability } from '../onboarding/guided-tunnel-setup-state.js';
 import { EmptyState, PageHeading, SettingsCardHeading, StatusMessage , ActionButton, FormInput, FormTextarea } from '../ui/UiPrimitives.js';
 import { SettingsSelect as FormSelect } from '../ui/SettingsSelect.js';
-import { PonytailPolicyEditor } from './PonytailPolicyEditor.js';
+import { confirmAction } from '../../confirm-action.js';
 import { SettingSwitch } from './SettingSwitch.js';
 import { UserConfigPanel, type UserConfigSection } from './UserConfigPanel.js';
 
@@ -29,11 +29,6 @@ interface SettingsPageProps {
   readonly onSaveTunnelApiKey: (apiKey: string) => Promise<void>;
   readonly onSetTunnelClientPath: (clientPath: string) => Promise<void>;
   readonly onUserSettingsChange: (settings: UserSettings) => Promise<boolean>;
-  readonly ponytailPolicyContext: PonytailPolicyContext | null;
-  readonly ponytailPolicyBusy: boolean;
-  readonly ponytailPolicyError: string | null;
-  readonly onWorkspacePonytailModeChange: (mode: PonytailModeOverride) => Promise<void>;
-  readonly onGoalPonytailModeChange: (goalId: string, expectedRevision: number, mode: PonytailModeOverride) => Promise<void>;
   readonly onInstallPdfProvider: () => Promise<PdfProviderInstallResult>;
   readonly onChooseTunnelClientPath: () => Promise<string | null>;
   readonly onConfigureTunnelProfile: (tunnelId: string) => Promise<string>;
@@ -41,6 +36,8 @@ interface SettingsPageProps {
   readonly onStopTunnel: () => Promise<void>;
   readonly tunnelBusy?: boolean;
   readonly tunnelStartPending?: boolean;
+  readonly tunnelClientUpdating?: boolean;
+  readonly cloudflaredUpdating?: boolean;
   readonly tunnelStopPending?: boolean;
   readonly updatesUnavailable?: boolean;
   readonly onBeginTunnelOAuthLogin: () => Promise<TunnelOAuthLoginStatus>;
@@ -58,7 +55,7 @@ interface SettingsPageProps {
 }
 
 export type SettingsSection = 'general' | 'security' | 'engineering' | 'tools' | 'mcp' | 'tunnel' | 'backup';
-export type SettingsFocusTarget = 'security-profile' | 'tools-ecc' | 'tools-codex' | 'tools-local-providers' | 'mcp-servers';
+export type SettingsFocusTarget = 'security-profile' | 'tools-codex' | 'tools-local-providers' | 'mcp-servers';
 type DestructiveApprovalKey = keyof DestructiveDeletePolicy['approvals'];
 
 const RECOVERY_PAGE_SIZE = 40;
@@ -74,6 +71,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   const remoteMcp = props.dashboard.remoteMcp ?? { ...EMPTY_REMOTE_MCP_STATUS, localMcpUrl: props.dashboard.mcp.url };
 
   const ngrokReady = remoteMcp.transport === 'ngrok' && remoteMcp.installed && remoteMcp.ngrokPath !== null;
+  const cloudflaredUpdating = remoteMcp.transport === 'cloudflare' && props.cloudflaredUpdating === true;
   const ngrokAutoInstallAvailable = remoteMcp.transport === 'ngrok' && remoteMcp.automaticInstallAvailable;
   const remoteMcpOnline = remoteMcp.state === 'running';
   const remoteMcpCopyUrl = remoteMcp.transport === 'local' ? remoteMcp.localMcpUrl : remoteMcp.publicMcpUrl;
@@ -91,6 +89,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   const [localTunnelBusy, setLocalTunnelBusy] = useState(false);
   const tunnelBusy = props.tunnelBusy === true || localTunnelBusy;
   const tunnelAvailability = tunnelControlAvailability(props.dashboard.tunnel, {
+    clientUpdating: props.tunnelClientUpdating === true,
     startPending: props.tunnelStartPending === true,
     stopPending: props.tunnelStopPending === true,
   });
@@ -122,8 +121,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   const [backupVisibleCount, setBackupVisibleCount] = useState(RECOVERY_PAGE_SIZE);
   const [retentionBusy, setRetentionBusy] = useState(false);
   const [purgeBusyCategory, setPurgeBusyCategory] = useState<'trash' | 'checkpoints' | 'backups' | null>(null);
-  const [eccBusy, setEccBusy] = useState(false);
-  const [eccMessage, setEccMessage] = useState<string | null>(null);
   const [factoryResetBusy, setFactoryResetBusy] = useState(false);
   const [factoryResetError, setFactoryResetError] = useState<string | null>(null);
 
@@ -199,7 +196,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
 
   async function restoreTrashItem(workspaceId: string, recoveryId: string, relativePath: string, kind: 'deleted' | 'replacement_backup'): Promise<void> {
     const isReplacementBackup = kind === 'replacement_backup';
-    const confirmed = window.confirm(t(isReplacementBackup ? 'settingsPage.restoreReplacementConfirm' : 'settingsPage.restoreDeletedConfirm', { path: relativePath }));
+    const confirmed = await confirmAction(t(isReplacementBackup ? 'settingsPage.restoreReplacementConfirm' : 'settingsPage.restoreDeletedConfirm', { path: relativePath }), props.locale);
     if (!confirmed) return;
     setRecoveryBusyId(recoveryId);
     setRecoveryError(null);
@@ -214,7 +211,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   }
 
   async function restoreCheckpoint(workspaceId: string, checkpointId: string, paths: readonly string[]): Promise<void> {
-    const confirmed = window.confirm(t('settingsPage.restoreCheckpointConfirm', { count: paths.length }));
+    const confirmed = await confirmAction(t('settingsPage.restoreCheckpointConfirm', { count: paths.length }), props.locale);
     if (!confirmed) return;
     setRecoveryBusyId(checkpointId);
     setRecoveryError(null);
@@ -253,19 +250,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
       setFactoryResetError(cause instanceof Error ? cause.message : t('settingsPage.factoryResetFailed'));
     } finally {
       setFactoryResetBusy(false);
-    }
-  }
-
-  async function setEccEnabled(enabled: boolean): Promise<void> {
-    setEccBusy(true);
-    setEccMessage(null);
-    try {
-      await props.onUserSettingsChange({ ...props.dashboard.settings, eccEnabled: enabled });
-      setEccMessage(enabled ? t('settingsPage.eccEnabled') : t('settingsPage.eccDisabled'));
-    } catch (cause: unknown) {
-      setEccMessage(cause instanceof Error ? cause.message : t('settingsPage.eccSaveFailed'));
-    } finally {
-      setEccBusy(false);
     }
   }
 
@@ -367,7 +351,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   async function setRecoveryRetentionDays(days: number): Promise<void> {
     const previousDays = props.dashboard.settings.recoveryRetentionDays;
     if (days > 0 && (previousDays === 0 || days < previousDays)) {
-      const confirmed = window.confirm(t('settingsPage.retentionConfirm', { days }));
+      const confirmed = await confirmAction(t('settingsPage.retentionConfirm', { days }), props.locale);
       if (!confirmed) return;
     }
     setRetentionBusy(true);
@@ -386,7 +370,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
     const confirmKey = category === 'trash' ? 'settingsPage.deleteTrashConfirm'
       : category === 'checkpoints' ? 'settingsPage.deleteCheckpointsConfirm'
         : 'settingsPage.deleteBackupsConfirm';
-    if (!window.confirm(t(confirmKey))) return;
+    if (!await confirmAction(t(confirmKey), props.locale)) return;
     setPurgeBusyCategory(category);
     if (category === 'backups') setBackupError(null);
     else setRecoveryError(null);
@@ -419,7 +403,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   }
 
   async function scheduleRestore(backupId: string): Promise<void> {
-    const confirmed = window.confirm(t('settingsPage.restoreDatabaseConfirm'));
+    const confirmed = await confirmAction(t('settingsPage.restoreDatabaseConfirm'), props.locale);
     if (!confirmed) return;
     setBackupBusy(true);
     setBackupError(null);
@@ -435,7 +419,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
 
   async function runRemoteMcpAction(action: 'install' | 'save' | 'domain' | 'start' | 'stop' | 'resetOauth'): Promise<void> {
     if (action === 'resetOauth') {
-      const confirmed = window.confirm(t('settingsPage.reconnectChatgptConfirm'));
+      const confirmed = await confirmAction(t('settingsPage.reconnectChatgptConfirm'), props.locale);
       if (!confirmed) return;
     }
     setRemoteMcpBusy(true);
@@ -662,29 +646,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
             </>
           ) : null}
 
-          {activeSection === 'tools' ? (
-            <section className="panel settings-card settings-card-polished" aria-label={t('settingsPage.eccTitle')} data-settings-focus="tools-ecc" tabIndex={-1}>
-              <SettingsCardHeading
-                icon="E"
-                title={t('settingsPage.eccTitle')}
-                subtitle={t('settingsPage.eccSubtitle')}
-                badge={props.dashboard.settings.eccEnabled === true ? t('status.enabled') : t('status.disabled')}
-              />
-              <SettingSwitch
-                checked={props.dashboard.settings.eccEnabled === true}
-                disabled={eccBusy}
-                label={t('settingsPage.eccEnable')}
-                description={t('settingsPage.eccDescription')}
-                onChange={(enabled) => { void setEccEnabled(enabled); }}
-              />
-              {props.dashboard.settings.eccEnabled === true
-                ? <StatusMessage tone="success">{t('settingsPage.eccActive')}</StatusMessage>
-                : <EmptyState>{t('settingsPage.eccInactive')}</EmptyState>}
-              <p className="hint">{t('settingsPage.eccHint')}</p>
-              {eccMessage === null ? null : <StatusMessage tone="success">{eccMessage}</StatusMessage>}
-            </section>
-          ) : null}
-
           {userConfigSection === null || userConfigSection === 'security' ? null : (
             <UserConfigPanel
               locale={props.locale}
@@ -703,21 +664,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
               onInstallPdfProvider={props.onInstallPdfProvider}
             />
           )}
-
-          {activeSection === 'mcp' ? (
-            <PonytailPolicyEditor
-              locale={props.locale}
-              globalMode={props.dashboard.settings.ponytailMode}
-              context={props.ponytailPolicyContext}
-              busy={props.ponytailPolicyBusy}
-              error={props.ponytailPolicyError}
-              onGlobalModeChange={async (mode) => {
-                await props.onUserSettingsChange({ ...props.dashboard.settings, ponytailMode: mode });
-              }}
-              onWorkspaceModeChange={props.onWorkspacePonytailModeChange}
-              onGoalModeChange={props.onGoalPonytailModeChange}
-            />
-          ) : null}
 
           {activeSection === 'tunnel' ? (
             <>
@@ -813,6 +759,9 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                 {(remoteMcp.transport === 'cloudflare' || remoteMcp.transport === 'custom') ? (
                   <div className="tunnel-setup-box">
                     <div className="settings-mini-heading"><strong>{remoteMcp.transport === 'cloudflare' ? t('settingsPage.cloudflareSetup') : t('settingsPage.customUrlSetup')}</strong><span>{remoteMcp.configuredPublicOrigin === null ? t('status.setup') : t('status.ready')}</span></div>
+                    {remoteMcp.transport === 'cloudflare' && remoteMcp.cloudflaredVersions !== undefined ? (
+                      <TunnelVersionInfo versions={remoteMcp.cloudflaredVersions} t={t} />
+                    ) : null}
                     <p className="hint">{t('settingsPage.externalProxyHint')}</p>
                     <label className="field-label" htmlFor="remote-mcp-public-origin">{t('settingsPage.externalPublicOriginLabel')}</label>
                     <div className="form-row"><FormInput id="remote-mcp-public-origin" type="text" autoComplete="off" placeholder="https://mcp.example.com" value={remoteMcpPublicOrigin} onChange={(event) => setRemoteMcpPublicOrigin(event.target.value)} /><ActionButton type="button" disabled={remoteMcpBusy || remoteMcpOnline || remoteMcp.state === 'starting'} onClick={() => { void runRemoteMcpAction('domain'); }}>{t('settingsPage.ngrokDomainSave')}</ActionButton></div>
@@ -828,7 +777,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                 <div className="tunnel-setup-box">
                   <div className="settings-mini-heading"><strong>{remoteMcp.transport === 'local' ? t('settingsPage.startLocalMcp') : t('settingsPage.startRemoteMcp')}</strong><span>{remoteMcp.transport === 'local' ? t('status.ready') : remoteMcp.oauthConnected ? t('status.linked') : remoteMcp.oauthProtected ? t('status.ready') : t('status.authRequired')}</span></div>
                   <div className="inline-actions">
-                    <ActionButton type="button" className="btn-save-gold" disabled={remoteMcpBusy || !remoteMcpStartReady || remoteMcp.state === 'running'} onClick={() => { void runRemoteMcpAction('start'); }}>{remoteMcpBusy && remoteMcp.state !== 'running' ? t('settingsPage.working') : remoteMcp.transport === 'local' ? t('settingsPage.startLocalMcpButton') : t('settingsPage.startRemoteMcpButton')}</ActionButton>
+                    <ActionButton type="button" className="btn-save-gold" disabled={remoteMcpBusy || cloudflaredUpdating || !remoteMcpStartReady || remoteMcp.state === 'running'} onClick={() => { void runRemoteMcpAction('start'); }}>{cloudflaredUpdating ? t('settingsPage.cloudflaredUpdating') : remoteMcpBusy && remoteMcp.state !== 'running' ? t('settingsPage.working') : remoteMcp.transport === 'local' ? t('settingsPage.startLocalMcpButton') : t('settingsPage.startRemoteMcpButton')}</ActionButton>
                     <ActionButton type="button" disabled={remoteMcpBusy || remoteMcp.state !== 'running'} onClick={() => { void runRemoteMcpAction('stop'); }}>{t('settingsPage.stop')}</ActionButton>
                     <ActionButton type="button" disabled={remoteMcpCopyUrl === null} onClick={() => { void copyRemoteMcpUrl(); }}>{t('settingsPage.copyMcpUrl')}</ActionButton>
                     {remoteMcp.transport === 'local' ? null : <ActionButton type="button" disabled={remoteMcpBusy || !remoteMcp.oauthConnected} onClick={() => { void runRemoteMcpAction('resetOauth'); }}>{t('settingsPage.reconnectChatgpt')}</ActionButton>}
@@ -926,7 +875,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   {props.dashboard.tunnel.auth?.message === null || props.dashboard.tunnel.auth?.message === undefined ? null : <p className="hint">{props.dashboard.tunnel.auth.message}</p>}
                   <div className="inline-actions">
                     {!props.dashboard.tunnel.auth?.authReady ? <ActionButton type="button" className="btn-save-gold" disabled={oauthBusy || props.dashboard.tunnel.oauth?.available !== true} onClick={() => { void beginOAuthLogin(); }}>{t('settingsPage.signInOauth')}</ActionButton> : null}
-                    <ActionButton type="button" disabled={tunnelControlsLocked || !guidedTunnelConfigured || tunnelAvailability.startDisabled} onClick={() => { void props.onStartTunnel(); }}>{t(tunnelPresentation.startKey)}</ActionButton>
+                    <ActionButton type="button" disabled={tunnelControlsLocked || !guidedTunnelConfigured || tunnelAvailability.startDisabled} onClick={() => { void props.onStartTunnel(); }}>{props.tunnelClientUpdating === true ? t('settingsPage.tunnelClientUpdating') : t(tunnelPresentation.startKey)}</ActionButton>
                     <ActionButton type="button" disabled={tunnelAvailability.stopDisabled} onClick={() => { void props.onStopTunnel().catch(() => undefined); }}>{t(tunnelPresentation.stopKey)}</ActionButton>
                   </div>
                 </section>
@@ -951,6 +900,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     onSaveApiKey={props.onSaveTunnelApiKey}
                     onConfigureProfile={props.onConfigureTunnelProfile}
                     onStartTunnel={props.onStartTunnel}
+                    tunnelClientUpdating={props.tunnelClientUpdating === true}
                     onRefresh={props.onRefresh}
                     onLocalComplete={props.onGuidedTunnelLocalComplete}
                   />
@@ -971,6 +921,13 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <label className="field-label" htmlFor="tunnel-client-path">{t('settingsPage.tunnelClientBundled')}</label>
                   <div className="form-row"><FormInput id="tunnel-client-path" placeholder={t('settingsPage.tunnelClientBundledPlaceholder')} value={clientPath} onChange={(event) => setClientPath(event.target.value)} /><ActionButton type="button" onClick={() => { void browseTunnelClient(); }}>{t('settingsPage.browse')}</ActionButton><ActionButton type="button" className="btn-save-gold" onClick={() => { void saveTunnelClientPath(); }}>{clientPath.trim().length === 0 ? t('settingsPage.useBundled') : t('settingsPage.saveOverride')}</ActionButton></div>
                   <p className="hint">{t('settingsPage.tunnelClientHint')}</p>
+                  {props.dashboard.tunnel.clientVersions === undefined ? null : (
+                    <TunnelVersionInfo
+                      versions={props.dashboard.tunnel.clientVersions}
+                      runningVersion={isTunnelRunning(props.dashboard.tunnel) ? props.dashboard.tunnel.persistent?.clientVersion : null}
+                      t={t}
+                    />
+                  )}
                 </div>
               </div>
               <div className="tunnel-setup-box">
@@ -998,7 +955,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                       ? t('settingsPage.zeroDowntimeProven')
                       : t('settingsPage.zeroDowntimeUnproven')}
                   </div>
-                  <div className="inline-actions"><ActionButton type="button" className="btn-save-gold" disabled={tunnelControlsLocked} onClick={() => { void reconnectSameTunnel(); }}>{t('settingsPage.reconnectSameTunnel')}</ActionButton><ActionButton type="button" disabled={tunnelAvailability.stopDisabled} onClick={() => { void stopPersistentTunnel(); }}>{t('settingsPage.stopTunnel')}</ActionButton></div>
+                  <div className="inline-actions"><ActionButton type="button" className="btn-save-gold" disabled={tunnelControlsLocked || props.tunnelClientUpdating === true} onClick={() => { void reconnectSameTunnel(); }}>{t('settingsPage.reconnectSameTunnel')}</ActionButton><ActionButton type="button" disabled={tunnelAvailability.stopDisabled} onClick={() => { void stopPersistentTunnel(); }}>{t('settingsPage.stopTunnel')}</ActionButton></div>
                   {props.dashboard.tunnel.persistent.capabilityEvidence === null ? null : <p className="hint">{props.dashboard.tunnel.persistent.capabilityEvidence}</p>}
                 </div>
               )}
@@ -1072,6 +1029,23 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
         </div>
       </div>
     </div>
+  );
+}
+
+function TunnelVersionInfo({ versions, runningVersion, t }: {
+  readonly versions: TunnelClientVersions;
+  readonly runningVersion?: string | null | undefined;
+  readonly t: Translator;
+}): ReactElement {
+  const source = versions.selection === 'manual'
+    ? t('settingsPage.clientSourceManual')
+    : versions.selection === 'bundled' ? t('settingsPage.clientSourceBundled') : t('settingsPage.clientSourceAuto');
+  return (
+    <p className="hint" aria-live="polite">
+      {t('settingsPage.clientSelectedVersion', { version: versions.selected ?? t('settingsPage.clientVersionUnavailable') })} · {source}
+      {runningVersion ? ` · ${t('settingsPage.clientRunningVersion', { version: runningVersion })}` : ''}
+      {versions.latest === null ? '' : ` · ${t('settingsPage.clientLatestVersion', { version: versions.latest })}`}
+    </p>
   );
 }
 

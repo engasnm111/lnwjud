@@ -1,11 +1,8 @@
 # lnwjud upgrade architecture contract
 
-Status: God-Tier local-first implementation checkpoint synchronized for `v5.9.7`.
+Status: TypeScript architecture checkpoint synchronized for `v6.0.0`.
 
-This document is the architectural boundary for the upgrade roadmap. It describes
-the existing runtime before Phase 01 and the invariants every later phase must
-preserve. The upgrade adds speed, context delivery, automation, and observability;
-it does not remove capabilities or turn ranking into authorization.
+This document records the 5.x architecture and its safety invariants. Use it as a compatibility reference. The Rust release tracks the retained behavior separately and requires evidence tied to the native binaries. [Rust architecture](../codebase/ARCHITECTURE.md#rust-application-in-the-current-source) · [Release process](../development/RELEASE_PROCESS.md)
 
 The phase-by-phase implementation checklist is
 [`ROADMAP_PHASE_STATUS.md`](./ROADMAP_PHASE_STATUS.md).

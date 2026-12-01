@@ -1,0 +1,799 @@
+import "../../apps/desktop/src/renderer/fonts/prompt/Prompt-Regular.ttf";
+import "../../apps/desktop/src/renderer/fonts/prompt/Prompt-SemiBold.ttf";
+import { AboutSlint, ScrollView } from "std-widgets.slint";
+
+export struct Copy {
+    title: string,
+    subtitle: string,
+    agent: string,
+    agent-detail: string,
+    security: string,
+    restricted: string,
+    tunnel: string,
+    tunnel-detail: string,
+    projects: string,
+    refresh: string,
+    ready: string,
+    offline: string,
+}
+
+export struct ProjectRow { name: string, path: string }
+export struct ApprovalRow { id: string, path: string, codex: bool }
+export struct ProjectAccessRow { id: string, name: string, path: string, enabled: bool }
+export struct DataRow { title: string, detail: string, status: string }
+export struct ProviderRow { key: string, title: string, enabled: bool, supported: bool }
+
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> align-left;
+    callback activated();
+
+    height: 38px;
+    border-radius: 6px;
+    background: root.active ? #2b2515 : mouse.has-hover ? #171b24 : transparent;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: #f5c542;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.activated(); }
+
+    Text {
+        text: root.label;
+        color: root.active ? #ffe58f : #c9ced8;
+        font-size: 14px;
+        x: 12px;
+        width: parent.width - 24px;
+        horizontal-alignment: root.align-left ? left : center;
+        vertical-alignment: center;
+    }
+    mouse := TouchArea {
+        clicked => {
+            focus.focus();
+            root.activated();
+        }
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component Card inherits Rectangle {
+    background: #111620;
+    border-color: #222a39;
+    border-width: 1px;
+    border-radius: 12px;
+}
+
+component StatusCard inherits Card {
+    in property <string> title;
+    in property <string> detail;
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 5px;
+        alignment: start;
+        Text { text: root.title; color: #e4e8f1; font-size: 17px; font-weight: 600; }
+        Text { text: root.detail; color: #929cad; font-size: 13px; }
+    }
+}
+
+export struct TunnelSettings {
+    manual: bool,
+    present: bool,
+    path: string,
+    state: string,
+    version: string,
+}
+
+export struct TunnelConnection {
+    provider: string,
+    phase: string,
+    active: bool,
+    code: string,
+    update: string,
+    version: string,
+    failed-version: string,
+}
+
+export struct RestartConfirmation { approval: string, from: string, to: string }
+
+component SettingsField inherits Rectangle {
+    in property <string> initial;
+    in property <string> label;
+    in property <bool> secret;
+    in-out property <string> value <=> input.text;
+    height: 40px;
+    background: #080a0f;
+    border-color: input.has-focus ? #f5c542 : #303848;
+    border-width: 1px;
+    border-radius: 6px;
+    input := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        text: root.initial;
+        color: #e4e8f1;
+        font-size: 13px;
+        single-line: true;
+        input-type: root.secret ? InputType.password : InputType.text;
+        vertical-alignment: center;
+        accessible-label: root.label;
+    }
+}
+
+component TunnelSettingsCard inherits Card {
+    in property <string> provider-title;
+    in property <TunnelSettings> setting;
+    in property <bool> thai;
+    callback save-path(bool, string);
+    callback check();
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 8px;
+        Text { text: root.provider-title; color: #e4e8f1; font-size: 17px; font-weight: 600; }
+        Text {
+            text: root.setting.manual
+                ? (root.setting.present ? "Manual" : (root.thai ? "ไม่พบไฟล์ใน Manual path" : "Manual path is missing"))
+                : root.setting.state == "checking" ? (root.thai ? "กำลังตรวจเวอร์ชัน" : "Checking version")
+                : root.setting.state == "retry" ? (root.thai ? "รอตรวจเวอร์ชันอีกครั้ง" : "Waiting to retry")
+                : root.setting.state == "available" ? (root.thai ? "พร้อมใช้งาน " : "Available ") + root.setting.version
+                : "Auto";
+            color: #929cad;
+            font-size: 13px;
+        }
+        source-path := SettingsField {
+            initial: root.setting.path;
+            label: root.provider-title + " Manual path";
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Action {
+                width: 122px;
+                label: "Auto";
+                active: !root.setting.manual;
+                activated => { root.save-path(false, ""); }
+            }
+            Action {
+                width: 164px;
+                label: root.thai ? "บันทึก Manual path" : "Save Manual path";
+                activated => { root.save-path(true, source-path.value); }
+            }
+            Action {
+                width: 155px;
+                label: root.thai ? "ตรวจเวอร์ชัน" : "Check version";
+                activated => { root.check(); }
+            }
+        }
+    }
+}
+
+export component Dashboard inherits Window {
+    in property <Copy> copy;
+    in property <[string]> nav;
+    in property <[ProjectRow]> projects;
+    in property <[ProjectAccessRow]> registered-projects;
+    in property <[ProviderRow]> optional-providers;
+    in property <[DataRow]> page-rows;
+    in property <[DataRow]> whats-new;
+    in property <bool> page-truncated;
+    in property <string> page-error;
+    in property <bool> page-loading;
+    in property <[ApprovalRow]> approvals;
+    in property <string> app-version: "5.9.7";
+    in property <string> runtime-status;
+    in property <bool> has-active-project;
+    in property <bool> mcp-running;
+    in property <bool> live-profile;
+    in property <bool> engineering-enabled;
+    in property <string> watcher-phase: "disabled";
+    in property <string> watcher-endpoint;
+    private property <bool> watcher-on: root.watcher-phase == "ready" || root.watcher-phase == "starting";
+    in property <TunnelSettings> openai-tunnel;
+    in property <TunnelSettings> cloudflare-tunnel;
+    in property <TunnelConnection> tunnel-connection;
+    in property <RestartConfirmation> restart-confirmation;
+    in property <string> openai-tunnel-id;
+    private property <string> approval: root.restart-confirmation.approval;
+    private property <string> tunnel-text:
+        root.tunnel-connection.phase == "connected" ? (root.thai ? "เชื่อมต่อแล้ว" : "Connected")
+        : root.tunnel-connection.phase == "restarting" ? (root.thai ? "กำลังรีสตาร์ต Tunnel" : "Restarting tunnel")
+        : root.tunnel-connection.phase == "waitingForDownload" ? (root.thai ? "กำลังเตรียม Tunnel" : "Preparing tunnel download")
+        : root.tunnel-connection.phase == "connecting" ? (root.thai ? "กำลังเชื่อมต่อ" : "Connecting")
+        : root.tunnel-connection.phase == "failed" ? (root.thai ? "เชื่อมต่อไม่สำเร็จ" : "Could not connect")
+        : "";
+    in-out property <bool> mcp-pending;
+    callback change-language(bool);
+    callback refresh();
+    callback add-project(string);
+    callback set-engineering-enabled(bool);
+    callback set-optional-provider(string, bool);
+    callback set-watcher(bool, bool);
+    callback open-watcher-pairing();
+    callback set-project-access(string, bool);
+    callback request-page(int, string);
+    callback decide-approval(string, bool);
+    callback toggle-mcp();
+    callback save-tunnel-path(string, bool, string);
+    callback check-tunnel(string);
+    callback toggle-tunnel(string, string);
+    callback configure-openai(string, string);
+    callback confirm-tunnel-update(string, bool) -> bool;
+    in-out property <bool> thai: true;
+    in-out property <int> page: 0;
+    in-out property <string> selected-project;
+    in property <string> selected-project-name;
+
+    changed page => {
+        if root.live-profile {
+            if root.page == 7 || root.page == 1 { root.refresh(); }
+            else if root.page > 1 { root.request-page(root.page, root.selected-project); }
+        }
+    }
+    changed selected-project => {
+        if root.live-profile && root.page > 1 && root.page != 7 {
+            root.request-page(root.page, root.selected-project);
+        }
+    }
+
+    title: root.live-profile ? "lnwjud" : "lnwjud dashboard preview";
+    preferred-width: 1100px;
+    preferred-height: 780px;
+    min-width: 760px;
+    min-height: 550px;
+    default-font-family: "Prompt";
+    background: #080a0f;
+
+    changed approval => {
+        if root.approval == "" { confirmation.close(); }
+        else { confirmation.show(); }
+    }
+
+    confirmation := PopupWindow {
+        width: 480px;
+        height: 195px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        close-policy: no-auto-close;
+        Card {
+            accessible-role: groupbox;
+            accessible-label: root.thai ? "อัปเดต Tunnel" : "Tunnel update";
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text { text: root.thai ? "อัปเดต Tunnel พร้อมแล้ว" : "Tunnel update ready"; color: #ffe58f; font-size: 19px; font-weight: 600; }
+                Text { text: root.restart-confirmation.from + " → " + root.restart-confirmation.to; color: #e4e8f1; }
+                Text {
+                    text: root.thai ? "การเชื่อมต่อจะหยุดชั่วคราวระหว่างรีสตาร์ต" : "Restarting briefly interrupts the connection.";
+                    color: #c9ced8;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: end;
+                    Action {
+                        width: 96px;
+                        label: root.thai ? "ไว้ทีหลัง" : "Later";
+                        activated => {
+                            if root.confirm-tunnel-update(root.approval, false) { confirmation.close(); }
+                        }
+                    }
+                    Action {
+                        width: 154px;
+                        label: root.thai ? "รีสตาร์ต Tunnel" : "Restart tunnel";
+                        active: true;
+                        activated => {
+                            if root.confirm-tunnel-update(root.approval, true) { confirmation.close(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    about := PopupWindow {
+        width: 330px;
+        height: 160px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        close-policy: close-on-click-outside;
+        Card {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text { text: "lnwjud v" + root.app-version; color: #e4e8f1; font-size: 17px; }
+                AboutSlint {}
+                Action {
+                    label: root.thai ? "ปิด" : "Close";
+                    activated => { about.close(); }
+                }
+            }
+        }
+    }
+
+    release-notes := PopupWindow {
+        width: 570px;
+        height: 442px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        close-policy: close-on-click-outside;
+        Card {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                Text {
+                    text: (root.thai ? "มีอะไรใหม่ใน " : "What's new in ") + "v" + root.app-version;
+                    color: #ffe58f;
+                    font-size: 20px;
+                    font-weight: 600;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: parent.width;
+                        spacing: 18px;
+                        for entry in root.whats-new : VerticalLayout {
+                            spacing: 5px;
+                            Text { text: entry.title; color: #e4e8f1; font-weight: 600; wrap: word-wrap; }
+                            Text { text: entry.detail; color: #c9ced8; font-size: 13px; wrap: word-wrap; }
+                        }
+                    }
+                }
+                Action {
+                    label: root.thai ? "ปิด" : "Close";
+                    activated => { release-notes.close(); }
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: 38px;
+            background: #080a0f;
+            border-width: 1px;
+            border-color: #202734;
+            Image {
+                source: @image-url("../../apps/desktop/src/renderer/public/favicon-32x32.png");
+                width: 18px;
+                height: 18px;
+                x: 12px;
+                y: 10px;
+            }
+            Text {
+                text: "lnwjud";
+                color: #ffe58f;
+                x: 39px;
+                font-size: 15px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "v" + root.app-version;
+                color: #b5bdcc;
+                x: 104px;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.mcp-running ? (root.thai ? "MCP ทำงานอยู่" : "MCP Active") : root.copy.ready;
+                color: #b5bdcc;
+                width: 180px;
+                x: (parent.width - self.width) / 2;
+                font-size: 12px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                x: parent.width - self.width - 4px;
+                width: root.live-profile ? 192px : 102px;
+                if root.whats-new.length > 0 : Action {
+                    width: 110px;
+                    label: root.thai ? "มีอะไรใหม่" : "What's new";
+                    activated => { release-notes.show(); }
+                }
+                if root.live-profile : Action {
+                    width: 90px;
+                    label: root.thai ? "เกี่ยวกับ" : "About";
+                    activated => { about.show(); }
+                }
+                Action {
+                    label: "ไทย"; active: root.thai;
+                    activated => { root.thai = true; root.change-language(true); }
+                }
+                Action {
+                    label: "EN"; active: !root.thai;
+                    activated => { root.thai = false; root.change-language(false); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            Rectangle {
+                width: 240px;
+                background: #07090e;
+                VerticalLayout {
+                    padding: 15px;
+                    spacing: 5px;
+                    Text { text: "lnwjud"; color: #ffe58f; font-size: 25px; font-weight: 600; }
+                    Text { text: "v" + root.app-version; color: #929cad; font-size: 12px; }
+                    Rectangle { height: 16px; }
+                    for label[index] in root.nav : Action {
+                        label: label;
+                        active: root.page == index;
+                        align-left: true;
+                        activated => {
+                            root.page = index;
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    Text { text: root.copy.offline; color: #929cad; font-size: 13px; }
+                }
+            }
+            if root.live-profile && root.page == 7 : ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    width: parent.width;
+                    padding: 28px;
+                    spacing: 16px;
+                    alignment: start;
+                    Text { text: root.thai ? "การตั้งค่า" : "Settings"; color: #e4e8f1; font-size: 30px; font-weight: 600; }
+                    if root.runtime-status != "" : Text {
+                        text: root.runtime-status;
+                        color: #f58e8e;
+                        font-size: 13px;
+                    }
+                    StatusCard {
+                        height: 85px;
+                        title: "Engineering Harness";
+                        detail: root.engineering-enabled ? (root.thai ? "เปิดใช้งาน" : "Enabled") : (root.thai ? "ปิดอยู่" : "Disabled");
+                    }
+                    Action {
+                        label: root.engineering-enabled ? (root.thai ? "ปิด Engineering Harness" : "Disable Engineering Harness")
+                            : (root.thai ? "เปิด Engineering Harness" : "Enable Engineering Harness");
+                        active: root.engineering-enabled;
+                        activated => { root.set-engineering-enabled(!root.engineering-enabled); }
+                    }
+                    Text {
+                        text: root.thai ? "เครื่องมือเสริม" : "Optional tools";
+                        color: #e4e8f1;
+                        font-size: 19px;
+                        font-weight: 600;
+                    }
+                    for provider in root.optional-providers : Card {
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: provider.title; color: #e4e8f1; vertical-alignment: center; horizontal-stretch: 1; }
+                            if provider.supported : Action {
+                                width: 118px;
+                                label: provider.enabled ? (root.thai ? "ปิดใช้งาน" : "Disable") : (root.thai ? "เปิดใช้งาน" : "Enable");
+                                active: provider.enabled;
+                                activated => { root.set-optional-provider(provider.key, !provider.enabled); }
+                            }
+                            if !provider.supported : Text {
+                                text: root.thai ? "ใช้ได้บน Windows" : "Available on Windows";
+                                color: #929cad;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    if root.live-profile : VerticalLayout {
+                        spacing: 8px;
+                        StatusCard {
+                            height: 85px;
+                            title: "lnwjud Watcher";
+                            detail: root.watcher-phase == "ready" ? root.watcher-endpoint
+                                : root.watcher-phase == "starting" ? (root.thai ? "กำลังเปิด Watcher" : "Starting Watcher")
+                                : root.watcher-phase == "pairingRequired" ? (root.thai ? "เปิดข้อมูลจับคู่จากที่เก็บรหัสของระบบไม่ได้" : "The system credential store could not open the pairing")
+                                : root.watcher-phase == "portUnavailable" ? (root.thai ? "พอร์ต Watcher ใช้งานไม่ได้" : "Watcher ports are unavailable")
+                                : root.watcher-phase == "unavailable" ? (root.thai ? "เริ่ม Watcher ไม่สำเร็จ" : "Could not start Watcher")
+                                : (root.thai ? "ปิดอยู่" : "Disabled");
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Action {
+                                label: root.watcher-on ? (root.thai ? "ปิด Watcher" : "Disable Watcher")
+                                    : (root.thai ? "เปิด Watcher" : "Enable Watcher");
+                                active: root.watcher-on;
+                                activated => { root.set-watcher(!root.watcher-on, false); }
+                            }
+                            if root.watcher-phase == "ready" : Action {
+                                label: root.thai ? "เปิดหน้าจับคู่" : "Open pairing";
+                                activated => { root.open-watcher-pairing(); }
+                            }
+                            if root.watcher-phase == "pairingRequired" : Action {
+                                label: root.thai ? "สร้าง token ใหม่" : "Create new token";
+                                activated => { root.set-watcher(true, true); }
+                            }
+                        }
+                    }
+                    if root.tunnel-text != "" : Text {
+                        text: root.tunnel-text;
+                        color: root.tunnel-connection.phase == "failed" ? #f58e8e : #c9ced8;
+                        font-size: 14px;
+                    }
+                    if root.tunnel-connection.update != "" : Text {
+                        text: root.tunnel-connection.update == "deferred"
+                            ? (root.thai ? "เลื่อนอัปเดต " : "Deferred update ") + root.tunnel-connection.version
+                            : root.tunnel-connection.update == "rolledBack"
+                            ? (root.thai ? "กลับไปใช้เวอร์ชัน " : "Restored version ") + root.tunnel-connection.version
+                            : root.tunnel-connection.update == "restarted"
+                            ? (root.thai ? "อัปเดตเป็น " : "Updated to ") + root.tunnel-connection.version
+                            : (root.thai ? "ตรวจอัปเดตไม่สำเร็จ" : "Could not check for updates");
+                        color: #c9ced8;
+                        font-size: 13px;
+                    }
+                    TunnelSettingsCard {
+                        provider-title: "OpenAI Secure MCP Tunnel";
+                        setting: root.openai-tunnel;
+                        thai: root.thai;
+                        save-path(manual, path) => { root.save-tunnel-path("tunnel_client", manual, path); }
+                        check => { root.check-tunnel("tunnel_client"); }
+                    }
+                    if !root.tunnel-connection.active : VerticalLayout {
+                        spacing: 6px;
+                        Text { text: "OpenAI Tunnel ID"; color: #c9ced8; }
+                        identity := SettingsField { initial: root.openai-tunnel-id; label: "OpenAI Tunnel ID"; }
+                        Text { text: root.thai ? "คีย์สำหรับเชื่อมต่อ Tunnel" : "Tunnel runtime key"; color: #c9ced8; }
+                        runtime-key := SettingsField { secret: true; label: root.thai ? "คีย์สำหรับเชื่อมต่อ Tunnel" : "Tunnel runtime key"; }
+                        Action {
+                            label: root.thai ? "บันทึกคีย์ Tunnel" : "Save tunnel key";
+                            activated => { root.configure-openai(identity.value, runtime-key.value); runtime-key.value = ""; }
+                        }
+                    }
+                    if root.has-active-project && (!root.tunnel-connection.active || root.tunnel-connection.provider == "tunnel_client") : Action {
+                        label: root.tunnel-connection.active
+                            ? (root.thai ? "หยุด OpenAI Tunnel" : "Stop OpenAI Tunnel")
+                            : (root.thai ? "เปิด OpenAI Tunnel" : "Start OpenAI Tunnel");
+                        active: root.tunnel-connection.active;
+                        activated => { root.toggle-tunnel("tunnel_client", ""); }
+                    }
+                    TunnelSettingsCard {
+                        provider-title: "Cloudflare Tunnel";
+                        setting: root.cloudflare-tunnel;
+                        thai: root.thai;
+                        save-path(manual, path) => { root.save-tunnel-path("cloudflare", manual, path); }
+                        check => { root.check-tunnel("cloudflare"); }
+                    }
+                    if root.has-active-project && (!root.tunnel-connection.active || root.tunnel-connection.provider == "cloudflare") : VerticalLayout {
+                        spacing: 6px;
+                        Text { text: root.thai ? "ไฟล์ตั้งค่า Cloudflare Tunnel" : "Cloudflare Tunnel configuration file"; color: #c9ced8; }
+                        config := SettingsField { label: root.thai ? "ไฟล์ตั้งค่า Cloudflare Tunnel" : "Cloudflare Tunnel configuration file"; }
+                        Action {
+                            label: root.tunnel-connection.active
+                                ? (root.thai ? "หยุด Cloudflare Tunnel" : "Stop Cloudflare Tunnel")
+                                : (root.thai ? "เปิด Cloudflare Tunnel" : "Start Cloudflare Tunnel");
+                            active: root.tunnel-connection.active;
+                            activated => { root.toggle-tunnel("cloudflare", config.value); }
+                        }
+                    }
+                }
+            }
+            if root.live-profile && root.page == 1 : ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    width: parent.width;
+                    padding: 28px;
+                    spacing: 16px;
+                    alignment: start;
+                    Text { text: root.nav[1]; color: #e4e8f1; font-size: 30px; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        registered-path := SettingsField { label: root.thai ? "พาธโฟลเดอร์โปรเจกต์" : "Project folder path"; }
+                        Action {
+                            width: 140px;
+                            label: root.thai ? "เพิ่มโปรเจกต์" : "Add project";
+                            activated => {
+                                if registered-path.value != "" { root.add-project(registered-path.value); }
+                            }
+                        }
+                    }
+                    if root.runtime-status != "" : Text {
+                        text: root.runtime-status;
+                        color: #f58e8e;
+                        wrap: word-wrap;
+                    }
+                    for project in root.registered-projects : Card {
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                Text { text: project.name; color: #e4e8f1; font-weight: 600; overflow: elide; }
+                                Text { text: project.path; color: #929cad; overflow: elide; font-size: 12px; }
+                            }
+                            Action {
+                                width: 96px;
+                                label: root.selected-project == project.id
+                                    ? (root.thai ? "เลือกแล้ว" : "Selected") : (root.thai ? "เลือก" : "Select");
+                                active: root.selected-project == project.id;
+                                activated => { root.selected-project = project.id; root.refresh(); }
+                            }
+                            Action {
+                                width: 157px;
+                                label: project.enabled ? (root.thai ? "ปิดสิทธิ์ MCP" : "Disable MCP access")
+                                    : (root.thai ? "เปิดสิทธิ์ MCP" : "Enable MCP access");
+                                active: project.enabled;
+                                activated => { root.set-project-access(project.id, !project.enabled); }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.live-profile && root.page >= 2 && root.page != 7 : ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    width: parent.width;
+                    padding: 28px;
+                    spacing: 16px;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: root.nav[root.page]; color: #e4e8f1; font-size: 30px; font-weight: 600; horizontal-stretch: 1; }
+                        Action {
+                            width: 112px;
+                            label: root.copy.refresh;
+                            activated => { root.request-page(root.page, root.selected-project); }
+                        }
+                    }
+                    if root.page != 3 && root.page != 8 : Action {
+                        label: root.selected-project-name == ""
+                            ? (root.thai ? "เลือกโปรเจกต์" : "Select project") : root.selected-project-name;
+                        align-left: true;
+                        activated => { root.page = 1; }
+                    }
+                    if root.page-loading : Text {
+                        text: root.thai ? "กำลังโหลด" : "Loading";
+                        color: #929cad;
+                    }
+                    if root.page-error != "" : Text { text: root.page-error; color: #f58e8e; wrap: word-wrap; }
+                    if !root.page-loading && root.page-error == "" && root.page-rows.length == 0 : Text {
+                        text: root.thai ? "ไม่มีรายการ" : "No entries";
+                        color: #929cad;
+                    }
+                    for row in root.page-rows : Card {
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                Text { text: row.title; color: #e4e8f1; font-weight: 600; wrap: word-wrap; }
+                                if row.detail != "" : Text { text: row.detail; color: #929cad; wrap: word-wrap; font-size: 12px; }
+                            }
+                            Text { text: row.status; color: #eac65c; vertical-alignment: center; font-size: 12px; }
+                        }
+                    }
+                    if root.page-truncated : Text {
+                        text: root.thai ? "แสดง 80 รายการล่าสุด" : "Showing up to 80 entries";
+                        color: #929cad;
+                    }
+                }
+            }
+            if !root.live-profile || root.page == 0 : ScrollView {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    width: parent.width;
+                    padding: 28px;
+                    spacing: 16px;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            Text { text: root.copy.title; color: #e4e8f1; font-size: 30px; font-weight: 600; }
+                            Text { text: root.copy.subtitle; color: #929cad; font-size: 14px; }
+                        }
+                        Action {
+                            width: 125px;
+                            label: root.copy.refresh;
+                            activated => { root.page = 0; root.refresh(); }
+                        }
+                    }
+                    Card {
+                        height: 82px;
+                        HorizontalLayout {
+                            padding: 18px;
+                            spacing: 16px;
+                            Text { text: "◆"; color: #f5c542; font-size: 32px; vertical-alignment: center; }
+                            VerticalLayout {
+                                alignment: center;
+                                Text { text: root.copy.agent; color: #e4e8f1; font-size: 15px; font-weight: 600; }
+                                Text {
+                                    text: root.runtime-status == "" ? root.copy.agent-detail : root.runtime-status;
+                                    color: #929cad;
+                                    font-size: 13px;
+                                }
+                            }
+                            if root.has-active-project : Action {
+                                width: 134px;
+                                label: root.mcp-running
+                                    ? (root.thai ? "หยุด MCP" : "Stop MCP")
+                                    : (root.thai ? "เปิด MCP" : "Start MCP");
+                                active: root.mcp-running;
+                                activated => {
+                                    if !root.mcp-pending {
+                                        root.toggle-mcp();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        StatusCard { height: 94px; horizontal-stretch: 1; title: root.copy.security; detail: root.copy.restricted; }
+                        StatusCard { height: 94px; horizontal-stretch: 1; title: root.copy.tunnel; detail: root.copy.tunnel-detail; }
+                    }
+                    if root.approvals.length > 0 : Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 8px;
+                            Text { text: root.thai ? "คำขออนุมัติ" : "Approval requests"; color: #e4e8f1; font-size: 17px; }
+                            for request in root.approvals : VerticalLayout {
+                                spacing: 6px;
+                                if request.codex : Text {
+                                    text: root.thai ? "ให้ Codex อ่านและตรวจงาน" : "Run a read-only Codex task";
+                                    color: #ffe58f;
+                                }
+                                Text { text: request.path; color: #c9ced8; wrap: word-wrap; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: end;
+                                    Action {
+                                        width: 99px;
+                                        label: root.thai ? "ปฏิเสธ" : "Decline";
+                                        activated => { root.decide-approval(request.id, false); }
+                                    }
+                                    Action {
+                                        width: 99px;
+                                        label: root.thai ? "อนุมัติ" : "Approve";
+                                        active: true;
+                                        activated => { root.decide-approval(request.id, true); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            alignment: start;
+                            Text { height: 32px; text: root.copy.projects; color: #e4e8f1; font-size: 17px; font-weight: 600; }
+                            if root.live-profile : HorizontalLayout {
+                                spacing: 8px;
+                                project-path := SettingsField { label: root.thai ? "พาธโฟลเดอร์โปรเจกต์" : "Project folder path"; }
+                                Action {
+                                    width: 133px;
+                                    label: root.thai ? "เพิ่มโปรเจกต์" : "Add project";
+                                    activated => {
+                                        if project-path.value != "" { root.add-project(project-path.value); }
+                                    }
+                                }
+                            }
+                            for project in root.projects : Rectangle {
+                                height: 53px;
+                                Rectangle { height: 1px; width: parent.width; background: #222a39; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text { text: project.name; color: #e4e8f1; font-size: 14px; font-weight: 600; }
+                                    Text { text: project.path; color: #929cad; font-size: 12px; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

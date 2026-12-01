@@ -414,7 +414,7 @@ describe('MCP tool registry', () => {
       'system_info', 'notification', 'file_dialog', 'clipboard', 'web_fetch',
       'audio', 'screen_record', 'office', 'scheduler',
       'wsl_exec', 'wsl_fs',
-      'skills_list', 'skills_read', 'ponytail_session', 'mcp_list', 'mcp_describe', 'mcp_call',
+      'skills_list', 'skills_read', 'mcp_list', 'mcp_describe', 'mcp_call',
       'workspace_context', 'workspace_context_continue', 'workspace_full_scan', 'workspace_full_scan_continue',
       'workspace_snapshot', 'search_all', 'read_many_files',
       'read_file_page', 'read_file_page_continue',
@@ -427,6 +427,7 @@ describe('MCP tool registry', () => {
       'prepare_scheduled_continuation', 'record_scheduled_continuation_receipt', 'claim_scheduled_continuation', 'get_scheduled_continuation', 'expedite_scheduled_continuation', 'cancel_scheduled_continuation',
       ...UPGRADE_TOOL_CATALOG
         .filter((entry) => !isCodexDelegationTool(entry.name)
+          && !entry.name.startsWith('ecc_')
           && !AUTOMATION_TOOL_NAMES.includes(entry.name as typeof AUTOMATION_TOOL_NAMES[number])
           && isAdvertisedDeliveryState(entry.deliveryState))
         .map((entry) => entry.name),

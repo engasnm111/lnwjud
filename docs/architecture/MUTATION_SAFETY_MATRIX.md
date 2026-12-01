@@ -88,8 +88,6 @@ Full Bypass does not disable schema/input validation, existence checks, task/pro
 
 **Covered tools:** `process_start`, `process_stop`, `project_dev`, `project_test`, `project_lint`, `project_typecheck`, `project_build`, `codex_run`, `codex_stop`, `shell`, `wsl_exec`, `sandbox_exec`, `ecc_security_scan`.
 
-`ecc_security_scan` is a bounded execute-only wrapper around the pinned bundled AgentShield scanner. It scans selected ECC resources or one registered workspace, emits bounded JSON, and does not enable scanner auto-fix, network expansion, or imported hook/workflow execution.
-
 | Mutation kind | Chat confirmation | Host approval | Recoverable | Auto-approvable | Active Project | Command policy | Packaged transports |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | status/list modes are `read`; explicit ordinary argv start/run is `execute`; detected data-loss or unclassifiable command forms are destructive/opaque | Full ordinary execution does not prompt; detected dangerous forms ask unless an exact shell/WSL family is enabled | only when the action remains approval-required | external/unknown; process cancellation uses verified settlement and `termination_unverified` rather than claiming success | exact scoped shell/WSL rm/rmdir/del families only; generic process/Codex execution is not auto-approved as destructive | Active Project is the default cwd/ownership scope; explicitly requested external cwd is separately policy-gated | machine-level commands/scope bypasses are denied; destructive filesystem/Git/sync forms are confirmation-gated and ordinary argv runs are allowed | Full ordinary execution needs no duplicate native prompt; interactive dangerous forms use the trusted provider |

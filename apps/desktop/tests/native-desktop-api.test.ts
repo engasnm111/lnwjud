@@ -1,0 +1,140 @@
+import type { UserSettings } from '@lnwjud/ipc-contracts';
+import { describe, expect, it, vi } from 'vitest';
+import { createNativeDesktopApi } from '../src/renderer/native-desktop-api.js';
+import { nativeDashboard, nativeInstallActivity, type NativeDesktopSnapshot } from '../src/renderer/native-desktop-state.js';
+
+const savedSettings: UserSettings = {
+  customPermission: { read: 'ALLOW', write: 'ASK', execute: 'ASK', dangerous: 'DENY' },
+  desktopFullBypassAll: false,
+  stdioFullBypassAll: false,
+  mcpCallTimeoutMs: 60_000,
+  mcpIdleTimeoutMs: 300_000,
+  processTimeoutMs: 3_600_000,
+  mcpPollWaitSeconds: 5,
+  shellSynchronousWaitSeconds: 60,
+  capabilityRoots: [],
+  pdfProviderPath: '',
+  lspCommands: {},
+  mcpHttpPort: 0,
+  mcpAllowedHostnames: [],
+  codexToolsEnabled: false,
+  ponytailMode: 'off',
+  updateAutoCheck: false,
+  updateCheckOnStartup: true,
+  updateIntervalMinutes: 30,
+  updateAutoDownload: false,
+  closeBehavior: 'quit',
+  launchAtStartup: false,
+  startMinimized: false,
+  tunnelAutoReconnect: true,
+  tunnelMaxAutoRestarts: 5,
+  recoveryRetentionDays: 30,
+  extensions: { mode: 'enable_all', disabledServers: [], enabledServers: [], disabledSkillRoots: [], extraSkillRoots: [], extraMcpServers: [] },
+};
+
+const workspace = {
+  id: 'workspace-id',
+  displayName: 'Legacy project',
+  rootPath: 'C:/workspace',
+  realRootPath: 'C:/workspace',
+  createdAt: '2025-01-01T00:00:00.000Z',
+};
+
+const snapshot: NativeDesktopSnapshot = {
+  version: '6.0.0',
+  platform: 'windows',
+  architecture: 'x86_64',
+  locale: 'en',
+  selectedWorkspaceId: workspace.id,
+  activeWorkspaces: [workspace.id],
+  workspaces: [workspace],
+  archivedWorkspaces: [{ ...workspace, id: 'archive-id', archivedAt: '2025-02-01T00:00:00.000Z' }],
+  userSettings: savedSettings,
+  mcpUrl: null,
+  dependencySettings: { tunnel_client: { mode: 'auto' }, cloudflare: { mode: 'auto' } },
+  dependencies: { tunnel_client: { state: 'checking' } },
+  tunnel: null,
+  tunnelCredentialPresent: true,
+  openaiTunnelId: null,
+};
+
+describe('the original renderer on the Rust desktop host', () => {
+  it('passes through the selected workspace, saved settings and archived projects', async () => {
+    const invoke = vi.fn(async () => snapshot);
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    expect(await api.listWorkspaces()).toEqual([...snapshot.workspaces, ...snapshot.archivedWorkspaces]);
+    const dashboard = nativeDashboard(snapshot);
+    expect(dashboard.selectedWorkspace).toEqual(workspace);
+    expect(dashboard.activeWorkspaces).toEqual([workspace]);
+    expect(dashboard.settings).toEqual(savedSettings);
+    expect(dashboard.tunnel).toMatchObject({ hasApiKey: true, profileExists: false });
+  });
+
+  it('preserves persisted native call target details and failure diagnostics in the work log', async () => {
+    const targetDetail = { detailRef: 'call-1', itemCount: 1, preview: ['README.md'], legacyIncomplete: false };
+    const invoke = vi.fn(async (command: string) => {
+      switch (command) {
+        case 'snapshot': return snapshot;
+        case 'getActivitySummary': return { auditEventCount: 1, recentAuditEvents: [], workLog: [{ id: 'event-1', callId: 'call-1', toolName: 'read_file', workspaceId: workspace.id, sessionId: 'session-1', kind: 'error', durationMs: 5, timestamp: '2026-12-01T01:00:00Z', resultCode: 'FILE_NOT_FOUND', errorMessage: 'File was not found', targetSummary: 'README.md', targetDetail }], inFlight: [] };
+        case 'listBackups': return [];
+        default: throw new Error('Optional request unavailable');
+      }
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    expect((await api.getDashboard()).workLog).toEqual([expect.objectContaining({
+      callId: 'call-1', sessionId: 'session-1', resultCode: 'FILE_NOT_FOUND', errorMessage: 'File was not found', targetSummary: 'README.md', targetDetail,
+    })]);
+  });
+
+  it('keeps the selected tunnel version separate from a staged update', () => {
+    const current = nativeDashboard({
+      ...snapshot,
+      dependencies: {
+        cloudflare: { state: 'checking' },
+        tunnel_client: {
+          state: 'available',
+          binding: { mode: 'auto', staged: { path: 'C:/tools/v0.0.21.exe', version: 'v0.0.21' } },
+        },
+      },
+      tunnel: {
+        provider: 'tunnel_client',
+        phase: { state: 'connected' },
+        selectedVersion: 'v0.0.20',
+        update: { state: 'deferred', version: 'v0.0.21' },
+      },
+    });
+    expect(current.tunnel.clientVersions).toEqual({ selection: 'auto', selected: 'v0.0.20', latest: 'v0.0.21' });
+    expect(nativeInstallActivity(snapshot, '2026-11-30T00:00:00.000Z').operations.map(({ kind }) => kind)).toEqual(['tunnel-client']);
+  });
+
+  it('routes allowlisted setup targets and copies only fixed remediation commands', async () => {
+    const invoke = vi.fn<(command: string, fields?: Readonly<Record<string, unknown>>) => Promise<null>>().mockResolvedValue(null);
+    const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) => invoke(command, fields).then(value => value as T));
+    expect(await api.openToolSetupTarget({ target: 'git_download' })).toEqual({ opened: true });
+    expect(invoke).toHaveBeenCalledWith('openExternalSetupPage', { target: 'git_download' });
+    await expect(api.openToolSetupTarget({ target: 'https://example.test' })).rejects.toThrow('Unknown tool setup target');
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    try {
+      expect(await api.copyToolCommand({ commandId: 'check_git' })).toEqual({ copied: true });
+      expect(writeText).toHaveBeenCalledWith('git --version');
+      await expect(api.copyToolCommand({ commandId: 'arbitrary' })).rejects.toThrow('Unknown tool command id');
+      expect(writeText).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('checks the official app release through the host and returns an unavailable method as a real error', async () => {
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') return snapshot;
+      if (command === 'checkAppUpdate') return null;
+      throw new Error('Unexpected native operation');
+    });
+    const { api, connectedMethods } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    expect(await api.checkForUpdates()).toMatchObject({ phase: 'up-to-date', canInstall: false });
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(['snapshot', 'checkAppUpdate']);
+    expect(connectedMethods).not.toContain('getPonytailPolicyContext');
+    await expect(api.getPonytailPolicyContext({ workspaceId: workspace.id })).rejects.toThrow('getPonytailPolicyContext');
+  });
+});

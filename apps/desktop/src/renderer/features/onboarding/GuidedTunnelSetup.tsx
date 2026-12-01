@@ -24,6 +24,7 @@ interface GuidedTunnelSetupProps {
   readonly onSaveApiKey: (apiKey: string) => Promise<void>;
   readonly onConfigureProfile: (tunnelId: string) => Promise<string>;
   readonly onStartTunnel: () => Promise<TunnelStatus>;
+  readonly tunnelClientUpdating?: boolean;
   readonly onRefresh: () => Promise<void>;
   readonly onLocalComplete: () => void;
 }
@@ -71,7 +72,8 @@ export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement |
 
   const stepIndex = STEPS.indexOf(step);
   const credentialAvailable = tunnelRuntimeCredentialAvailable(props.tunnel);
-  const canStart = credentialAvailable && props.tunnel.profileExists && props.tunnel.state !== 'starting' && busyAction === null;
+  const canStart = credentialAvailable && props.tunnel.profileExists && props.tunnel.state !== 'starting'
+    && busyAction === null && props.tunnelClientUpdating !== true;
 
   function close(): void {
     setApiKey('');
@@ -281,7 +283,7 @@ export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement |
             <div className="inline-actions">
               <ActionButton type="button" onClick={goBack}>{t('guidedTunnel.back')}</ActionButton>
               <ActionButton type="button" className="btn-save-gold" disabled={!canStart} onClick={() => { void startTunnel(); }}>
-                {busyAction === 'start' ? t('guidedTunnel.starting') : t('guidedTunnel.startTunnel')}
+                {props.tunnelClientUpdating === true ? t('settingsPage.tunnelClientUpdating') : busyAction === 'start' ? t('guidedTunnel.starting') : t('guidedTunnel.startTunnel')}
               </ActionButton>
             </div>
           </>

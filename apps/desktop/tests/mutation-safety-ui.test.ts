@@ -69,11 +69,6 @@ function settingsMarkup(locale: 'th' | 'en', overrides: Partial<DashboardSnapsho
     onSaveTunnelApiKey: noop,
     onSetTunnelClientPath: noop,
     onUserSettingsChange: async (): Promise<boolean> => false,
-    ponytailPolicyContext: { workspaceId: 'workspace-a', globalMode: dashboard.settings.ponytailMode, workspaceMode: 'inherit', effectiveWorkspaceMode: dashboard.settings.ponytailMode, effectiveWorkspaceSource: 'global', activeGoals: [] },
-    ponytailPolicyBusy: false,
-    ponytailPolicyError: null,
-    onWorkspacePonytailModeChange: noop,
-    onGoalPonytailModeChange: noop,
     onChooseTunnelClientPath: async (): Promise<string | null> => null,
     onConfigureTunnelProfile: async (): Promise<string> => '',
     onStartTunnel: noop,
@@ -99,11 +94,6 @@ function recoveryMarkup(locale: 'th' | 'en'): string {
     onSaveTunnelApiKey: noop,
     onSetTunnelClientPath: noop,
     onUserSettingsChange: async (): Promise<boolean> => false,
-    ponytailPolicyContext: { workspaceId: 'workspace-a', globalMode: dashboard.settings.ponytailMode, workspaceMode: 'inherit', effectiveWorkspaceMode: dashboard.settings.ponytailMode, effectiveWorkspaceSource: 'global', activeGoals: [] },
-    ponytailPolicyBusy: false,
-    ponytailPolicyError: null,
-    onWorkspacePonytailModeChange: noop,
-    onGoalPonytailModeChange: noop,
     onChooseTunnelClientPath: async (): Promise<string | null> => null,
     onConfigureTunnelProfile: async (): Promise<string> => '',
     onStartTunnel: noop,
@@ -132,13 +122,13 @@ describe('mutation safety UI contract', () => {
     expect(markup).toMatch(/<button(?![^>]*disabled="")[^>]*>Stop Tunnel<\/button>/);
   });
 
-  it('renders the actual 5.9.7 application version', () => {
-    expect(APP_VERSION).toBe('5.9.7');
+  it('renders the actual 6.0.0 application version', () => {
+    expect(APP_VERSION).toBe('6.0.0');
     const markup = renderToStaticMarkup(createElement(AppShell, {
       locale: 'en', appVersion: APP_VERSION, hostPlatform: 'win32', mcpRunning: false, desktopFullBypassOn: false, stdioFullBypassOn: false, updateStatus: null, screen: 'settings',
       onNavigate: () => undefined, onLocaleChange: () => undefined, onUpdateAction: () => undefined, children: createElement('div'),
     }));
-    expect(markup).toContain('v5.9.7');
+    expect(markup).toContain('v6.0.0');
     expect(markup).toContain('data-host-platform="win32"');
   });
 
@@ -239,19 +229,10 @@ describe('mutation safety UI contract', () => {
     expect(markup).toContain('Windows/macOS/Linux และบริการภายนอกยังสามารถปฏิเสธคำสั่งได้');
   });
 
-  it('renders one Ponytail policy editor with a global default and optional inherited overrides', () => {
+  it('keeps external MCP settings available without the retired Ponytail editor', () => {
     const markup = settingsMarkup('en', {}, 'mcp');
-    expect(markup).toContain('id="ponytail-global-mode"');
-    expect(markup).not.toContain('id="ponytail-mode"');
-    expect(markup).toContain('Ponytail Policy');
-    expect(markup).toContain('Global default');
-    // Settings now uses a portal-backed button/listbox; choices appear only when open.
-    expect(markup).toContain('data-value="off"');
-    expect(markup).toContain('aria-haspopup="listbox"');
-    expect(markup).toContain('settings-select-control');
-    expect(markup).not.toContain('<option value="off"');
-    expect(markup).toContain('Advanced overrides — optional');
-    expect(markup).toContain('Inherit Global');
-    expect(markup).toContain('Effective: Off · Global');
+    expect(markup).toContain('Add MCP Server');
+    expect(markup).not.toContain('ponytail-global-mode');
+    expect(markup).not.toContain('Ponytail Policy');
   });
 });

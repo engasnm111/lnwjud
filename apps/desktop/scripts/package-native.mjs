@@ -2,6 +2,7 @@
 
 import { spawn } from 'node:child_process';
 import { runElectronBuilderWithRetry } from './package-native-retry.mjs';
+import './assert-electron-build-version.mjs';
 
 const target = process.argv[2];
 if (target !== 'macos' && target !== 'linux') throw new Error('Usage: node scripts/package-native.mjs <macos|linux>');
@@ -28,7 +29,6 @@ const electronBuilderArgs = [target === 'macos' ? '--mac' : '--linux', ...(targe
 
 await run('node', ['scripts/prepare-tunnel-client.mjs'], environment);
 await run('node', ['scripts/prepare-runtime-tools.mjs'], environment);
-await run('node', ['scripts/prepare-ecc-runtime.mjs'], environment);
 await run('node', [target === 'macos' ? 'scripts/build-macos-host.mjs' : 'scripts/build-linux-host.mjs'], environment);
 await run(corepack, ['pnpm@10.15.0', '--filter', '@lnwjud/desktop...', 'build'], environment);
 await runElectronBuilderWithRetry(

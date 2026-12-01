@@ -33,6 +33,7 @@ export function WorkLogPage(props: WorkLogPageProps): ReactElement {
     if (generation === sessionLoadGeneration.current) setHistoricalEntries(entries);
   };
   const clearWorkLog = async (scope: LogScopeSelection): Promise<void> => {
+    ++sessionLoadGeneration.current;
     await props.onClearWorkLog(scope);
     setHistoricalEntries((entries) => retainedHistoricalEntriesAfterClear(entries, scope, props.workspaces));
   };

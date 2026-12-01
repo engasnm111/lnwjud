@@ -1,0 +1,68 @@
+{
+  "projects": [
+    {
+      "name": "lnwjud",
+      "path": "Projects/lnwjud"
+    },
+    {
+      "name": "lnwjud-watcher",
+      "path": "Projects/lnwjud-watcher"
+    },
+    {
+      "name": "งานทดสอบ",
+      "path": "Projects/งานทดสอบ"
+    }
+  ],
+  "text": {
+    "th": {
+      "nav": [
+        "ศูนย์ควบคุม",
+        "โปรเจกต์",
+        "เวิร์กโฟลว์",
+        "เครื่องมือ",
+        "Git",
+        "บันทึกงาน",
+        "สด",
+        "การตั้งค่า",
+        "ตรวจสอบระบบ"
+      ],
+      "title": "ศูนย์ควบคุม",
+      "subtitle": "จัดการ Desktop Agent การเชื่อมต่อ MCP และโปรเจกต์ของคุณ",
+      "agent": "Desktop Agent พร้อม",
+      "agentDetail": "อนุญาตตามขอบเขตโปรเจกต์",
+      "security": "ภาพรวมความปลอดภัย",
+      "restricted": "จำกัดขอบเขต",
+      "tunnel": "Secure MCP Tunnel",
+      "tunnelDetail": "หยุดอยู่",
+      "projects": "โปรเจกต์ที่ใช้งาน",
+      "refresh": "รีเฟรช",
+      "ready": "MCP พร้อม",
+      "offline": "ไม่ได้เชื่อมต่อ"
+    },
+    "en": {
+      "nav": [
+        "Control Center",
+        "Projects",
+        "Workflows",
+        "Tools",
+        "Git",
+        "Work Log",
+        "Live",
+        "Settings",
+        "Doctor"
+      ],
+      "title": "Control Center",
+      "subtitle": "Manage the Desktop Agent, MCP connection, and projects.",
+      "agent": "Desktop Agent ready",
+      "agentDetail": "Workspace-scoped access",
+      "security": "Security overview",
+      "restricted": "Restricted",
+      "tunnel": "Secure MCP Tunnel",
+      "tunnelDetail": "Stopped",
+      "projects": "Active projects",
+      "refresh": "Refresh",
+      "ready": "MCP ready",
+      "offline": "Disconnected"
+    }
+  }
+}

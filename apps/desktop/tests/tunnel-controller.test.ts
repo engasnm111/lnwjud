@@ -85,6 +85,65 @@ describe('TunnelController lifecycle', () => {
     expect(await readTunnelLock(fixture.profileDir)).toBeNull();
   });
 
+  it('keeps the running Tunnel and its lock when an automatic client update is deferred', async () => {
+    const stop = vi.fn(() => false);
+    const fixture = await ownedController(stop);
+    const confirm = vi.fn(async () => false);
+    const select = vi.fn();
+
+    await fixture.controller.activateAutomaticClient(confirm, select);
+
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(stop).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+    expect(await readTunnelLock(fixture.profileDir)).toEqual(fixture.owner);
+  });
+
+  it('activates a staged automatic client only after the owned Tunnel exits', async () => {
+    const stop = vi.fn(() => {
+      fixture.child.exitCode = 0;
+      fixture.child.emit('exit', 0);
+      return true;
+    });
+    const fixture = await ownedController(stop);
+    const confirm = vi.fn(async () => true);
+    const select = vi.fn(() => { expect(fixture.child.exitCode).toBe(0); });
+
+    await fixture.controller.activateAutomaticClient(confirm, select);
+
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(select).toHaveBeenCalledOnce();
+    expect(await readTunnelLock(fixture.profileDir)).toBeNull();
+  });
+
+  it('keeps a manual Tunnel path selected while an automatic update is waiting for consent', async () => {
+    let manual: string | null = null;
+    const controller = new TunnelController({
+      getClientPath: (): string | null => manual,
+      setClientPath: (value): void => { manual = value; },
+      getDataPath: (): string => temporaryRoots[0]!,
+      isExternalTunnelRunning: async (): Promise<boolean> => false,
+    });
+    const originalStatus = await controller.status();
+    const child = new EventEmitter() as FakeChild;
+    child.exitCode = null;
+    child.kill = vi.fn(() => false);
+    controllerInternals(controller).child = child as unknown as ChildProcess;
+    const status = vi.spyOn(controller, 'status').mockResolvedValue({ ...originalStatus, state: 'running' });
+    const select = vi.fn();
+
+    await controller.activateAutomaticClient(async () => {
+      manual = path.join(temporaryRoots[0]!, 'user-selected-tunnel-client');
+      return true;
+    }, select);
+
+    expect(controller.resolveClientPath()).toBe(manual);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+    status.mockRestore();
+  });
+
   it('kills an owned profile child before reconciling a recorded owner with no native runtime support', async () => {
     const dataPath = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-tunnel-profile-child-stop-order-'));
     temporaryRoots.push(dataPath);

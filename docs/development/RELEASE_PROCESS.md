@@ -4,7 +4,15 @@ This document is the canonical release sequence for lnwjud maintainers and
 coding agents. If another planning note, old handoff, or historical checklist
 conflicts with this file, follow this file for release sequencing.
 
-Canonical sequence: `dev -> PR -> main CI -> tag -> Release -> dev sync`.
+The canonical sequence starts with local verification on `dev`. Push `dev` and verify its exact CI run. Then open or update the `dev` to `main` pull request. Merge after branch protection passes. Verify exact-commit `main` CI and artifact provenance before tagging. Verify the GitHub Release before synchronizing published documentation and repository About metadata.
+
+## Rust cutover status
+
+The published release is v5.9.7. The v6 source includes the original React renderer in Tauri and a Rust runtime shared by Desktop and direct STDIO. The Windows fixture verifies clean installation, 5.x profile preservation, startup, and rollback. Production packaging still requires retained renderer and MCP parity evidence. The hosted artifact and release verifiers still need native packaging integration before the v6 tag.
+
+The Native Rust Candidate workflow checks Windows x64, macOS x64 and arm64, and Linux x64 and arm64. It builds the Rust binaries, runs the native contract and 5.x migration tests, and records the original React first launch for the checked-out commit. The evidence artifact records candidate startup and hashes. The publication workflow uses its own exact-commit package and provenance gates. [Native candidate workflow](../../.github/workflows/native-rust-candidate.yml)
+
+For this cutover, give the user the completed local installer and SHA-256 after local acceptance. Wait for the user's installed test result before pushing `dev`, opening the release pull request, tagging, publishing, or updating GitHub About. [Windows packaging](PACKAGING_WINDOWS.md)
 
 The release is built once on the host that owns each target. Windows, macOS,
 and Linux are separate trust boundaries: a green result on one operating
@@ -185,19 +193,9 @@ then those exact SHA-scoped DMG/ZIP artifacts are downloaded and verified on
 gate and must not rebuild the app. macOS provenance embeds the post-seal
 signature-policy snapshot (mode, architecture, Team ID, CDHashes, nested-code
 inventory, root executable hash, and main/helper entitlements), and each DMG/ZIP
-must match a fresh target-native inspection. If the protected merge is performed by an automation credential
-that does not emit a downstream Actions `push` event, explicitly dispatch
-`ci.yml` on `main`; that exact-main `workflow_dispatch` must run the same full
-Windows and target-native package gates before tagging.
+must match a fresh target-native inspection. A merge credential must permit the protected `main` push event to start CI. Publication waits for that exact push run.
 
-The tag-triggered Release workflow is intentionally short: it prefers the
-successful `ci.yml` push run for the exact tag SHA and falls back to a successful
-exact-main `workflow_dispatch` run when merge automation suppressed the push
-event. It downloads all five named artifacts, verifies each target's provenance
-and hashes, merges the two macOS
-update manifests, and uploads the resulting release assets. It never runs
-`package:windows`, `package:macos`, `package:linux`, `electron-builder`, or the
-full verification gate.
+The tag-triggered Release workflow selects a successful `ci.yml` push run on `main` for the exact tag SHA. The workflow downloads the named artifacts, verifies target provenance and hashes, and uploads the verified files. A manually dispatched CI run can supply diagnostic evidence. The current Release workflow selects push runs for publication. [Release workflow](../../.github/workflows/release.yml)
 
 ## 1. Prepare the release on `dev`
 
@@ -224,10 +222,11 @@ corepack pnpm@10.15.0 test
 corepack pnpm@10.15.0 test:packaging
 corepack pnpm@10.15.0 test:release-gate
 corepack pnpm@10.15.0 build
-corepack pnpm@10.15.0 package:windows
 ```
 
-macOS packaging must run on macOS and Linux packaging must run on Linux:
+The Rust Windows installer uses the parity evidence and command in the Windows packaging guide. The Unix builder accepts the native runtime, desktop, parity evidence, and output directory. Run each build on its target host. [Windows packaging](PACKAGING_WINDOWS.md) · [Unix package builder](../../scripts/build-native-unix-package.sh)
+
+The commands below are the published 5.x packaging reference. Run them from a checkout of the matching release tag.
 
 ```bash
 corepack pnpm@10.15.0 package:macos
@@ -240,15 +239,13 @@ electron-builder 26 bundles an x86 Ruby/FPM binary, which cannot execute on
 an ARM64 host. CI installs the native packager explicitly; x64 hosts keep
 using the bundled packager.
 
-Those target-native commands use `--publish never`, write evidence locally,
-and never create a GitHub release. The Windows local gate remains:
+The 5.x target commands use `--publish never` and write local evidence. The full 5.x Windows gate includes package creation.
 
 ```powershell
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1
 ```
 
-The same gate with `-SkipWindowsPackaging` is mandatory before pushing a
-version-changing `dev` commit. A targeted feature test is not a substitute:
+Run the source and test gate before pushing a version-changing `dev` commit.
 
 ```powershell
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1 -SkipWindowsPackaging
@@ -285,7 +282,7 @@ the Action is fixed while the replacement run is queued or in progress.
 
 ## 2. Push `dev` and validate the PR
 
-Push `dev` and open or update the `dev -> main` pull request. The required
+Push `dev` and verify the CI run for its exact SHA. After it succeeds, open or update the `dev` to `main` pull request. The required
 Windows check keeps the stable name `Authoritative Release Verification
 (Windows)` for branch-protection compatibility. On a pull request, one Windows
 job runs `test:release` while another invokes:
@@ -301,13 +298,7 @@ branch as mergeable/up to date under the configured protection rules.
 
 ## 3. Merge to `main` and wait for authoritative CI
 
-Merge through the protected-branch path and record the resulting exact `main`
-SHA. The authoritative CI for that exact SHA normally comes from the `main`
-push. If no push-event run is created because the protected merge credential
-suppresses downstream Actions, the release is blocked: v5.9.2 and later only
-accept a completed `main`-push `ci.yml` run for the exact SHA being prepared,
-because a dispatch run cannot carry the package attestation. In
-either case, the run must complete all of these target boundaries:
+Merge through the protected-branch path and record the resulting exact `main` SHA. The Release workflow requires a completed push-event `ci.yml` run on that SHA and uses its package attestations. If the merge credential suppresses the downstream Actions event, publication stays blocked until an exact `main` push run exists. The run must pass each configured target check.
 
 - The full Windows workspace suite and the remaining Windows release gate both
   succeed. The build job uploads `windows-release-<main merge SHA>` and their
@@ -319,9 +310,7 @@ either case, the run must complete all of these target boundaries:
   must also pass the macOS 26 arm64/x64 compatibility gate before release;
   the package jobs upload the four `native-<platform>-<arch>-<main merge SHA>` artifacts.
 
-Each target artifact must contain its matching versioned package, update
-metadata, `SHA256SUMS.txt`, and `PROVENANCE.json`. The expected update files
-are:
+Each target artifact must contain the matching package, `SHA256SUMS.txt`, and `PROVENANCE.json`. The current hosted collector expects the following published 5.x package and update layout. Before the Rust release, update the hosted producers and collector together and verify the resulting native release evidence.
 
 | Target | Release packages | Update metadata |
 | --- | --- | --- |
@@ -379,7 +368,9 @@ hashes, permissions, or signing configuration first. Source or packaging fixes
 require a new commit/version as appropriate rather than rewriting a published
 release tag.
 
-## 6. Synchronize branches and close release work
+## 6. Synchronize public documentation and repository metadata
+
+Once the tagged release and its verified downloads are public, apply the published-docs synchronization script on `dev` and verify it in check mode. Merge the documentation follow-up through branch protection. Update GitHub About to describe the runtime users can download. Verify the public description, website, and topics after the edit.
 
 Synchronize branches after a successful public release: synchronize `dev` with
 the released `main`

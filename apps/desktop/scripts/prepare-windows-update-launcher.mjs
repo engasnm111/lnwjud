@@ -26,6 +26,7 @@ export async function prepareWindowsUpdateLauncher() {
 }
 
 export default async function beforePack(context) {
+  await import('./assert-electron-build-version.mjs');
   if (context?.electronPlatformName !== 'win32') return;
   if (context.arch !== 1 && context.arch !== 'x64') throw new Error('Windows slot-aware package requires x64');
   await prepareWindowsUpdateLauncher();

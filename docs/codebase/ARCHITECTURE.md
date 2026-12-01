@@ -1,6 +1,12 @@
 # lnwjud architecture
 
-Audit date: 2026-09-19
+## Rust application in the current source
+
+Tauri embeds the original React Agent Control Center. The typed desktop bridge sends requests to the Rust profile host. Desktop and direct STDIO share a local profile and broker. The host also controls local HTTP MCP, tunnel dependencies, and the relevant provider state. The release process tracks parity of the retained interfaces. [Native desktop](../../native/desktop) · [Rust runtime](../../native/runtime) · [Release process](../development/RELEASE_PROCESS.md)
+
+## TypeScript architecture audit
+
+Audit date: 2026-09-19. The following sections describe the 5.x reference architecture.
 
 ## Architectural model
 
@@ -31,15 +37,14 @@ A normal first-party tool invocation flows through `ToolRegistry.invoke` in `pac
 2. normalize/route active workspace scope,
 3. validate schema,
 4. apply permission/mutation policy and host approval,
-5. apply Ponytail policy when configured,
-6. execute the concrete service/runtime adapter,
-7. record bounded activity/telemetry/result state.
+5. execute the service adapter,
+6. record bounded activity and the result.
 
 This central registry is the correct place for cross-cutting invocation policy. New cross-cutting policy should not be reimplemented separately in every tool.
 
 ## Desktop composition
 
-`createDesktopRuntime` in `apps/desktop/src/main/desktop-services.ts` is the main production composition root. It currently owns:
+`createDesktopRuntime` in `apps/desktop/src/main/desktop-services.ts` is the 5.x Desktop composition root. It owns these services.
 - persistent database/repositories,
 - workspace/search/project services,
 - file/process/Git/capability services,

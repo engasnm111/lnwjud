@@ -2,6 +2,20 @@
 
 Release history is maintained here for release authoring; the [README](README.md) contains installation and product documentation, while each [GitHub Release](https://github.com/engasnm111/lnwjud/releases) provides the public Highlights, Features, Fixes and downloads.
 
+### What's new in v6.0.0
+
+These entries describe development changes. Windows fixtures verified installation and rollback. Publication requires the retained runtime and desktop contract checks, installed acceptance, and exact-commit CI artifacts. [Release gate](docs/development/RELEASE_PROCESS.md)
+
+- **Original desktop on Rust.** Tauri embeds the existing React Agent Control Center. Desktop and the Rust MCP launcher use the same native profile.
+- **Tunnel updates run independently.** Auto mode downloads publisher-verified OpenAI and Cloudflare dependencies when needed. While lnwjud owns an active connection, the replacement waits for the user's restart confirmation. Manual mode keeps the user's chosen path.
+- **Separate profile for upgrades.** Windows fixtures staged projects, preferences, and Goal history from tagged 5.x migrations. Setup kept the original profile and restored its launchers and registration during rollback.
+- **Desktop and Watcher share live runtime state.** Desktop can attach after a local MCP client opens the profile. Watcher reports the selected projects and can reuse the migrated Windows pairing.
+- **Windows containment history.** The managed writer service moves verified, released attempts into checksummed history while retaining their owner and replay evidence. Setup also removes cached 5.x update downloads whose names and SHA-256 digests match official releases. [Issue #273](https://github.com/engasnm111/lnwjud/issues/273)
+- **Existing hourly Goals can resume after migration.** A recurring wake checks the imported writer records, acquires the current Goal lease, and keeps the existing task and cadence. Cleanup requires a receipt for the exact task.
+- **ไทย** รุ่น Rust เปิด React Agent Control Center เดิมด้วย Tauri ตัวติดตั้งที่ใช้ทดสอบบน Windows สำรองโปรไฟล์ 5.x และใช้โปรไฟล์แยก พร้อมคืนทางลัดเดิมเมื่อย้อนกลับ การจัดการ Tunnel เก็บพาธ Manual และรอให้ผู้ใช้ยืนยันก่อนรีสตาร์ตการเชื่อมต่อที่กำลังใช้งาน
+- **ไทย** Desktop เปิดต่อจาก MCP ที่ใช้โปรไฟล์เดียวกันได้ และ Watcher บน Windows ใช้การจับคู่ที่ย้ายจากรุ่นเดิมได้ เมื่อ Goal เดิมรับช่วงงานรายชั่วโมง ระบบตรวจสถานะงานเขียนก่อนออก lease ใหม่และใช้ Scheduled Task เดิมต่อ
+- **ไทย** บริการ Windows แยกประวัติงานที่ยืนยันว่าจบและปล่อยข้อจองแล้วออกจากรายการงานปัจจุบัน Setup ล้างเฉพาะไฟล์ดาวน์โหลดอัปเดต 5.x ที่ชื่อและ SHA-256 ตรงกับรุ่นทางการ [Issue #273](https://github.com/engasnm111/lnwjud/issues/273)
+
 ### What's new in v5.9.7
 
 - **Windows writer reservations have protected evidence before publication.** If the service cannot authenticate the original attempt, the reservation stays held and the recovery response points to the supported procedure for continuing in an independent Windows environment. [Issue #270](https://github.com/engasnm111/lnwjud/issues/270), [recovery guide](docs/codebase/2026-11-11-windows-writer-recovery.md)

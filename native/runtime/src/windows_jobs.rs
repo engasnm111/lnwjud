@@ -1,0 +1,520 @@
+//! Local jobs bound to an Engineering Goal and observed by the Windows service.
+
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    Result, RuntimeError,
+    engineering::{self, InspectDiff},
+    files::WorkspaceFiles,
+    git::{self, SourceState},
+    goals,
+    profile_ipc::{self, STDIO_ACTOR},
+    store::Store,
+    windows_process_authority::{
+        Authority, Binding, Observation, Operation, OperationKind, verified_application,
+    },
+};
+
+const PROVIDER: &str = "windows-containment-v3";
+const MAX_OUTPUT: u32 = 64 * 1024;
+const MAX_INPUT: u64 = 32 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Request {
+    client: Client,
+    access: InspectDiff,
+    job_id: Uuid,
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Client {
+    Stdio,
+    Desktop,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Action {
+    Run {
+        gate_id: Gate,
+        executable: PathBuf,
+        #[serde(default)]
+        arguments: Vec<String>,
+        timeout_ms: u32,
+    },
+    Inspect,
+    Cancel,
+    Record,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Gate {
+    FocusedValidation,
+    Integration,
+    RestartPersistence,
+}
+
+impl Gate {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::FocusedValidation => "focused_validation",
+            Self::Integration => "integration",
+            Self::RestartPersistence => "restart_persistence",
+        }
+    }
+}
+
+struct Job {
+    binding: Binding,
+    operation: Operation,
+    gate_id: String,
+    policy_digest: String,
+    source: SourceState,
+    intent_revision: i64,
+    state: String,
+    exit_code: Option<i32>,
+    output_digest: Option<String>,
+}
+
+impl Job {
+    fn terminal(&self) -> bool {
+        matches!(self.state.as_str(), "not_started" | "completed" | "failed")
+    }
+
+    fn summary(&self) -> Value {
+        json!({
+            "jobId": self.binding.task_id, "provider": PROVIDER, "gateId": self.gate_id,
+            "state": self.state, "sourceDigest": self.source.digest, "exitCode": self.exit_code,
+            "outputDigest": self.output_digest,
+        })
+    }
+}
+
+pub async fn handle(data: &Path, workspace: &Path, input: impl Read) -> Result<Value> {
+    let mut body = Zeroizing::new(Vec::new());
+    input.take(MAX_INPUT + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > MAX_INPUT {
+        return Err(RuntimeError::Limit(
+            "The Engineering job request is too large".to_owned(),
+        ));
+    }
+    let request: Request = serde_json::from_slice(&body)
+        .map_err(|_| RuntimeError::Input("Invalid Engineering job request".to_owned()))?;
+    drop(body);
+    let store = Store::open(data)?;
+    let workspace = dunce::canonicalize(workspace)?;
+    let files = WorkspaceFiles::open(profile_ipc::active_workspace(&store, Some(&workspace))?)?;
+    let actor = match request.client {
+        Client::Stdio => STDIO_ACTOR,
+        Client::Desktop => "desktop-mcp-http",
+    };
+    execute(&store, &files, actor, request).await
+}
+
+async fn execute(
+    store: &Store,
+    files: &WorkspaceFiles,
+    actor: &str,
+    request: Request,
+) -> Result<Value> {
+    let workspace = &files.workspace().id;
+    let id = request.job_id.to_string();
+    let access = request.access;
+    let context = store.engineering_observation_context(workspace, actor, &access)?;
+    let prior = load_job(store, workspace, actor, &access.goal_id, &id)?;
+    if let Action::Run {
+        gate_id,
+        executable,
+        arguments,
+        timeout_ms,
+    } = request.action
+    {
+        let mut operation = operation(
+            &files.workspace().real_root_path,
+            &executable,
+            arguments,
+            timeout_ms,
+        )?;
+        if let Some(job) = prior {
+            // Keep the environment captured when the attempt was first registered.
+            operation.environment = job.operation.environment.clone();
+            if job.gate_id != gate_id.id()
+                || serde_json::to_vec(&job.operation).ok() != serde_json::to_vec(&operation).ok()
+            {
+                return Err(conflict("This job ID already belongs to a different check"));
+            }
+            return observe_existing(store, job, false).await;
+        }
+        let prepared = engineering::prepare_scoped(
+            store,
+            files,
+            &context.objective,
+            context.scoped_path.as_deref(),
+        )?;
+        if !prepared.enabled || prepared.policy_digest != context.policy_digest {
+            return Err(conflict("The Engineering policy changed before the check"));
+        }
+        let source = git::source_state(files)?;
+        let authority = Authority::open()?;
+        let job = reserve(
+            store,
+            workspace,
+            actor,
+            &access,
+            id,
+            gate_id.id(),
+            operation,
+            source,
+            context.policy_digest,
+        )?;
+        let ready = authority.prepare(&job.binding, &job.operation).await;
+        let result = match ready {
+            Ok(Observation::Prepared) => {
+                if store
+                    .engineering_observation_context(workspace, actor, &access)
+                    .is_ok()
+                {
+                    authority.launch(&job.binding, &job.operation).await
+                } else {
+                    authority
+                        .abort_before_launch(&job.binding, &job.operation)
+                        .await
+                }
+            }
+            observed => observed,
+        };
+        return save_observation(store, &authority, job, result).await;
+    }
+    let job =
+        prior.ok_or_else(|| RuntimeError::NotFound("Engineering job was not found".to_owned()))?;
+    match request.action {
+        Action::Inspect => observe_existing(store, job, false).await,
+        Action::Cancel => observe_existing(store, job, true).await,
+        Action::Record => {
+            if job.state != "completed" || job.exit_code != Some(0) || job.output_digest.is_none() {
+                return Err(conflict("This check has no verified successful result"));
+            }
+            let prepared = engineering::prepare_scoped(
+                store,
+                files,
+                &context.objective,
+                context.scoped_path.as_deref(),
+            )?;
+            let source = git::source_state(files)?;
+            if !prepared.enabled
+                || prepared.policy_digest != job.policy_digest
+                || source.digest != job.source.digest
+            {
+                return Err(conflict("The policy or source changed after the check"));
+            }
+            store.record_engineering_gate(
+                workspace,
+                actor,
+                access,
+                goals::GateReceipt {
+                    gate_id: &job.gate_id,
+                    policy_digest: &job.policy_digest,
+                    intent_revision: job.intent_revision,
+                    result: job.summary(),
+                    source: goals::GateSource::Process,
+                },
+            )
+        }
+        Action::Run { .. } => unreachable!(),
+    }
+}
+
+fn operation(
+    cwd: &Path,
+    executable: &Path,
+    args: Vec<String>,
+    timeout_ms: u32,
+) -> Result<Operation> {
+    if !executable.is_absolute()
+        || !(100..=3_600_000).contains(&timeout_ms)
+        || args.len() > 96
+        || args.iter().any(|argument| argument.contains('\0'))
+        || args.iter().map(String::len).sum::<usize>() > 16 * 1024
+    {
+        return Err(RuntimeError::Input(
+            "Choose an absolute executable path and a bounded command".to_owned(),
+        ));
+    }
+    let executable = verified_application(executable)?;
+    let environment: BTreeMap<_, _> = std::env::vars_os()
+        .filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            let allowed = matches!(
+                name.to_ascii_lowercase().as_str(),
+                "systemroot"
+                    | "windir"
+                    | "systemdrive"
+                    | "comspec"
+                    | "path"
+                    | "pathext"
+                    | "temp"
+                    | "tmp"
+                    | "userprofile"
+                    | "appdata"
+                    | "localappdata"
+                    | "programfiles"
+                    | "programw6432"
+                    | "programdata"
+                    | "cargo_home"
+                    | "rustup_home"
+            );
+            if !allowed {
+                return None;
+            }
+            Some((name, value.into_string().ok()?))
+        })
+        .collect();
+    Ok(Operation {
+        kind: OperationKind::RunProcess,
+        executable,
+        args,
+        cwd: cwd.to_owned(),
+        timeout_ms,
+        windows_verbatim_arguments: false,
+        environment,
+        maximum_output_bytes: MAX_OUTPUT,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve(
+    store: &Store,
+    workspace: &str,
+    actor: &str,
+    access: &InspectDiff,
+    id: String,
+    gate_id: &str,
+    operation: Operation,
+    source: SourceState,
+    policy_digest: String,
+) -> Result<Job> {
+    let mut database = store.connection()?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let intent_revision = goals::check_job_admission(
+        &transaction,
+        workspace,
+        actor,
+        access,
+        gate_id,
+        &policy_digest,
+    )?;
+    if crate::jobs::active_in_workspace(&transaction, workspace)? {
+        return Err(conflict(
+            "An Engineering check is already in progress in this workspace",
+        ));
+    }
+    let operation_json = encode(&operation)?;
+    let digest = Sha256::digest(encode(&json!({
+        "operation": operation, "goal": access.goal_id, "source": source.digest, "gate": gate_id,
+    }))?.as_bytes());
+    let binding = Binding {
+        task_id: id,
+        reservation_id: Uuid::new_v4().to_string(),
+        attempt_id: Uuid::new_v4().to_string(),
+        generation: 1,
+        request_digest: hex::encode(digest),
+        owner_client_id: actor.to_owned(),
+        owner_session_id: Uuid::new_v4().to_string(),
+        workspace_id: workspace.to_owned(),
+    };
+    transaction.execute(
+        "INSERT INTO native_engineering_jobs (id, goal_id, workspace_id, owner_client, gate_id, provider,
+           binding_json, operation_json, policy_digest, source_commit, source_digest, user_intent_revision, state, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'submitting',
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        params![binding.task_id, access.goal_id, workspace, actor, gate_id, PROVIDER, encode(&binding)?, operation_json,
+            policy_digest, source.commit, source.digest, intent_revision],
+    )?;
+    transaction.commit()?;
+    Ok(Job {
+        binding,
+        operation,
+        gate_id: gate_id.to_owned(),
+        policy_digest,
+        source,
+        intent_revision,
+        state: "submitting".to_owned(),
+        exit_code: None,
+        output_digest: None,
+    })
+}
+
+fn load_job(
+    store: &Store,
+    workspace: &str,
+    actor: &str,
+    goal: &str,
+    id: &str,
+) -> Result<Option<Job>> {
+    let database = store.connection()?;
+    get_job(&database, workspace, actor, goal, id)
+}
+
+fn get_job(
+    database: &Connection,
+    workspace: &str,
+    actor: &str,
+    goal: &str,
+    id: &str,
+) -> Result<Option<Job>> {
+    let row = database.query_row(
+        "SELECT binding_json, operation_json, gate_id, policy_digest, source_commit, source_digest,
+            user_intent_revision, state, exit_code, output_digest
+         FROM native_engineering_jobs WHERE id = ?1 AND workspace_id = ?2 AND owner_client = ?3 AND goal_id = ?4 AND provider = ?5",
+        params![id, workspace, actor, goal, PROVIDER],
+        |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?,
+                row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?))
+        },
+    ).optional()?;
+    let Some((
+        binding_json,
+        operation_json,
+        gate_id,
+        policy_digest,
+        commit,
+        digest,
+        intent_revision,
+        state,
+        exit_code,
+        output_digest,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let binding: Binding =
+        serde_json::from_str(&binding_json).map_err(|_| RuntimeError::Unavailable)?;
+    if binding.task_id != id
+        || binding.workspace_id != workspace
+        || binding.owner_client_id != actor
+    {
+        return Err(RuntimeError::Unavailable);
+    }
+    Ok(Some(Job {
+        binding,
+        operation: serde_json::from_str(&operation_json).map_err(|_| RuntimeError::Unavailable)?,
+        gate_id,
+        policy_digest,
+        source: SourceState { commit, digest },
+        intent_revision,
+        state,
+        exit_code,
+        output_digest,
+    }))
+}
+
+async fn observe_existing(store: &Store, job: Job, cancel: bool) -> Result<Value> {
+    if job.terminal() {
+        return Ok(job.summary());
+    }
+    let authority = Authority::open()?;
+    let observed = if cancel {
+        match authority.cancel(&job.binding).await {
+            Ok(value @ (Observation::NotStarted | Observation::Terminal { .. })) => Ok(value),
+            Ok(Observation::Prepared) | Err(_) => {
+                authority
+                    .abort_before_launch(&job.binding, &job.operation)
+                    .await
+            }
+            result => result,
+        }
+    } else {
+        authority.inspect(&job.binding).await
+    };
+    save_observation(store, &authority, job, observed).await
+}
+
+async fn save_observation(
+    store: &Store,
+    authority: &Authority,
+    mut job: Job,
+    observed: Result<Observation>,
+) -> Result<Value> {
+    let diagnostic = match &observed {
+        Err(RuntimeError::WindowsService { code, message }) => {
+            Some(json!({ "code": code, "message": message }))
+        }
+        _ => None,
+    };
+    let (state, exit_code, output_digest) = match observed {
+        Ok(Observation::Running { .. }) => ("running", None, None),
+        Ok(Observation::NotStarted) => ("not_started", None, None),
+        Ok(Observation::Terminal {
+            completed,
+            exit_code,
+        }) => {
+            let output_digest = if completed && exit_code == 0 {
+                authority
+                    .output(&job.binding, MAX_OUTPUT as usize)
+                    .await
+                    .ok()
+                    .map(|output| {
+                        let mut digest = Sha256::new();
+                        digest.update((output.stdout.len() as u64).to_le_bytes());
+                        digest.update(&output.stdout);
+                        digest.update(&output.stderr);
+                        hex::encode(digest.finalize())
+                    })
+            } else {
+                None
+            };
+            let state = if output_digest.is_some() {
+                "completed"
+            } else {
+                "failed"
+            };
+            (state, Some(exit_code), output_digest)
+        }
+        _ => ("unknown", None, None),
+    };
+    let database = store.connection()?;
+    database.execute(
+        "UPDATE native_engineering_jobs SET state = ?2, exit_code = ?3, output_digest = ?4,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?1 AND state IN ('submitting', 'running', 'unknown')",
+        params![job.binding.task_id, state, exit_code, output_digest],
+    )?;
+    (job.state, job.exit_code, job.output_digest) = database.query_row(
+        "SELECT state, exit_code, output_digest FROM native_engineering_jobs WHERE id = ?1",
+        [&job.binding.task_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut summary = job.summary();
+    if let Some(diagnostic) = diagnostic {
+        summary["diagnostic"] = diagnostic;
+    }
+    Ok(summary)
+}
+
+fn encode(value: &impl serde::Serialize) -> Result<String> {
+    serde_json::to_string(value).map_err(|_| RuntimeError::Unavailable)
+}
+
+fn conflict(message: &str) -> RuntimeError {
+    RuntimeError::Conflict(message.to_owned())
+}

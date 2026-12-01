@@ -7,6 +7,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $previousSourceDirtyAtStart = $env:LNWJUD_SOURCE_DIRTY_AT_START
+$previousPath = $env:PATH
+$previousTemp = $env:TEMP
+$previousTmp = $env:TMP
+$previousTmpdir = $env:TMPDIR
+$verificationTemp = $null
+$verificationTempCreated = $false
 
 function Invoke-ReleaseStage {
     param(
@@ -64,6 +70,18 @@ try {
     Assert-RepositoryChecks
     Invoke-ReleaseStage 'install --frozen-lockfile' @('install', '--frozen-lockfile')
     Invoke-ReleaseStage 'test:version' @('test:version')
+    Write-Host '==> prepare pinned ripgrep for real search-provider tests'
+    & node (Join-Path $repositoryRoot 'apps/desktop/scripts/prepare-runtime-tools.mjs') --ripgrep-only
+    if ($LASTEXITCODE -ne 0) { throw 'Pinned ripgrep preparation failed.' }
+    $env:PATH = (Join-Path $repositoryRoot 'apps/desktop/build/runtime-tools/ripgrep') + [IO.Path]::PathSeparator + $previousPath
+    # Isolate Vitest's transient module cache from shared OS temp cleanup.
+    # Keep the root short: nested native Git import fixtures must fit Windows path limits.
+    $verificationTemp = Join-Path ([Environment]::GetFolderPath('UserProfile')) ('l6v-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $verificationTemp -ErrorAction Stop | Out-Null
+    $verificationTempCreated = $true
+    $env:TEMP = $verificationTemp
+    $env:TMP = $verificationTemp
+    $env:TMPDIR = $verificationTemp
     Invoke-ReleaseStage 'prepare:containment' @('prepare:containment')
     Invoke-ReleaseStage 'prepare:update-worker' @('prepare:update-worker')
     Invoke-ReleaseStage 'test:update-release-metadata' @('test:update-release-metadata')
@@ -76,7 +94,7 @@ try {
     Invoke-ReleaseStage 'lint' @('lint')
     Invoke-ReleaseStage 'typecheck' @('typecheck')
     if ($SkipWorkspaceTests) {
-        Write-Host '==> test:release (verified by the parallel Windows Workspace Release Tests job)'
+        Write-Host '==> test:release (omitted here for the separate Windows Workspace Release Tests job)'
     }
     else {
         Invoke-ReleaseStage 'test:release' @('test:release')
@@ -91,7 +109,7 @@ try {
     Invoke-ReleaseStage 'test:release-gate' @('test:release-gate')
 
     if ($SkipWindowsPackaging) {
-        Write-Host '==> package:windows (skipped for non-main CI)'
+        Write-Host '==> package:windows (omitted by -SkipWindowsPackaging)'
     }
     else {
         Invoke-ReleaseStage 'package:windows' @('package:windows')
@@ -119,14 +137,26 @@ try {
         }
     }
     Assert-RepositoryChecks
-    Write-Host 'Release verification gate completed.'
+    if ($SkipWindowsPackaging) {
+        Write-Host 'Source and test verification completed. Windows packaging was omitted.'
+    }
+    else {
+        Write-Host 'Release verification completed, including Windows packaging.'
+    }
 }
 finally {
+    $env:PATH = $previousPath
+    $env:TEMP = $previousTemp
+    $env:TMP = $previousTmp
+    $env:TMPDIR = $previousTmpdir
     if ($null -eq $previousSourceDirtyAtStart) {
         Remove-Item Env:LNWJUD_SOURCE_DIRTY_AT_START -ErrorAction SilentlyContinue
     }
     else {
         $env:LNWJUD_SOURCE_DIRTY_AT_START = $previousSourceDirtyAtStart
+    }
+    if ($verificationTempCreated -and (Test-Path -LiteralPath $verificationTemp -PathType Container)) {
+        Remove-Item -LiteralPath $verificationTemp -Recurse -Force -ErrorAction SilentlyContinue
     }
     Pop-Location
 }

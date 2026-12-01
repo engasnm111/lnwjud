@@ -396,7 +396,7 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
             const taskState = (task.structuredContent as { state?: unknown } | undefined)?.state;
             if (taskState !== 'running') break;
           }
-          expect(task?.structuredContent).toMatchObject({ task_id: taskId, state: 'completed', exit_code: 0 });
+          expect(task?.structuredContent, JSON.stringify(task?.structuredContent)).toMatchObject({ task_id: taskId, state: 'completed', exit_code: 0 });
         }
       }
       expect(staleRevisionRejected).toBe(true);
@@ -598,14 +598,17 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
       await replacementRuntime.close();
       return;
     }
-    const finished = await replacementCapabilities.execute('shell', {
-      operation: 'wait', task_id: taskId, timeout_seconds: 5, metadata: ownerMetadata,
-    });
-    expect(finished).toMatchObject({
-      ok: true,
-      value: { task_id: taskId, state: 'completed', exit_code: 0, stdout: 'stdio-durable', durable: true },
-    });
-    await replacementRuntime.close();
+    try {
+      const finished = await replacementCapabilities.execute('shell', {
+        operation: 'wait', task_id: taskId, timeout_seconds: 5, metadata: ownerMetadata,
+      });
+      expect(finished, JSON.stringify(finished)).toMatchObject({
+        ok: true,
+        value: { task_id: taskId, state: 'completed', exit_code: 0, stdout: 'stdio-durable', durable: true },
+      });
+    } finally {
+      await replacementRuntime.close();
+    }
   });
 
   it.skipIf(process.platform === 'darwin')('reads durable shell task liveness after STDIO runtime replacement without treating another session as absence', async () => {

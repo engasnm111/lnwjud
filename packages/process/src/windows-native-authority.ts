@@ -364,14 +364,29 @@ export class WindowsNativeAuthority {
   }
 
   /** Register the exact attempt in the protected service before publishing its application reservation. */
-  public async registerManagedWriter(binding: NativeAttemptBinding): Promise<boolean> {
+  public async registerManagedWriter(binding: NativeAttemptBinding): Promise<boolean | string> {
     try {
       validateBinding(binding);
       const value = await this.client.request({ protocol: 3, command: 'register_managed_writer', identity: binding });
       if (!isRecord(value) || value.phase !== REGISTERED_SERVICE_PHASE || value.reservationHeld !== false) return false;
       const identity = parseNativeAttemptBinding(value.identity);
       return identity !== undefined && sameBinding(identity, binding);
-    } catch { return false; }
+    } catch (error) {
+      const reason = serviceFailureCode(error, 'NATIVE_SERVICE_REGISTRATION_UNVERIFIED');
+      switch (reason) {
+        case 'ATTEMPT_STORE_SIZE_LIMIT':
+        case 'ATTEMPT_STORE_UNAVAILABLE':
+        case 'ATTEMPT_STORE_CORRUPT':
+        case 'ATTEMPT_ID_CONFLICT':
+        case 'SERVICE_OWNER_MISMATCH':
+        case 'SERVICE_MANAGED_WRITER_REGISTRATION_INVALID':
+        case 'SERVICE_ENDPOINT_PACKAGE_MISMATCH':
+        case 'SERVICE_ENDPOINT_NOT_INSTALLED':
+          return reason;
+        default:
+          return false;
+      }
+    }
   }
 
   public async recoverAfterReboot(input: AttemptLocation & { readonly recordedAt: string }): Promise<NativeProcessObservation> {

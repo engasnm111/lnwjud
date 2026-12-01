@@ -1273,7 +1273,7 @@ export class UpgradeRuntimeService {
   }
 
   private listToolSchemas(): readonly Record<string, unknown>[] {
-    const baseline = UPGRADE_TOOL_CATALOG.map((entry) => ({
+    const baseline = UPGRADE_TOOL_CATALOG.filter((entry) => !entry.name.startsWith('ecc_') || this.isToolExposed(entry.name)).map((entry) => ({
       id: entry.name, version: '1.0.0', permissions: [entry.permission], streamable: entry.streamable === true,
       parallelSafe: entry.parallelSafe === true,
       source: 'built_in',

@@ -1,14 +1,10 @@
 # Multi-Workspace / Multi-Session Concurrency Upgrade
 
-Status: **complete; full verification passed**
+Status: **published 5.x implementation and verification record**
 Owner scope: lnwjud desktop, HTTP MCP, STDIO/tunnel MCP, activity/audit/logging  
 Primary invariant: **one lnwjud installation can serve many concurrent AI sessions and many workspaces while all user settings remain global.**
 
-The dated phase evidence below preserves the catalog counts that were measured
-at each historical checkpoint (including the earlier 214/208 baseline). The
-current v5.9.7 runtime contract is 286 total definitions, 274 advertised by
-default, and all 286 when Codex delegation plus Agent Swarm is enabled; see the current catalog and
-release checklist for the authoritative release count.
+The dated records preserve the measured catalog and concurrency evidence at each 5.x checkpoint. The current source's TypeScript tool inventory and Rust release checks are documented separately. [Tool contract](TOOL_CONTRACT.md) · [Release process](../development/RELEASE_PROCESS.md)
 
 ## Goal
 

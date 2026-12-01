@@ -2,7 +2,7 @@ import type { WorkflowPrepareRequest, WorkflowTemplate, WorkflowDraft, CallHisto
 export type * from './workflow-contracts.js';
 
 export const APP_NAME = 'lnwjud';
-export const APP_VERSION = '5.9.7';
+export const APP_VERSION = '6.0.0';
 
 export interface WorkflowChoicesRequest {
   readonly workspaceId: string;
@@ -290,7 +290,7 @@ export interface UpdateStatus {
   readonly canInstall: boolean;
 }
 
-export type InstallOperationKind = 'app_update' | 'ngrok' | 'pdf_provider';
+export type InstallOperationKind = 'app_update' | 'ngrok' | 'pdf_provider' | 'tunnel-client' | 'cloudflared';
 export type InstallOperationPhase = 'preparing' | 'downloading' | 'verifying' | 'installing' | 'finalizing';
 export interface InstallOperationStatus {
   readonly kind: InstallOperationKind;
@@ -518,6 +518,12 @@ export interface TunnelPersistentStatus {
 
 export type TunnelAuthMode = 'legacy_api_key' | 'oauth';
 
+export interface TunnelClientVersions {
+  readonly selection: 'auto' | 'manual' | 'bundled';
+  readonly selected: string | null;
+  readonly latest: string | null;
+}
+
 export interface TunnelAuthStatus {
   readonly mode: TunnelAuthMode;
   readonly authReady: boolean;
@@ -560,6 +566,7 @@ export interface RemoteMcpStatus {
   readonly automaticInstallMethod: 'windows_store' | 'homebrew' | null;
   readonly hasAuthtoken: boolean;
   readonly ngrokPath: string | null;
+  readonly cloudflaredVersions?: TunnelClientVersions;
   readonly localMcpUrl: string | null;
   readonly localGatewayUrl: string | null;
   /** Stable loopback gateway endpoint for externally managed Cloudflare/custom reverse proxies. */
@@ -616,8 +623,9 @@ export interface TunnelStatus {
   readonly auth?: TunnelAuthStatus;
   readonly oauth?: TunnelOAuthCapabilityStatus;
   readonly clientPath: string | null;
-  /** Explicit user override. Null means use the bundled target-native tunnel-client. */
+  /** Explicit user override. A null value leaves selection to the app. */
   readonly configuredClientPath?: string | null;
+  readonly clientVersions?: TunnelClientVersions;
   readonly profileExists: boolean;
   readonly message: string | null;
   readonly logPath: string | null;
@@ -1394,9 +1402,6 @@ export interface LnwjudApi {
   setTunnelClientPath(request: SetTunnelClientPathRequest): Promise<IpcResponseMap[typeof ipcChannels.setTunnelClientPath]>;
   setLocale(request: SetLocaleRequest): Promise<IpcResponseMap[typeof ipcChannels.setLocale]>;
   setUserSettings(request: SetUserSettingsRequest): Promise<IpcResponseMap[typeof ipcChannels.setUserSettings]>;
-  getPonytailPolicyContext(request: GetPonytailPolicyContextRequest): Promise<IpcResponseMap[typeof ipcChannels.getPonytailPolicyContext]>;
-  setWorkspacePonytailMode(request: SetWorkspacePonytailModeRequest): Promise<IpcResponseMap[typeof ipcChannels.setWorkspacePonytailMode]>;
-  setGoalPonytailMode(request: SetGoalPonytailModeRequest): Promise<IpcResponseMap[typeof ipcChannels.setGoalPonytailMode]>;
   chooseTunnelClientPath(): Promise<IpcResponseMap[typeof ipcChannels.chooseTunnelClientPath]>;
   chooseWorkflowDataFile(): Promise<IpcResponseMap[typeof ipcChannels.chooseWorkflowDataFile]>;
   inspectWorkflowChoices(request: WorkflowChoicesRequest): Promise<WorkflowChoicesResult>;

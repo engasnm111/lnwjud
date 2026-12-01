@@ -1,0 +1,666 @@
+Unicode true
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+
+!ifdef FIXTURE_INSTALL_DIR
+  !ifndef PRODUCT_ID
+    !error "The isolated fixture requires its own registration ID"
+  !endif
+!else
+  !ifndef DESKTOP_PAYLOAD
+    !error "User Setup requires the verified Rust desktop payload"
+  !endif
+  !ifndef CONTAINMENT_EXE
+    !error "User Setup requires the verified Windows containment package"
+  !endif
+!endif
+!ifndef PRODUCT_ID
+  !define PRODUCT_ID "c598442a-a91e-53a9-b4b0-5546c99d3bbf"
+!endif
+!define UNINSTALL_KEY "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_ID}"
+!define LOCATION_KEY "SOFTWARE\${PRODUCT_ID}"
+!define RELEASE_SUBDIR "native\releases\${RELEASE_ID}"
+!define WEBVIEW2_KEY "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+!ifdef DESKTOP_PAYLOAD
+  !ifndef DESKTOP_BUILD_INFO
+    !error "The verified Rust desktop build receipt is required"
+  !endif
+  !define DESKTOP_PROGRAM "desktop\lnwjud.exe"
+  !define CONTAINMENT_SOURCE "$PLUGINSDIR\payload\desktop\resources\native-containment"
+!else
+  !define DESKTOP_PROGRAM "lnwjud-native.exe"
+  !define CONTAINMENT_SOURCE "$PLUGINSDIR\payload\containment"
+!endif
+
+!ifdef FIXTURE_INSTALL_DIR
+  Name "lnwjud isolated setup fixture ${APP_VERSION}"
+!else
+  !ifdef TRIAL_BUILD
+    Name "lnwjud ${APP_VERSION} trial"
+  !else
+    Name "lnwjud ${APP_VERSION}"
+  !endif
+!endif
+OutFile "${SETUP_EXE}"
+VIProductVersion "${WIN_VERSION}"
+VIAddVersionKey "ProductName" "lnwjud"
+VIAddVersionKey "FileDescription" "lnwjud Setup"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "CompanyName" "lnwjud"
+VIAddVersionKey "LegalCopyright" "lnwjud contributors (MIT License)"
+InstallDir "$LOCALAPPDATA\Programs\lnwjud"
+!ifdef FIXTURE_INSTALL_DIR
+  SetCompressor /SOLID zlib
+!else
+  SetCompressor /SOLID lzma
+!endif
+ShowInstDetails show
+ShowUninstDetails show
+!define MUI_ICON "${APP_ICON}"
+!define MUI_UNICON "${APP_ICON}"
+!ifdef FIXTURE_INSTALL_DIR
+  RequestExecutionLevel user
+!else
+  RequestExecutionLevel highest
+!endif
+
+Var Scope
+Var RegistryView
+Var LegacyPath
+Var LegacyVersion
+Var Receipt
+Var Programs
+Var DesktopFolder
+Var Mutex
+Var AttemptReceipt
+Var FailureStep
+Var SetupLog
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "Thai"
+
+LangString SetupFailed ${LANG_ENGLISH} "Setup could not activate this version. Close lnwjud and its MCP adapters before retrying. See the installation details."
+LangString SetupFailed ${LANG_THAI} "ติดตั้งรุ่นนี้ไม่สำเร็จ กรุณาปิด lnwjud และตัวเชื่อม MCP แล้วลองอีกครั้ง ดูข้อมูลในรายละเอียดการติดตั้ง"
+LangString StopRunning ${LANG_ENGLISH} "lnwjud or its MCP adapters are running. Stop them and continue with the installation?"
+LangString StopRunning ${LANG_THAI} "lnwjud หรือตัวเชื่อม MCP กำลังทำงานอยู่ ต้องการหยุดและติดตั้งต่อหรือไม่?"
+LangString RollbackFailed ${LANG_ENGLISH} "The previous installation could not be restored. Close lnwjud and verify the rollback files before retrying."
+LangString RollbackFailed ${LANG_THAI} "ย้อนกลับไม่สำเร็จ กรุณาปิด lnwjud และตรวจสอบไฟล์สำรองก่อนลองอีกครั้ง"
+LangString WrongPath ${LANG_ENGLISH} "Select the existing lnwjud installation folder for an in-place upgrade."
+LangString WrongPath ${LANG_THAI} "เลือกโฟลเดอร์ที่ติดตั้ง lnwjud เดิมเพื่อลงทับ"
+LangString MissingWebView ${LANG_ENGLISH} "Install the Microsoft Edge WebView2 Runtime and run lnwjud Setup again. An all-users installation requires the machine-wide runtime."
+LangString MissingWebView ${LANG_THAI} "ติดตั้ง Microsoft Edge WebView2 Runtime แล้วเปิดตัวติดตั้ง lnwjud อีกครั้ง การติดตั้งสำหรับผู้ใช้ทุกคนต้องใช้ Runtime สำหรับทั้งเครื่อง"
+
+!ifdef TRIAL_BUILD
+  !define MUI_WELCOMEPAGE_TITLE "lnwjud ${APP_VERSION} trial"
+  !define MUI_WELCOMEPAGE_TEXT "Local trial build for installation and UI testing on this machine.$\r$\n$\r$\nThis build is not a published release and does not yet include the full native parity gate.$\r$\n$\r$\nรุ่นทดลองในเครื่องนี้สำหรับตรวจการติดตั้งและหน้าจอเท่านั้น ยังไม่ใช่รุ่นเผยแพร่"
+!endif
+
+!macro OwnSetup
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\lnwjud-Setup-${PRODUCT_ID}") p .r0 ?e'
+  Pop $1
+  ${If} $0 P= 0
+  ${OrIf} $1 = 183
+    SetErrorLevel 32
+    Abort
+  ${EndIf}
+  StrCpy $Mutex $0
+!macroend
+
+!macro DetectInstallation hive scope view
+  ${If} $LegacyPath == ""
+    SetRegView ${view}
+    ReadRegStr $0 ${hive} "${UNINSTALL_KEY}" "DisplayVersion"
+    ${If} $0 != ""
+      StrCpy $LegacyVersion $0
+      ReadRegStr $LegacyPath ${hive} "${LOCATION_KEY}" "InstallLocation"
+      ${If} $LegacyPath == ""
+        ReadRegStr $LegacyPath ${hive} "${UNINSTALL_KEY}" "InstallLocation"
+      ${EndIf}
+      ${If} $LegacyPath == ""
+        ; Very old installers only registered their uninstaller command.
+        ReadRegStr $1 ${hive} "${UNINSTALL_KEY}" "UninstallString"
+        StrCpy $2 $1 1
+        ${If} $2 == '$\"'
+          StrCpy $3 1
+          ${Do}
+            StrCpy $2 $1 1 $3
+            ${IfThen} $2 == "" ${|} ${ExitDo} ${|}
+            ${If} $2 == '$\"'
+              IntOp $3 $3 - 1
+              StrCpy $1 $1 $3 1
+              ${GetParent} "$1" $LegacyPath
+              ${ExitDo}
+            ${EndIf}
+            IntOp $3 $3 + 1
+          ${Loop}
+        ${EndIf}
+      ${EndIf}
+      ${If} $LegacyPath == ""
+        DetailPrint "The existing Windows registration does not identify an install folder."
+        IfSilent +2
+        MessageBox MB_ICONSTOP|MB_OK "$(SetupFailed)"
+        SetErrorLevel 5
+        Abort
+      ${EndIf}
+      StrCpy $Scope "${scope}"
+      StrCpy $RegistryView "${view}"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro SelectViews
+  ${If} $RegistryView == "32"
+    SetRegView 32
+  ${Else}
+    SetRegView 64
+  ${EndIf}
+  ${If} $Scope == "all"
+    SetShellVarContext all
+  ${Else}
+    SetShellVarContext current
+  ${EndIf}
+  !ifdef FIXTURE_INSTALL_DIR
+    StrCpy $Programs "$INSTDIR\Fixture Programs"
+    StrCpy $DesktopFolder "$INSTDIR\Fixture Desktop"
+  !else
+    StrCpy $Programs "$SMPROGRAMS"
+    StrCpy $DesktopFolder "$DESKTOP"
+  !endif
+!macroend
+
+Function .onInit
+  !insertmacro OwnSetup
+  StrCpy $Scope "user"
+  StrCpy $RegistryView "64"
+  !ifdef FIXTURE_INSTALL_DIR
+    StrCpy $INSTDIR "${FIXTURE_INSTALL_DIR}"
+    !insertmacro DetectInstallation HKCU user 64
+    ${If} $LegacyPath != ""
+    ${AndIf} $LegacyPath != "${FIXTURE_INSTALL_DIR}"
+      SetErrorLevel 5
+      Abort
+    ${EndIf}
+  !else
+    !insertmacro DetectInstallation HKCU user 64
+    !insertmacro DetectInstallation HKCU user 32
+    !insertmacro DetectInstallation HKLM all 64
+    !insertmacro DetectInstallation HKLM all 32
+    ${If} $LegacyPath == ""
+      ${GetParameters} $0
+      ${GetOptions} $0 "/allusers" $1
+      ${IfNot} ${Errors}
+        StrCpy $Scope "all"
+        StrCpy $INSTDIR "$PROGRAMFILES64\lnwjud"
+      ${EndIf}
+    ${EndIf}
+    !insertmacro MUI_LANGDLL_DISPLAY
+  !endif
+  ${If} $LegacyPath != ""
+    StrCpy $INSTDIR "$LegacyPath"
+  ${EndIf}
+FunctionEnd
+
+!ifdef DESKTOP_PAYLOAD
+Function RequireWebView
+  ; https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution
+  SetRegView 32
+  ReadRegStr $0 HKLM "${WEBVIEW2_KEY}" "pv"
+  ${If} $Scope == "user"
+    ${If} $0 == ""
+    ${OrIf} $0 == "0.0.0.0"
+      ReadRegStr $0 HKCU "${WEBVIEW2_KEY}" "pv"
+    ${EndIf}
+  ${EndIf}
+  ${If} $0 == ""
+  ${OrIf} $0 == "0.0.0.0"
+    DetailPrint "$(MissingWebView)"
+    IfSilent +2
+    MessageBox MB_ICONSTOP|MB_OK "$(MissingWebView)"
+    SetErrorLevel 5
+    Abort
+  ${EndIf}
+FunctionEnd
+!endif
+
+!macro RecordValue name receipt failure
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTALL_KEY}" "${name}"
+  ${If} ${Errors}
+    ClearErrors
+    WriteINIStr "${receipt}" "Present" "${name}" "0"
+  ${Else}
+    WriteINIStr "${receipt}" "Present" "${name}" "1"
+    WriteINIStr "${receipt}" "Registry" "${name}" "$0"
+  ${EndIf}
+  IfErrors ${failure}
+!macroend
+
+!macro RestoreValue name receipt
+  ReadINIStr $1 "${receipt}" "Present" "${name}"
+  ${If} $1 == "1"
+    ReadINIStr $0 "${receipt}" "Registry" "${name}"
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "${name}" "$0"
+  ${Else}
+    ClearErrors
+    DeleteRegValue SHCTX "${UNINSTALL_KEY}" "${name}"
+    ClearErrors
+  ${EndIf}
+!macroend
+
+!macro Rollback
+  ReadINIStr $0 "$Receipt" "Install" "Legacy"
+  ${If} $0 == "yes"
+    !insertmacro RestoreValue "DisplayName" "$Receipt"
+    !insertmacro RestoreValue "DisplayVersion" "$Receipt"
+    !insertmacro RestoreValue "DisplayIcon" "$Receipt"
+    !insertmacro RestoreValue "InstallLocation" "$Receipt"
+    !insertmacro RestoreValue "Publisher" "$Receipt"
+    !insertmacro RestoreValue "UninstallString" "$Receipt"
+    !insertmacro RestoreValue "QuietUninstallString" "$Receipt"
+  ${Else}
+    DeleteRegKey SHCTX "${UNINSTALL_KEY}"
+  ${EndIf}
+  Delete "$Programs\lnwjud.lnk"
+  ReadINIStr $0 "$Receipt" "Install" "Shortcut"
+  ${If} $0 == "yes"
+    CopyFiles /SILENT /FILESONLY "$INSTDIR\native\rollback\lnwjud.lnk" "$Programs"
+  ${EndIf}
+  ReadINIStr $0 "$Receipt" "Install" "DesktopShortcut"
+  ${If} $0 == "yes"
+    Delete "$DesktopFolder\lnwjud.lnk"
+    CopyFiles /SILENT /FILESONLY "$INSTDIR\native\rollback\desktop\lnwjud.lnk" "$DesktopFolder"
+  ${EndIf}
+!macroend
+
+!macro SetupTrace message
+  DetailPrint "${message}"
+  ClearErrors
+  FileOpen $9 "$SetupLog" a
+  ${IfNot} ${Errors}
+    FileSeek $9 0 END
+    FileWrite $9 "${message}$\r$\n"
+    FileClose $9
+  ${EndIf}
+  ClearErrors
+!macroend
+
+!macro SaveAttemptFile folder name backup
+  ClearErrors
+  CreateDirectory "$PLUGINSDIR\attempt\${backup}"
+  IfErrors setup_failed
+  ${If} ${FileExists} "${folder}\${name}"
+    CopyFiles /SILENT /FILESONLY "${folder}\${name}" "$PLUGINSDIR\attempt\${backup}"
+    IfErrors setup_failed
+  ${EndIf}
+!macroend
+
+!macro RestoreAttemptFile folder name backup
+  ClearErrors
+  ${If} ${FileExists} "$PLUGINSDIR\attempt\${backup}\${name}"
+    CopyFiles /SILENT /FILESONLY "$PLUGINSDIR\attempt\${backup}\${name}" "${folder}"
+    IfErrors attempt_restore_failed
+  ${Else}
+    ${If} ${FileExists} "${folder}\${name}"
+      Delete "${folder}\${name}"
+      IfErrors attempt_restore_failed
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+Section "Install lnwjud"
+  StrCpy $FailureStep "initialization"
+  StrCpy $SetupLog "$TEMP\lnwjud-setup.log"
+  !ifdef FIXTURE_INSTALL_DIR
+    ${If} $INSTDIR != "${FIXTURE_INSTALL_DIR}"
+      SetErrorLevel 5
+      Abort
+    ${EndIf}
+  !endif
+  ${If} $LegacyPath != ""
+  ${AndIf} $LegacyPath != $INSTDIR
+    IfSilent +2
+    MessageBox MB_ICONSTOP|MB_OK "$(WrongPath)"
+    SetErrorLevel 5
+    Abort
+  ${EndIf}
+  !ifdef DESKTOP_PAYLOAD
+    Call RequireWebView
+  !endif
+  !insertmacro SelectViews
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR\payload"
+  File /oname=lnwjud-runtime.exe "${RUNTIME_EXE}"
+  !ifdef DESKTOP_PAYLOAD
+    File /oname=desktop-manifest.json "${DESKTOP_MANIFEST}"
+    SetOutPath "$PLUGINSDIR\payload\desktop"
+    File /r "${DESKTOP_PAYLOAD}\*"
+    File /oname=lnwjud-build.json "${DESKTOP_BUILD_INFO}"
+  !else
+    File /oname=lnwjud-native.exe "${DESKTOP_EXE}"
+    !ifdef CONTAINMENT_EXE
+      SetOutPath "${CONTAINMENT_SOURCE}"
+      File /oname=lnwjud-containment.exe "${CONTAINMENT_EXE}"
+      File /oname=lnwjud-containment-pin.node "${CONTAINMENT_PIN}"
+      File /oname=manifest.json "${CONTAINMENT_MANIFEST}"
+    !endif
+  !endif
+  IfFileExists "$INSTDIR\*.*" 0 install_payload
+  nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --check-windows-install-idle "$INSTDIR"'
+  Pop $0
+  StrCmp $0 "0" install_payload
+  IfSilent setup_failed
+  MessageBox MB_YESNO|MB_ICONQUESTION "$(StopRunning)" IDNO setup_failed
+    DetailPrint "Stopping running lnwjud and MCP processes under $INSTDIR"
+    nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --stop-windows-install-processes "$INSTDIR"'
+    Pop $0
+    StrCmp $0 "0" install_payload
+    Goto setup_failed
+  install_payload:
+  !ifdef CONTAINMENT_EXE
+    nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --verify-windows-containment "${CONTAINMENT_SOURCE}"'
+    Pop $0
+    StrCmp $0 "0" containment_verified
+    DetailPrint "verify-windows-containment exit code $0"
+    FileOpen $9 "$TEMP\lnwjud-setup.log" a
+    FileWrite $9 "verify-windows-containment exit code $0$\r$\n"
+    FileClose $9
+    Goto setup_failed
+    containment_verified:
+  !endif
+  nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --install-windows-payload "$PLUGINSDIR\payload" --install-root "$INSTDIR" --release-id ${RELEASE_ID} --runtime-sha ${RUNTIME_SHA} --desktop-sha ${DESKTOP_SHA}'
+  Pop $0
+  StrCmp $0 "0" payload_installed
+  DetailPrint "install-windows-payload exit code $0"
+  FileOpen $9 "$TEMP\lnwjud-setup.log" a
+  FileWrite $9 "install-windows-payload exit code $0$\r$\n"
+  FileClose $9
+  Goto setup_failed
+  payload_installed:
+  StrCpy $SetupLog "$INSTDIR\native\setup-last.log"
+  Delete "$SetupLog"
+  !insertmacro SetupTrace "lnwjud Setup ${RELEASE_ID}: payload verified"
+  StrCpy $FailureStep "license and uninstall receipt"
+
+  SetOutPath "$INSTDIR\${RELEASE_SUBDIR}"
+  ClearErrors
+  File /oname=LICENSE-lnwjud.txt "${LNWJUD_LICENSE}"
+  File /oname=LICENSE-Prompt.txt "${PROMPT_LICENSE}"
+  IfErrors setup_failed
+
+  StrCpy $Receipt "$INSTDIR\native\rollback.ini"
+  IfFileExists "$Receipt" have_backup
+  ClearErrors
+  CreateDirectory "$INSTDIR\native\rollback"
+  WriteINIStr "$Receipt.new" "Install" "Path" "$INSTDIR"
+  WriteINIStr "$Receipt.new" "Install" "Scope" "$Scope"
+  WriteINIStr "$Receipt.new" "Install" "RegistryView" "$RegistryView"
+  ${If} $LegacyPath != ""
+    WriteINIStr "$Receipt.new" "Install" "Legacy" "yes"
+  ${Else}
+    WriteINIStr "$Receipt.new" "Install" "Legacy" "no"
+  ${EndIf}
+  WriteINIStr "$Receipt.new" "Install" "Shortcut" "no"
+  WriteINIStr "$Receipt.new" "Install" "DesktopShortcut" "no"
+  IfErrors setup_failed
+  IfFileExists "$Programs\lnwjud.lnk" 0 record_desktop
+  CopyFiles /SILENT /FILESONLY "$Programs\lnwjud.lnk" "$INSTDIR\native\rollback"
+  WriteINIStr "$Receipt.new" "Install" "Shortcut" "yes"
+  IfErrors setup_failed
+  record_desktop:
+    IfFileExists "$DesktopFolder\lnwjud.lnk" 0 record_registry
+    CreateDirectory "$INSTDIR\native\rollback\desktop"
+    CopyFiles /SILENT /FILESONLY "$DesktopFolder\lnwjud.lnk" "$INSTDIR\native\rollback\desktop"
+    WriteINIStr "$Receipt.new" "Install" "DesktopShortcut" "yes"
+    IfErrors setup_failed
+  record_registry:
+    !insertmacro RecordValue "DisplayName" "$Receipt.new" setup_failed
+    !insertmacro RecordValue "DisplayVersion" "$Receipt.new" setup_failed
+    !insertmacro RecordValue "DisplayIcon" "$Receipt.new" setup_failed
+    !insertmacro RecordValue "InstallLocation" "$Receipt.new" setup_failed
+    !insertmacro RecordValue "Publisher" "$Receipt.new" setup_failed
+    !insertmacro RecordValue "UninstallString" "$Receipt.new" setup_failed
+    !insertmacro RecordValue "QuietUninstallString" "$Receipt.new" setup_failed
+    Rename "$Receipt.new" "$Receipt"
+    IfErrors setup_failed
+
+  have_backup:
+    ReadINIStr $0 "$Receipt" "Install" "Path"
+    StrCmp $0 $INSTDIR +2
+    Goto setup_failed
+    ReadINIStr $0 "$Receipt" "Install" "Scope"
+    StrCmp $0 $Scope +2
+    Goto setup_failed
+    ReadINIStr $0 "$Receipt" "Install" "RegistryView"
+    StrCmp $0 $RegistryView +2
+    Goto setup_failed
+    ; Permanent receipt is for uninstall only. Snapshot the version active
+    ; immediately before this attempt, including native-to-native upgrades.
+    StrCpy $FailureStep "save current activation"
+    StrCpy $AttemptReceipt "$PLUGINSDIR\attempt\registry.ini"
+    !insertmacro SaveAttemptFile "$Programs" "lnwjud.lnk" "programs"
+    !insertmacro SaveAttemptFile "$DesktopFolder" "lnwjud.lnk" "desktop"
+    !insertmacro SaveAttemptFile "$INSTDIR" "lnwjud-mcp-stdio.cmd" "root"
+    !insertmacro SaveAttemptFile "$INSTDIR" "uninstall-native.exe" "root"
+    !insertmacro RecordValue "DisplayName" "$AttemptReceipt" setup_failed
+    !insertmacro RecordValue "DisplayVersion" "$AttemptReceipt" setup_failed
+    !insertmacro RecordValue "DisplayIcon" "$AttemptReceipt" setup_failed
+    !insertmacro RecordValue "InstallLocation" "$AttemptReceipt" setup_failed
+    !insertmacro RecordValue "Publisher" "$AttemptReceipt" setup_failed
+    !insertmacro RecordValue "UninstallString" "$AttemptReceipt" setup_failed
+    !insertmacro RecordValue "QuietUninstallString" "$AttemptReceipt" setup_failed
+    StrCpy $FailureStep "write uninstaller and pending shortcuts"
+    ClearErrors
+    WriteUninstaller "$INSTDIR\uninstall-native.exe"
+    IfErrors revert_activation
+    CreateDirectory "$Programs"
+    IfErrors revert_activation
+    SetOutPath "$INSTDIR\${RELEASE_SUBDIR}"
+    CreateShortCut "$Programs\lnwjud-native-pending.lnk" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" "" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" 0
+    IfErrors revert_activation
+    ${If} ${FileExists} "$PLUGINSDIR\attempt\desktop\lnwjud.lnk"
+      ClearErrors
+      CreateShortCut "$DesktopFolder\lnwjud-native-pending.lnk" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" "" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" 0
+      IfErrors revert_activation
+    ${EndIf}
+
+    StrCpy $FailureStep "stop existing processes"
+    nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --stop-windows-install-processes "$INSTDIR"'
+    Pop $0
+    StrCmp $0 "0" +2
+    Goto revert_activation
+    StrCpy $FailureStep "activate MCP launcher"
+    nsExec::ExecToStack '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --activate-windows-stdio "$INSTDIR" --release-id ${RELEASE_ID}'
+    Pop $0
+    Pop $1
+    StrCmp $0 "0" stdio_activated
+    !insertmacro SetupTrace "activate-windows-stdio exit code $0: $1"
+    Goto revert_activation
+    stdio_activated:
+
+    StrCpy $FailureStep "activate Start menu shortcut"
+    Delete "$Programs\lnwjud.lnk"
+    ClearErrors
+    Rename "$Programs\lnwjud-native-pending.lnk" "$Programs\lnwjud.lnk"
+    IfErrors revert_activation
+    IfFileExists "$DesktopFolder\lnwjud-native-pending.lnk" 0 register_app
+    StrCpy $FailureStep "activate Desktop shortcut"
+    Delete "$DesktopFolder\lnwjud.lnk"
+    ClearErrors
+    Rename "$DesktopFolder\lnwjud-native-pending.lnk" "$DesktopFolder\lnwjud.lnk"
+    IfErrors revert_activation
+  register_app:
+    StrCpy $FailureStep "register installed version"
+    ClearErrors
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "DisplayName" "lnwjud"
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}"
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "Publisher" "lnwjud"
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\uninstall-native.exe$\"'
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "QuietUninstallString" '$\"$INSTDIR\uninstall-native.exe$\" /S'
+    IfErrors revert_activation
+    !ifdef CONTAINMENT_EXE
+      !ifndef FIXTURE_INSTALL_DIR
+        ${If} $Scope == "all"
+          StrCpy $FailureStep "configure Windows containment service"
+          nsExec::ExecToStack '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --install-windows-containment "$INSTDIR" --containment-source "${CONTAINMENT_SOURCE}"'
+          Pop $0
+          Pop $1
+          StrCmp $0 "0" containment_installed
+          !insertmacro SetupTrace "install-windows-containment exit code $0: $1"
+          Goto revert_activation
+          containment_installed:
+        ${EndIf}
+      !endif
+    !endif
+    !ifdef FIXTURE_INSTALL_DIR
+      ${GetParameters} $0
+      ClearErrors
+      ${GetOptions} $0 "/fixture-fail-activation" $1
+      ${IfNot} ${Errors}
+        StrCpy $FailureStep "injected fixture activation failure"
+        Goto revert_activation
+      ${EndIf}
+    !endif
+    Goto setup_done
+
+  revert_activation:
+    !insertmacro SetupTrace "Activation failed at: $FailureStep; restoring immediately previous version"
+    !insertmacro RestoreAttemptFile "$INSTDIR" "lnwjud-mcp-stdio.cmd" "root"
+    !insertmacro RestoreAttemptFile "$INSTDIR" "uninstall-native.exe" "root"
+    !insertmacro RestoreAttemptFile "$Programs" "lnwjud.lnk" "programs"
+    !insertmacro RestoreAttemptFile "$DesktopFolder" "lnwjud.lnk" "desktop"
+    ${If} $LegacyPath == ""
+      DeleteRegKey SHCTX "${UNINSTALL_KEY}"
+      ClearErrors
+    ${Else}
+      !insertmacro RestoreValue "DisplayName" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+      !insertmacro RestoreValue "DisplayVersion" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+      !insertmacro RestoreValue "DisplayIcon" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+      !insertmacro RestoreValue "InstallLocation" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+      !insertmacro RestoreValue "Publisher" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+      !insertmacro RestoreValue "UninstallString" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+      !insertmacro RestoreValue "QuietUninstallString" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+    ${EndIf}
+    Delete "$Programs\lnwjud-native-pending.lnk"
+    Delete "$DesktopFolder\lnwjud-native-pending.lnk"
+    !insertmacro SetupTrace "Previous activation restored"
+    Goto setup_failed
+  attempt_restore_failed:
+    !insertmacro SetupTrace "Activation rollback incomplete at $FailureStep"
+    IfSilent +2
+    MessageBox MB_ICONSTOP|MB_OK "$(RollbackFailed)$\r$\n$SetupLog"
+    SetErrorLevel 6
+    Abort
+  setup_failed:
+    !insertmacro SetupTrace "Setup failed: $FailureStep"
+    IfSilent +2
+    MessageBox MB_ICONSTOP|MB_OK "$(SetupFailed)$\r$\n$FailureStep$\r$\n$SetupLog"
+    SetErrorLevel 5
+    Abort
+  setup_done:
+    !insertmacro SetupTrace "Activation completed: ${RELEASE_ID}"
+    !ifndef FIXTURE_INSTALL_DIR
+      StrCpy $0 $LegacyVersion 2
+      ${If} $0 == "5."
+        DetailPrint "Checking verified lnwjud 5.x updater downloads"
+        nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --clean-windows-legacy-update-cache'
+        Pop $0
+      ${EndIf}
+    !endif
+SectionEnd
+
+Function un.onInit
+  !insertmacro OwnSetup
+  !ifdef FIXTURE_INSTALL_DIR
+    ${If} $INSTDIR != "${FIXTURE_INSTALL_DIR}"
+      SetErrorLevel 5
+      Abort
+    ${EndIf}
+  !endif
+  StrCpy $Receipt "$INSTDIR\native\rollback.ini"
+  ReadINIStr $0 "$Receipt" "Install" "Path"
+  ReadINIStr $Scope "$Receipt" "Install" "Scope"
+  ReadINIStr $RegistryView "$Receipt" "Install" "RegistryView"
+  ${If} $0 != $INSTDIR
+    SetErrorLevel 5
+    Abort
+  ${EndIf}
+  !insertmacro SelectViews
+FunctionEnd
+
+Section "Uninstall"
+  ReadINIStr $0 "$Receipt" "Install" "Shortcut"
+  ${If} $0 == "yes"
+    IfFileExists "$INSTDIR\native\rollback\lnwjud.lnk" +2
+    Goto rollback_failed
+  ${EndIf}
+  ReadINIStr $0 "$Receipt" "Install" "DesktopShortcut"
+  ${If} $0 == "yes"
+    IfFileExists "$INSTDIR\native\rollback\desktop\lnwjud.lnk" +2
+    Goto rollback_failed
+  ${EndIf}
+  nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --restore-windows-stdio "$INSTDIR"'
+  Pop $0
+  StrCmp $0 "0" 0 rollback_failed
+  !ifdef CONTAINMENT_EXE
+    !ifndef FIXTURE_INSTALL_DIR
+      ReadINIStr $0 "$Receipt" "Install" "Legacy"
+      ${If} $Scope == "all"
+      ${AndIf} $0 == "no"
+        nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --uninstall-windows-containment "$INSTDIR"'
+        Pop $0
+        ${If} $0 != "0"
+          nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --activate-windows-stdio "$INSTDIR" --release-id ${RELEASE_ID}'
+          Pop $0
+          Goto rollback_failed
+        ${EndIf}
+      ${EndIf}
+    !endif
+  !endif
+  ClearErrors
+  !insertmacro Rollback
+  IfErrors rollback_failed
+  !ifdef DESKTOP_PAYLOAD
+    IfFileExists "$INSTDIR\${RELEASE_SUBDIR}\desktop-manifest.json" 0 desktop_cleanup_done
+    nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --remove-windows-desktop-payload "$INSTDIR" --release-id ${RELEASE_ID} --manifest-sha ${DESKTOP_SHA}'
+    Pop $0
+    StrCmp $0 "0" 0 rollback_failed
+    desktop_cleanup_done:
+  !else
+    Delete "$INSTDIR\${RELEASE_SUBDIR}\lnwjud-native.exe"
+  !endif
+  Delete "$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe"
+  Delete "$INSTDIR\${RELEASE_SUBDIR}\LICENSE-lnwjud.txt"
+  Delete "$INSTDIR\${RELEASE_SUBDIR}\LICENSE-Prompt.txt"
+  RMDir "$INSTDIR\${RELEASE_SUBDIR}"
+  Delete "$INSTDIR\native\rollback\lnwjud.lnk"
+  Delete "$INSTDIR\native\rollback\desktop\lnwjud.lnk"
+  RMDir "$INSTDIR\native\rollback\desktop"
+  Delete "$INSTDIR\native\rollback\stdio-launcher.json"
+  Delete "$Receipt"
+  RMDir "$INSTDIR\native\rollback"
+  Delete "$INSTDIR\uninstall-native.exe"
+  Goto rollback_done
+
+  rollback_failed:
+    IfSilent +2
+    MessageBox MB_ICONSTOP|MB_OK "$(RollbackFailed)"
+    SetErrorLevel 5
+    Abort
+  rollback_done:
+SectionEnd

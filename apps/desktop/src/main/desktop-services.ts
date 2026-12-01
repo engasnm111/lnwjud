@@ -69,7 +69,6 @@ import {
   createFileActivitySink,
   mcpActivityLogPath,
   type ActivitySinkEvent,
-  type EccRuntimeOptions,
   type HostMutationApprovalRequest,
   type McpApplicationServices,
   type McpHttpServerOptions,
@@ -180,6 +179,7 @@ import {
   type ToolProfileDecision,
   type InFlightWorkItem,
   type InstallOperationPhase,
+  type InstallOperationKind,
   type LoadLogSessionHistoryRequest,
   type LoadLogSessionHistoryResult,
   type LogSnapshot,
@@ -212,6 +212,7 @@ import {
   type TunnelAuthMode,
   type TunnelOAuthLoginStatus,
   type TunnelStatus,
+  type TunnelClientVersions,
   type UserSettings,
   type UiLocale,
   type WorkLogEntry,
@@ -240,6 +241,7 @@ import { installPdfProvider, type InstalledPdfProvider } from './pdf-provider-in
 import { RemoteMcpController } from './remote-mcp-controller.js';
 import { supportedHostPlatform } from './platform-compatibility.js';
 import { CLIENT_PATH_SETTING, TunnelController } from './tunnel-controller.js';
+import { ManagedDependency } from './managed-dependency.js';
 import { legacyTunnelSecretPath, oauthTunnelSessionPath, LegacyApiKeyCredentialProvider } from './tunnel-auth.js';
 import { TunnelAuthCoordinator } from './tunnel-auth-coordinator.js';
 import { OAuthTunnelAuthProvider, type TunnelOAuthProvisioningBackend } from './tunnel-oauth-provider.js';
@@ -288,6 +290,7 @@ export interface DesktopRuntime {
   autoStartMcp(): Promise<McpConnectionStatus>;
   autoStartWatcher(): Promise<string | null>;
   autoStartGoalEvents(): Promise<string | null>;
+  checkManagedDependencies(): void;
   autoStartTunnel(): Promise<TunnelStatus | null>;
   autoStartRemoteMcp(): Promise<RemoteMcpStatus>;
   prepareFactoryReset(): Promise<void>;
@@ -296,10 +299,12 @@ export interface DesktopRuntime {
 
 export interface DesktopRuntimeOptions {
   readonly nativeContainmentDirectory?: string;
+  readonly dependencyRuntimePath?: string;
+  readonly confirmTunnelClientUpdate?: (version: string) => Promise<boolean>;
   readonly permissionProfile?: PermissionProfileName;
   readonly hostMutationApprovalProvider?: (request: HostMutationApprovalRequest) => boolean | Promise<boolean>;
   readonly pdfProviderInstaller?: (dataPath: string) => Promise<InstalledPdfProvider>;
-  readonly onInstallActivity?: (kind: 'ngrok' | 'pdf_provider', update: { readonly phase: InstallOperationPhase; readonly progressPercent: number | null; readonly message: string | null } | null) => void;
+  readonly onInstallActivity?: (kind: Exclude<InstallOperationKind, 'app_update'>, update: { readonly phase: InstallOperationPhase; readonly progressPercent: number | null; readonly message: string | null } | null) => void;
   readonly checkpointEncryptionKey?: Buffer;
   readonly checkpointCipher?: CheckpointPayloadCipher;
   readonly decryptTunnelSecret?: (cipherText: string) => Promise<string>;
@@ -311,8 +316,6 @@ export interface DesktopRuntimeOptions {
   readonly secretProtector?: SecretProtector;
   /** Electron main-process surface for cross-platform native UI capabilities. */
   readonly nativeCapabilityApi?: ElectronNativeCapabilityApi;
-  /** Pinned ECC resources resolved by the Electron composition root. */
-  readonly eccRuntimeOptions?: EccRuntimeOptions;
   /** Main-process memory evidence for incident reports; supplied only by Electron composition. */
   readonly collectIncidentMemory?: () => IncidentDesktopMemory;
   /** Flush the latest bounded runtime diagnostics sample immediately before an incident export. */
@@ -790,8 +793,6 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     engineeringCapture,
     platform: process.platform,
     runtimeStatePath: path.join(dataPath, 'upgrade-runtime.json'),
-    ...(options.eccRuntimeOptions === undefined ? {} : { eccRuntimeOptions: options.eccRuntimeOptions }),
-    eccEnabledProvider: (): boolean => readSettings().eccEnabled === true,
     runtimeTiming: () => ({ mcpPollWaitSeconds: readSettings().mcpPollWaitSeconds }),
     localProviders: () => {
       const settings = readSettings();
@@ -910,7 +911,6 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
       ),
       ...(options.hostMutationApprovalProvider === undefined ? {} : { hostMutationApprovalProvider: options.hostMutationApprovalProvider }),
       codexToolsEnabledProvider: () => readSettings().codexToolsEnabled,
-      ponytailModeProvider: () => readSettings().ponytailMode,
       engineeringHarnessEnabledProvider: (): boolean => {
         const settings = readSettings();
         return settings.engineeringHarness?.enabled === true
@@ -1116,13 +1116,44 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
       set: (mode: TunnelAuthMode): void => { settingsRepository.set(tunnelAuthModeSettingKey, mode); },
     },
   );
+  const manualTunnelPath = (): string | null => settingsRepository.get(CLIENT_PATH_SETTING);
+  const manualCloudflaredPath = (): string | null => settingsRepository.get('cloudflared_path');
+  const dependencyActivity = (provider: 'tunnel-client' | 'cloudflared', running: boolean): void => {
+    options.onInstallActivity?.(provider, running ? { phase: 'preparing', progressPercent: null, message: null } : null);
+  };
+  const dependencyRuntime = options.dependencyRuntimePath;
+  const dependenciesPath = path.join(dataPath, 'managed-dependencies');
+  const managedTunnel = dependencyRuntime === undefined ? null : new ManagedDependency({
+    runtime: dependencyRuntime,
+    dataPath: dependenciesPath,
+    provider: 'tunnel-client',
+    manualPath: manualTunnelPath,
+    onActivity: (running): void => dependencyActivity('tunnel-client', running),
+    selection: {
+      get: (): string | null => settingsRepository.get('managed_tunnel_client_release'),
+      set: (value): void => { settingsRepository.set('managed_tunnel_client_release', value); },
+    },
+    onUpdate: (version, select): Promise<void> => tunnelController.activateAutomaticClient(
+      () => options.confirmTunnelClientUpdate?.(version) ?? Promise.resolve(false), select,
+    ),
+    onError: (message): void => { logHub.feed('tunnel', 'warn', `[Tunnel client update] ${message}`); },
+  });
+  const managedCloudflared = dependencyRuntime === undefined ? null : new ManagedDependency({
+    runtime: dependencyRuntime,
+    dataPath: dependenciesPath,
+    provider: 'cloudflared',
+    manualPath: manualCloudflaredPath,
+    onActivity: (running): void => dependencyActivity('cloudflared', running),
+    onError: (message): void => { logHub.feed('mcp', 'warn', `[Cloudflare client update] ${message}`); },
+  });
   const tunnelController = new TunnelController({
     ...(nativeAuthority === undefined ? {} : {
       clearStaleTunnelAlias: (request): Promise<void> => nativeAuthority.clearStaleTunnelAlias(request),
       stopOwnedTunnel: (request): Promise<void> => nativeAuthority.stopOwnedTunnel(request),
     }),
-    getClientPath: (): string | null => settingsRepository.get(CLIENT_PATH_SETTING),
-    getBundledClientPath: bundledTunnelClientPath,
+    getClientPath: manualTunnelPath,
+    getBundledClientPath: (): string | null => managedTunnel?.path() ?? bundledTunnelClientPath(),
+    ...(managedTunnel === null ? {} : { ensureAutomaticClient: (): Promise<void> => managedTunnel.ensure() }),
     setClientPath: (value: string): void => { settingsRepository.set(CLIENT_PATH_SETTING, value); },
     getDataPath: (): string => dataPath,
     authProvider: tunnelAuthCoordinator,
@@ -1165,8 +1196,9 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
       options.onInstallActivity?.(kind, null);
     }
   };
-  const withNgrokInstallIfNeeded = async <T>(operation: () => Promise<T>): Promise<T> => {
+  const withRemoteMcpProviderReady = async <T>(operation: () => Promise<T>): Promise<T> => {
     const status = await remoteMcpController.status();
+    if (status.transport === 'cloudflare') await managedCloudflared?.ensure().catch(() => undefined);
     return status.transport !== 'ngrok' || status.installed
       ? operation()
       : withInstallActivity('ngrok', 'Installing ngrok…', operation);
@@ -1190,7 +1222,7 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
       if (status.state === 'running' || status.state === 'starting') status = await tunnelController.stop();
       return status;
     }
-    if (status.profileExists && status.clientPath !== null) status = await tunnelController.start();
+    if (status.profileExists && (status.clientPath !== null || managedTunnel !== null)) status = await tunnelController.start();
     return status;
   }
   const logHub = new LogHub({
@@ -1262,10 +1294,36 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     };
   }
 
+  let tunnelVersionProbe: { path: string; cache: AsyncTtlCache<string | null> } | null = null;
+  async function tunnelClientVersions(status: TunnelStatus): Promise<TunnelClientVersions> {
+    const selection = status.configuredClientPath ? 'manual' : managedTunnel !== null ? 'auto' : 'bundled';
+    let selected = selection === 'auto' ? managedTunnel?.selectedVersion() ?? null : null;
+    if (selected === null && status.clientPath !== null) {
+      if (tunnelVersionProbe?.path !== status.clientPath) {
+        tunnelVersionProbe = { path: status.clientPath, cache: new AsyncTtlCache(60_000) };
+      }
+      selected = await tunnelVersionProbe.cache.get(async () => (await tunnelController.clientVersion()).value);
+    }
+    return { selection, selected, latest: managedTunnel?.latestVersion() ?? null };
+  }
+
+  function observedRemoteMcpStatus(status: RemoteMcpStatus): RemoteMcpStatus {
+    const manual = Boolean(manualCloudflaredPath()?.trim());
+    if (managedCloudflared === null && !manual) return status;
+    return {
+      ...status,
+      cloudflaredVersions: {
+        selection: manual ? 'manual' : 'auto',
+        selected: manual ? null : managedCloudflared?.selectedVersion() ?? null,
+        latest: managedCloudflared?.latestVersion() ?? null,
+      },
+    };
+  }
+
   async function observedTunnelStatus(): Promise<TunnelStatus> {
     const observed = withOAuthCapability(await tunnelController.status());
     recordPersistentTunnelStatus(observed);
-    return observed;
+    return { ...observed, clientVersions: await tunnelClientVersions(observed) };
   }
 
   async function resolveManageableWorkspace(workspaceId: string): Promise<Workspace> {
@@ -1770,7 +1828,7 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
       const workLogSessions = await activitySessionCatalog.list();
       const inFlight = activityTracker.listInFlight().map((entry) => toInFlightItem(entry, logSessionId));
       const tunnel = await observedTunnelStatus();
-      const remoteMcp = await remoteMcpController.status();
+      const remoteMcp = observedRemoteMcpStatus(await remoteMcpController.status());
       const backups = await backupService.list();
       let recovery: DashboardSnapshot['recovery'];
       if (selectedWorkspace === null) {
@@ -1937,7 +1995,7 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
       await tunnelController.saveApiKey(request.apiKey);
       if (readSettings().tunnelAutoReconnect) {
         const status = await tunnelController.status();
-        if (status.profileExists && status.clientPath !== null) await tunnelController.startAutomatically();
+        if (status.profileExists && (status.clientPath !== null || managedTunnel !== null)) await tunnelController.startAutomatically();
       }
       return { saved: true };
     },
@@ -1973,12 +2031,12 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
       await reconcileTunnelAfterAuthModeChange();
       return observedTunnelStatus();
     },
-    getRemoteMcpStatus: () => remoteMcpController.status(),
-    installRemoteMcpProvider: async () => { const status = await withNgrokInstallIfNeeded(() => remoteMcpController.installProvider()); logHub.feed('mcp', 'info', `[REMOTE MCP] ngrok provider: ${status.message ?? status.state}`); return status; },
+    getRemoteMcpStatus: async () => observedRemoteMcpStatus(await remoteMcpController.status()),
+    installRemoteMcpProvider: async () => { const status = await withRemoteMcpProviderReady(() => remoteMcpController.installProvider()); logHub.feed('mcp', 'info', `[REMOTE MCP] ngrok provider: ${status.message ?? status.state}`); return status; },
     saveRemoteMcpAuthtoken: async (request) => { const status = await remoteMcpController.saveAuthtoken(request.authtoken); logHub.feed('mcp', 'info', '[REMOTE MCP] ngrok authtoken stored with the host secure-storage provider'); return status; },
     setRemoteMcpPublicOrigin: async (request) => { const status = await remoteMcpController.savePublicOrigin(request.publicOrigin); logHub.feed('mcp', 'info', `[REMOTE MCP] public origin ${status.configuredPublicOrigin === null ? 'cleared' : 'configured'} for ${status.transport}`); return status; },
     setRemoteMcpTransport: async (request) => { const status = await remoteMcpController.setTransport(request.transport); logHub.feed('mcp', 'info', `[REMOTE MCP] transport selected: ${status.transport}`); return status; },
-    startRemoteMcp: async () => { const status = await withNgrokInstallIfNeeded(() => remoteMcpController.start()); logHub.feed('mcp', 'info', `[REMOTE MCP] ${status.transport} online ${status.publicMcpUrl ?? ''}`.trim()); return status; },
+    startRemoteMcp: async () => { const status = await withRemoteMcpProviderReady(() => remoteMcpController.start()); logHub.feed('mcp', 'info', `[REMOTE MCP] ${status.transport} online ${status.publicMcpUrl ?? ''}`.trim()); return status; },
     stopRemoteMcp: async () => { const status = await remoteMcpController.stop(); logHub.feed('mcp', 'info', '[REMOTE MCP] stopped'); return status; },
     resetRemoteMcpOAuth: async () => { const status = await remoteMcpController.resetOAuthTrust(); logHub.feed('mcp', 'info', '[REMOTE MCP] OAuth authorization reset'); return status; },
     setTunnelClientPath: async (request: SetTunnelClientPathRequest): Promise<{ readonly clientPath: string }> => {
@@ -2349,6 +2407,8 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     // before tearing down unrelated runtime services so a failed verification
     // leaves the still-open Desktop usable for a retry.
     await tunnelController.shutdownForDesktopExit();
+    managedTunnel?.close();
+    managedCloudflared?.close();
     stopToolAvailabilityWatch();
     await remoteMcpController.close();
     goalEventClosing = true;
@@ -2451,12 +2511,17 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     },
     autoStartWatcher: (): Promise<string | null> => startWatcher(),
     autoStartGoalEvents: (): Promise<string | null> => startGoalEvents(),
-    autoStartTunnel: async (): Promise<TunnelStatus | null> => autoStartPersistentTunnel(
-      tunnelController,
-      readSettings().tunnelAutoReconnect,
-    ),
+    checkManagedDependencies: (): void => {
+      void managedTunnel?.checkForUpdates().catch(() => undefined);
+      void managedCloudflared?.checkForUpdates().catch(() => undefined);
+    },
+    autoStartTunnel: async (): Promise<TunnelStatus | null> => {
+      await managedTunnel?.waitForUpdate().catch(() => undefined);
+      return autoStartPersistentTunnel(tunnelController, readSettings().tunnelAutoReconnect);
+    },
     autoStartRemoteMcp: async (): Promise<RemoteMcpStatus> => {
       const status = await remoteMcpController.status();
+      if (status.autoStartEnabled && status.transport === 'cloudflare') await managedCloudflared?.waitForUpdate().catch(() => undefined);
       if (!status.autoStartEnabled || status.installed) return remoteMcpController.autoStartIfDesired();
       return withInstallActivity('ngrok', 'Installing ngrok…', () => remoteMcpController.autoStartIfDesired());
     },

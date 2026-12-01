@@ -1,9 +1,27 @@
+[CmdletBinding()]
+param(
+    [string] $RuntimeExe,
+    [string] $DesktopDirectory,
+    [string] $ParityEvidence,
+    [string] $OutputDirectory,
+    [string] $Makensis
+)
+
 $ErrorActionPreference = 'Stop'
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
-$desktopDirectory = Join-Path $repositoryRoot 'apps\desktop'
-$installerDirectory = Join-Path $desktopDirectory 'dist\installers'
+$legacyDesktopDirectory = Join-Path $repositoryRoot 'apps\desktop'
+$installerDirectory = Join-Path $legacyDesktopDirectory 'dist\installers'
 $rootPackage = Get-Content -LiteralPath (Join-Path $repositoryRoot 'package.json') -Raw | ConvertFrom-Json
+if ([int]($rootPackage.version -split '\.', 2)[0] -ge 6) {
+    if (-not $RuntimeExe -or -not $DesktopDirectory -or -not $ParityEvidence) {
+        throw 'Windows 6.x packaging requires the Rust runtime, the native desktop directory, and parity evidence for those binaries.'
+    }
+    if (-not $OutputDirectory) { $OutputDirectory = $installerDirectory }
+    & (Join-Path $PSScriptRoot 'build-native-windows-setup.ps1') -RuntimeExe $RuntimeExe `
+        -DesktopDirectory $DesktopDirectory -ParityEvidence $ParityEvidence -OutputDirectory $OutputDirectory -Makensis $Makensis
+    return
+}
 $expectedArtifacts = @(
     "lnwjud-Setup-$($rootPackage.version).exe",
     "lnwjud-Setup-$($rootPackage.version).exe.blockmap",

@@ -65,6 +65,7 @@ export interface TunnelControllerOptions {
   readonly platform?: NodeJS.Platform;
   readonly getClientPath: () => string | null;
   readonly getBundledClientPath?: () => string | null;
+  readonly ensureAutomaticClient?: () => Promise<void>;
   readonly setClientPath: (value: string) => void;
   readonly getDataPath: () => string;
   readonly getMcpServerUrl?: () => string | null | Promise<string | null>;
@@ -212,6 +213,11 @@ export class TunnelController {
     return bundled;
   }
 
+  private async ensureClientPath(): Promise<string | null> {
+    await this.options.ensureAutomaticClient?.();
+    return this.resolveClientPath();
+  }
+
   public async authStatus(): Promise<TunnelAuthStatus> {
     return this.authProvider.status();
   }
@@ -237,7 +243,7 @@ export class TunnelController {
   public async configureProfile(tunnelId: string): Promise<string> {
     const normalizedTunnelId = tunnelId.trim();
     if (!/^tunnel_[A-Za-z0-9_-]{8,128}$/.test(normalizedTunnelId)) throw new Error('Tunnel ID is invalid');
-    const clientPath = this.resolveClientPath();
+    const clientPath = await this.ensureClientPath();
     if (clientPath === null || !existsSync(clientPath)) throw new Error('Bundled tunnel-client executable was not found');
     const mcpServerUrl = await this.requireMcpServerUrl();
     const auth = await this.authStatus();
@@ -326,6 +332,41 @@ export class TunnelController {
     this.runtimeConfigurationDirty = true;
     this.intentionalStop = desiredState === 'stopped';
     return next;
+  }
+
+  public async activateAutomaticClient(confirm: () => Promise<boolean>, select: () => void): Promise<void> {
+    const current = this.resolveClientPath();
+    const previous = await this.status();
+    const active = this.needsClientRestart(previous);
+    if (active && (!this.ownsRunningClient(current) || !await confirm())) return;
+
+    const restart = await this.enqueueLifecycle(async () => {
+      if (this.options.getClientPath()?.trim() || this.resolveClientPath() !== current) return false;
+      const status = await this.status();
+      if (this.needsClientRestart(status)) {
+        if (!active || !this.ownsRunningClient(current) || status.state === 'starting') return false;
+        const stopped = await this.stopOnce('strict');
+        if (this.needsClientRestart(stopped)) throw new Error('The owned Tunnel did not stop for its update');
+      }
+      select();
+      this.runtimeConfigurationDirty = true;
+      if (active && this.runtimeDesiredState() !== 'stopped') {
+        this.intentionalStop = false;
+        return true;
+      }
+      return false;
+    });
+    if (restart) await this.startAutomatically();
+  }
+
+  private needsClientRestart(status: TunnelStatus): boolean {
+    return status.state === 'running' || status.state === 'starting' || status.persistent?.runtimeAliasActive === true
+      || this.runtimeOwnerPath() !== null || this.tunnelLock !== null;
+  }
+
+  private ownsRunningClient(client: string | null): boolean {
+    return (this.child !== null && this.child.exitCode === null)
+      || (client !== null && this.runtimeOwnerPath() === path.resolve(client));
   }
 
   public async status(): Promise<TunnelStatus> {
@@ -525,6 +566,10 @@ export class TunnelController {
       // native reconciliation so update/restart can rebind the same Tunnel ID
       // to the current Desktop MCP endpoint without spawning a duplicate.
       if (this.child !== null && this.child.exitCode === null) return this.status();
+      if (existsSync(this.profilePath())) {
+        await this.ensureClientPath();
+        throwIfStartCancelled(signal);
+      }
       const externalProbe = this.tunnelLock === null ? await this.probeExternalRunning(true) : 'gone';
       throwIfStartCancelled(signal);
       const managedStatus = await this.tryStartNativeManagedRuntime(externalProbe, signal, allowPersistentConfigurationReplacement);
@@ -607,7 +652,7 @@ export class TunnelController {
   /** A user-confirmed factory reset must retire the external native alias before deleting app data. */
   public async prepareFactoryReset(): Promise<void> {
     const savedOwner = this.runtimeOwnerPath();
-    const configuredPath = this.resolveClientPath();
+    const configuredPath = savedOwner === null ? await this.ensureClientPath() : this.resolveClientPath();
     const clientPath = savedOwner ?? (configuredPath !== null && existsSync(configuredPath)
       ? configuredPath : this.options.getBundledClientPath?.() ?? null);
     if (clientPath === null || !existsSync(clientPath)) {

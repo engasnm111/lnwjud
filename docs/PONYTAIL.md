@@ -1,5 +1,7 @@
 # Ponytail integration (v5.9.0)
 
+This page records the historical 5.x integration. Its instructions refer to the published 5.x source and artifacts.
+
 This is the **lnwjud** integration of [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail), not the upstream agent installer.
 
 ## Upstream pin and update policy

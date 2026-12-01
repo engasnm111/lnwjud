@@ -238,7 +238,7 @@ export class ToolRegistry {
   private readonly authorizationModeProvider: () => AuthorizationMode;
   private readonly invocationGuardProvider: (() => string | null | undefined) | undefined;
   private readonly destructivePolicyProvider: () => DestructiveAutoApprovalPolicy;
-  private readonly ponytailModeProvider: () => PonytailMode;
+  private readonly ponytailModeProvider: (() => PonytailMode) | undefined;
   private readonly ponytailActivation: PonytailActivationLedger;
   private readonly activeWorkspaceScopeProvider: () => Promise<WorkspaceScope | null>;
   private readonly activeWorkspaceScopesProvider: (() => Promise<readonly WorkspaceScope[]>) | undefined;
@@ -261,7 +261,7 @@ export class ToolRegistry {
     this.authorizationModeProvider = options.authorizationModeProvider ?? ((): AuthorizationMode => 'standard');
     this.invocationGuardProvider = options.invocationGuardProvider;
     this.destructivePolicyProvider = options.destructivePolicyProvider ?? ((): DestructiveAutoApprovalPolicy => legacyDeletePolicy(options.allowAiDeleteProvider?.() === true));
-    this.ponytailModeProvider = options.ponytailModeProvider ?? ((): PonytailMode => DEFAULT_PONYTAIL_MODE);
+    this.ponytailModeProvider = options.ponytailModeProvider;
     this.ponytailActivation = options.ponytailActivationLedger ?? new PonytailActivationLedger();
     this.activeWorkspaceScopeProvider = normalizeActiveWorkspaceScopeProvider(options);
     this.activeWorkspaceScopesProvider = normalizeActiveWorkspaceScopesProvider(options);
@@ -326,7 +326,10 @@ export class ToolRegistry {
       ...scheduledContinuationTools(context),
       ...upgradeTools(context, incrementalVerifier, this.activity),
     ];
-    const exposedAllBaseTools = allBaseTools.map((tool) => withToolEnvelopes(tool));
+    const exposedAllBaseTools = allBaseTools
+      .filter((tool) => tool.name !== 'ponytail_session' || this.ponytailModeProvider !== undefined)
+      .filter((tool) => !tool.name.startsWith('ecc_') || services.eccEnabledProvider !== undefined)
+      .map((tool) => withToolEnvelopes(tool));
     const systemEligibleBaseTools = exposedAllBaseTools.filter((tool) => {
       if (tool.name === 'agent_swarm_run' && services.agentSwarm === undefined) return false;
       const catalogEntry = upgradeCatalogEntry(tool.name);
@@ -799,6 +802,8 @@ export class ToolRegistry {
   }
 
   private async resolvePonytailInvocation(workspaceId: string | undefined, goalId: string | undefined): Promise<ResolvedPonytailInvocation | undefined> {
+    const modeProvider = this.ponytailModeProvider;
+    if (modeProvider === undefined) return undefined;
     let resolvedWorkspaceId = workspaceId;
     let goalMode = parsePonytailModeOverride(undefined);
     if (goalId !== undefined && this.services.goals !== undefined) {
@@ -849,7 +854,7 @@ export class ToolRegistry {
 
     let globalMode = DEFAULT_PONYTAIL_MODE;
     try {
-      globalMode = parsePonytailMode(this.ponytailModeProvider(), DEFAULT_PONYTAIL_MODE);
+      globalMode = parsePonytailMode(modeProvider(), DEFAULT_PONYTAIL_MODE);
     } catch {
       globalMode = DEFAULT_PONYTAIL_MODE;
     }
@@ -1891,7 +1896,7 @@ function summarizeMutationForApproval(toolName: string, input: unknown, activeWo
       lines.push(`launchCount = ${taskIds.length}`);
       if (taskIds.length > 0) lines.push(`taskIds = ${JSON.stringify(taskIds)}`);
     }
-    lines.push('WARNING: this consumes explicitly enabled Codex quota; v5.9.7 enforces read-only child sandboxes.');
+    lines.push('WARNING: this consumes explicitly enabled Codex quota; v6.0.0 enforces read-only child sandboxes.');
     return boundedApprovalSummary(lines);
   }
   const projectKind = projectCommandKind(toolName);

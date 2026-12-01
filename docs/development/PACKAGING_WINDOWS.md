@@ -1,5 +1,52 @@
 # Windows packaging
 
+## Rust Setup on Windows x64
+
+The current v6.0.0 packaging contract uses `lnwjud.exe` for the Tauri desktop, `lnwjud-runtime.exe` for direct STDIO, and the verified Windows containment helper. The desktop embeds the original React renderer. Setup activates a versioned release under `native/releases/<release-id>` and points the Start menu shortcut to `desktop/lnwjud.exe`. The existing `lnwjud-mcp-stdio.cmd` routes clients to the sibling Rust runtime. Setup checks the system WebView2 Runtime before it activates the release. [Microsoft WebView2 prerequisites](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)
+
+Use the .NET 8.0.4xx SDK selected by the repository's `global.json` (minimum 8.0.426, latest patch within that feature band). Use the same SDK for native helper packaging and TypeScript containment preparation; a different SDK can produce a different helper digest and the installed service will correctly refuse it. Do not run overlapping preparation commands with different SDKs or weaken package identity checks.
+
+Prepare a desktop directory containing `lnwjud.exe` and the three verified containment files under `resources/native-containment`. Build the helper with `scripts/build-windows-containment-helper.ps1`. Set `LNWJUD_CONTAINMENT_HELPER_SHA256`, `LNWJUD_CONTAINMENT_HELPER_BYTES`, `LNWJUD_CONTAINMENT_PIN_SHA256`, and `LNWJUD_CONTAINMENT_MANIFEST_SHA256` when compiling both Rust executables. The two executables must report identical pins. [Native packaging script](../../scripts/build-native-windows-setup.ps1)
+
+### Verify with isolated profiles
+
+Run `scripts/verify-native-windows-setup.ps1` with `-RuntimeExe`, `-DesktopDirectory`, and `-ExerciseDesktop`. Add `-CleanInstall` for a fresh profile or `-FlatLegacy` for the older layout. With neither switch, the verifier uses the slotted 5.9.7 layout. `-ExerciseRunningGuard` verifies that Setup refuses activation while an installation-owned MCP process is live. The verifier builds `lnwjud-native-fixture.exe` and uses a test registration and directories under `apps/desktop/dist/native-build`.
+
+The Windows fixtures exercised the original React first launch, a clean profile, and upgrades from tagged 5.9.7 database migrations. Both upgrade fixtures kept the original database bytes, Manual tunnel paths, and working profile. Rollback restored prior Start menu and Desktop shortcuts, the MCP launcher, and the Windows registration. The fixture hashed the native desktop, renderer receipt, and runtime. A successful fixture establishes package and migration behavior for its exact binaries.
+
+An all-users installation registers the verified helper from protected Program Files after ownership and idle checks. The fixture validates the helper package hashes. Installed service behavior needs separate elevated acceptance. Service history retains the evidence for released attempts and the original legacy ledger. Setup's 5.x cache cleanup verifies name, size, and SHA-256 against the official asset catalog before removing an eligible download. The installer retains user profiles, workspaces, manual paths, legacy rollback files, and unmatched downloads. The Rust runtime provisions tunnel dependencies in Auto mode when needed and stages verified updates independently of the app.
+
+### Build the production installer
+
+`package:windows` invokes the native builder for version 6 and newer. Supply `-RuntimeExe`, `-DesktopDirectory`, and `-ParityEvidence`. The native verifier checks the platform binary digests, the embedded renderer digest, the retained IPC methods, and the retained MCP catalog. It checks linked and standalone containment pins before invoking NSIS. Successful packaging writes `apps/desktop/dist/installers/lnwjud-Setup-6.0.0.exe` by default. The adjacent receipt records the setup hash and Authenticode result. Unsigned Windows community releases are supported: `NotSigned` is acceptable without production publisher credentials. A paid certificate is not a release prerequisite. The integrity and behavior gates are independent of Authenticode.
+
+Production packaging remains gated on full native parity evidence. The user's installed acceptance and exact-commit CI artifacts gate publication. [Release process](RELEASE_PROCESS.md)
+
+### Build a normal local Setup before parity is complete
+
+Use `-LocalDevelopment` to build the standard installer named `lnwjud-Setup-<version>.exe` with no Trial label, using the normal per-user/all-users installer flow. The receipt accurately records `mode: local-development`; this is a complete installer of the current development binaries, not certification that all retained features are implemented. The public release path requires exact parity evidence and records `mode: release`. Neither path requires a paid Windows signing certificate.
+
+```powershell
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/build-native-windows-setup.ps1 `
+  -RuntimeExe native/runtime/target/release/lnwjud-runtime.exe `
+  -DesktopDirectory apps/desktop/dist/native-build/tauri-desktop-payload `
+  -OutputDirectory apps/desktop/dist/installers -LocalDevelopment
+```
+
+### Historical local trial packaging option
+
+`scripts/build-native-windows-setup.ps1 -Trial` builds a normal per-user/all-users Setup from the same verified desktop payload and runtime, but records `mode: local-trial` and names the file `lnwjud-Setup-<version>-trial.exe`. The trial path uses the fixture build receipt check instead of release parity evidence; it is meant only for exercising installation, upgrade, rollback, and the desktop on this machine. It is not a publishable release, and release automation must not treat a `local-trial` receipt as parity evidence.
+
+```powershell
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/build-native-windows-setup.ps1 `
+  -RuntimeExe native/runtime/target/release/lnwjud-runtime.exe `
+  -DesktopDirectory apps/desktop/dist/native-build/tauri-desktop-payload `
+  -OutputDirectory apps/desktop/dist/installers -Trial
+```
+
+
+## Published 5.x Electron packaging
+
 **v5.9.0 acceptance:** Local packaging does not publish a release or prove the
 automatic updater. The current source keeps automatic updates unavailable
 until the native authority, enrolled package trust, work admission, independent
@@ -28,9 +75,9 @@ Windows 10 and Windows 11 use different renderer compatibility defaults. `platfo
 
 Product-internal Windows plumbing uses built-in `powershell.exe` where required, without requiring PowerShell 7. Managed process containment uses the protected native service rather than a PowerShell launcher. Runtime child launches use `windowsHide: true`. Durable shell has a default 16-job budget shared through its disk index. Managed-writer reservations have a separate budget while retaining the same exclusive import fence. `ProcessManager` has a default cap of 24 active managed processes. Task-list admission counts describe held reservations, not process liveness.
 
-## Build
+## Build published 5.x from its tag
 
-From the repository root in PowerShell:
+The commands below apply to a checkout of the 5.x release tag. Run them from that checkout root in PowerShell.
 
 ```powershell
 corepack pnpm@10.15.0 install --frozen-lockfile
@@ -43,9 +90,9 @@ The package script rebuilds the workspace, prepares the first-party Windows cont
 
 For Windows x64 Native Pin compilation, `pin/build.mjs` uses installed LLVM `clang-cl.exe` with `lld-link.exe` when both are present under `C:/Program Files/LLVM/bin`; otherwise it retains the MSVC compiler fallback. Because a newer MSVC STL can reject an older installed clang-cl with `STL1000`, the generated batch tries the LLVM compiler and falls back to `cl.exe` in the same `vcvars64` environment when that attempt fails; a genuine source error still fails both attempts. Both paths keep `/Brepro` and the pinned Node N-API headers, and the produced addon and helper are always SHA-256 bound in `manifest.json` and the generated TypeScript integrity constants. This is a build-tool choice, not an exception to native Job Object zero-active-process proof: MSVC 14.51 can leave a `vctip.exe` telemetry process active after linking even with `VSCMD_SKIP_SENDTELEMETRY=1`, so a `timed_out` native wrapper is not a passing build gate. On 2026-10-22, the LLVM path reproducibly produced Pin SHA-256 `2bce3428ad0e69b4fd28ff7c827ee45296f4ac7d5b520a7cc17ecb7da0d39e5c` in two builds; a separate process loaded its Node N-API export, and the scoped native wrapper completed with exit code zero. Hosted CI and official release evidence must still be established independently.
 
-## Current electron-builder contract
+## Published 5.x electron-builder contract
 
-`apps/desktop/electron-builder.yml` is the source of truth. The current v5.9.7 packaging contract is:
+`apps/desktop/electron-builder.yml` defines the Electron packaging contract.
 
 - `asar: true`.
 - Windows x64 targets: NSIS installer + portable executable.
@@ -71,8 +118,7 @@ For Windows x64 Native Pin compilation, `pin/build.mjs` uses installed LLVM `cla
 - `resources/native-containment/` carries the trusted runtime bundle `process-runtime.mjs`; Windows additionally packages the self-contained `lnwjud-containment.exe`, hash-pinned `lnwjud-containment-pin.node`, and schema-versioned `manifest.json`. The desktop package runs `prepare-containment-runtime.mjs` before compiling the app so these hashes are embedded in the host bundle and verified again against packaged files.
 - The generated `lnwjud-mcp-stdio.cmd` has one canonical packaged copy beside `lnwjud.exe` for local stdio use. POSIX packages use the matching executable shell launcher. The package also includes the hash-bound native Windows secret migrator for one-time legacy data migration; no PowerShell secret runtime is shipped.
 - Pinned ripgrep is shipped under `resources/runtime-tools/ripgrep`; both Desktop and the stdio launcher resolve this private `rg.exe` before any system PATH copy.
-- The six pinned Ponytail skills are sourced from upstream stable `v5.3.2` (tag commit `16352ac229eb08a9598dcae48fe9f2b342567d86`); each skill ships an MIT `LICENSE` and `SOURCE.md` and must pass the exact packaged-binary inventory and provenance checks in [Ponytail integration](../PONYTAIL.md). Older static source checks do not prove a newly installed helper or package works.
-- The repository's `lnwjud-scheduled-continuation` skill plus the six pinned Ponytail skills (`ponytail`, `ponytail-review`, `ponytail-audit`, `ponytail-debt`, `ponytail-gain`, `ponytail-help`) are shipped as sibling directories under `resources/agent-skills` in both Setup/NSIS and Portable. Their source-qualified bundled identities remain distinct from same-name machine-global or active-workspace Cursor, Claude, Agents, Codex, Codex-plugin, GitHub workspace, or configured skill roots; Native Ponytail activation accepts only the exact bundled primary/review identities.
+- The published Setup and Portable packages carry `lnwjud-scheduled-continuation` under `resources/agent-skills`. `skills_list` and `skills_read` identify bundled, machine-global, and workspace skills by source.
 - The launcher never falls back to a system Node runtime; a missing packaged Electron executable fails closed.
 - Generated stdio runtime files are ignored by Git and must be regenerated from source for each build/release.
 
@@ -94,9 +140,11 @@ The WinRT OCR helper (`native/windows-ocr`) needs a signed sparse package for pa
 
 The `makeappx.exe`/`signtool.exe` steps need the Windows SDK. No certificate or private key belongs in this repository.
 
-## Expected Windows outputs
+## Published 5.x output layout
 
-For v5.9.7:
+The Electron packaging workflow uses the source version for its reference builds.
+
+For v6.0.0:
 
 ```text
 apps/desktop/dist/installers/lnwjud-Setup-5.9.7.exe
@@ -117,7 +165,7 @@ lnwjud-Portable-<version>.exe
 
 The NSIS installer produces its blockmap plus `latest.yml`. Portable has its own `portable.yml`. These files preserve package-specific update metadata; they do not prove that installation, restart, health checks, or rollback work end to end.
 
-## Clean-machine smoke
+## Published 5.x clean-machine smoke
 
 Use a clean Windows 10/11 x64 account or VM with no repository checkout:
 
@@ -128,7 +176,7 @@ Use a clean Windows 10/11 x64 account or VM with no repository checkout:
 5. Confirm the loopback MCP endpoint auto-starts and the displayed endpoint is usable by a local MCP client.
 6. Run Doctor and confirm SQLite/platform dependency checks are reported truthfully.
 7. If stdio/Secure Tunnel is part of the smoke test, verify `lnwjud-mcp-stdio.cmd` works on the clean machine **without** installing system Node.js.
-8. Call `skills_list` and confirm it includes bundled `lnwjud-scheduled-continuation` plus all six sibling Ponytail skills, a test machine-global skill, and a test active-workspace skill; call `skills_read` with each source-qualified ID. With Ponytail FULL enabled, also verify code mutation is blocked before exact bundled primary load, succeeds after `bundled:agent-skills/ponytail` loads even when matching returns no result, and rejects a same-name workspace skill as activation evidence. Verify the same contract through Desktop HTTP MCP and the packaged stdio launcher.
+8. Call `skills_list` and check that the bundled `lnwjud-scheduled-continuation` and the fixture's machine-global and workspace skills each have a source-qualified ID. Read each skill by that ID through Desktop MCP and packaged STDIO.
 9. Close the app, uninstall it from Windows Settings, and confirm the application binaries are removed while user data remains according to `deleteAppDataOnUninstall: false`.
 10. Launch `lnwjud-Portable-*.exe` without installing it and repeat dashboard/workspace/Doctor/tunnel/skill smoke checks.
 11. Confirm no visible CMD/PowerShell window flashes during normal internal operations. Short-lived hidden `conhost.exe` processes are acceptable; sustained high CPU is not.

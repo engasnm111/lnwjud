@@ -131,6 +131,8 @@ internal static class NativeTests
                 case "unknown-cancel-collision-test": TestUnknownCancelCollision(); return 0;
                 case "job-collision-release-test": TestJobCollisionRelease(); return 0;
                 case "terminal-release-recovery-test": TestTerminalReleaseRecovery(); return 0;
+                case "attempt-history-capacity-test": AttemptHistoryCapacityTests.Run(); return 0;
+                case "attempt-history-rpc-test": AttemptHistoryCapacityTests.RunRpcAsync().GetAwaiter().GetResult(); return 0;
                 case "post-reboot-recovery-test": TestPostRebootRecovery(); TestManagedWriterRegistration(); return 0;
                 case "rpc-absent-child":
                     WindowsContainmentServiceClient.ServiceNameForAbsenceTest = "lnwjud-absent-" + Guid.NewGuid().ToString("N");
@@ -354,6 +356,7 @@ internal static class NativeTests
             Console.WriteLine("PASS crash recovery keeps unknown reservations and persists terminal release");
             TestPostRebootRecovery();
             TestManagedWriterRegistration();
+            AttemptHistoryCapacityTests.Run();
             Console.WriteLine("PASS post-reboot recovery requires new boot, absent Job, exact owner, and retains import holds");
             TestServiceRestartAndJobReconciliation();
             Console.WriteLine("PASS service restart reconciles dead jobs, preserves live descendants, and cancels cleanly");
@@ -701,6 +704,11 @@ internal static class NativeTests
         ExpectFailure<IOException>(() => WindowsContainmentServiceInstaller.ValidateImagePath(outside, programFiles), "SERVICE_INSTALL_ROOT_UNPROTECTED");
         var wrongLayout = Path.Combine(installRoot, "resources", "other", "lnwjud-containment.exe");
         ExpectFailure<IOException>(() => WindowsContainmentServiceInstaller.ValidateImagePath(wrongLayout, programFiles), "SERVICE_INSTALL_LAYOUT_INVALID");
+        var versioned = Path.Combine(installRoot, "resources", "native-containment-v6-123456789abc", "lnwjud-containment.exe");
+        if (WindowsContainmentServiceInstaller.ValidateImagePath(versioned, programFiles) != installRoot)
+            throw new Exception("The versioned service must use the same protected install root");
+        var invalidVersioned = Path.Combine(installRoot, "resources", "native-containment-v6-unowned", "lnwjud-containment.exe");
+        ExpectFailure<IOException>(() => WindowsContainmentServiceInstaller.ValidateImagePath(invalidVersioned, programFiles), "SERVICE_INSTALL_LAYOUT_INVALID");
     }
 
     private static void TestServiceAttemptLedger()

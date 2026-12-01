@@ -13,6 +13,7 @@ import { parseDelimitedList } from '@lnwjud/shared/text-list';
 import { createTranslator } from '../../i18n/index.js';
 import { SettingsCardHeading, StatusMessage, EmptyState , ActionButton, FormInput, FormTextarea } from '../ui/UiPrimitives.js';
 import { SettingsSelect as FormSelect } from '../ui/SettingsSelect.js';
+import { confirmAction } from '../../confirm-action.js';
 import { SettingSwitch } from './SettingSwitch.js';
 
 export type UserConfigSection = 'general' | 'security' | 'engineering' | 'tools' | 'mcp' | 'tunnel';
@@ -158,9 +159,9 @@ export function UserConfigPanel({ locale, hostPlatform, hostArch, permissionProf
     setError(null);
   }
 
-  function changeFullBypass(target: 'desktop' | 'stdio', enabled: boolean): void {
+  async function changeFullBypass(target: 'desktop' | 'stdio', enabled: boolean): Promise<void> {
     if (enabled) {
-      const confirmed = window.confirm(t('userConfig.fullBypassConfirm'));
+      const confirmed = await confirmAction(t('userConfig.fullBypassConfirm'), locale);
       if (!confirmed) return;
     }
     patch(target === 'desktop' ? { desktopFullBypassAll: enabled } : { stdioFullBypassAll: enabled });
@@ -280,7 +281,7 @@ export function UserConfigPanel({ locale, hostPlatform, hostArch, permissionProf
                   checked={draft.desktopFullBypassAll}
                   label={t('userConfig.desktopBypassLabel')}
                   description={t('userConfig.desktopBypassDesc')}
-                  onChange={(value) => changeFullBypass('desktop', value)}
+                  onChange={(value) => { void changeFullBypass('desktop', value); }}
                 />
               </div>
             ) : <p className="hint">{t('userConfig.desktopBypassNeedFull')}</p>}
@@ -291,7 +292,7 @@ export function UserConfigPanel({ locale, hostPlatform, hostArch, permissionProf
                   checked={draft.stdioFullBypassAll}
                   label={t('userConfig.stdioBypassLabel')}
                   description={t('userConfig.stdioBypassDesc')}
-                  onChange={(value) => changeFullBypass('stdio', value)}
+                  onChange={(value) => { void changeFullBypass('stdio', value); }}
                 />
               </div>
             ) : <p className="hint">{t('userConfig.stdioBypassNeedFull')}</p>}

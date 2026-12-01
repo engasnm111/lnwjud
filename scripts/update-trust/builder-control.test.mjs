@@ -44,6 +44,20 @@ test('Windows PowerShell child hashes a fixture with the builder module path', {
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('Windows builder normalizes copied case-insensitive environment without stale aliases', () => {
+  const root = 'C:\\Windows';
+  const source = { SYSTEMROOT: root, PSMODULEPATH: 'stale', github_workspace: 'old', PATH: 'unchanged' };
+  const child = windowsPowerShell51Environment(source, 'workspace');
+  assert.equal(child.SystemRoot, root);
+  assert.equal(child.PSModulePath, path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules'));
+  assert.equal(child.GITHUB_WORKSPACE, 'workspace');
+  assert.equal(child.PATH, 'unchanged');
+  assert.equal(Object.hasOwn(child, 'PSMODULEPATH'), false);
+  assert.equal(Object.hasOwn(child, 'github_workspace'), false);
+  assert.equal(source.PSMODULEPATH, 'stale');
+  assert.throws(() => windowsPowerShell51Environment({ ...source, SystemRoot: 'D:\\Other' }, 'workspace'));
+});
+
 const runMetadata = () => ({ id: 123, run_attempt: 2, event: 'push', head_sha: 'a'.repeat(40), head_branch: 'main', status: 'in_progress',
   path: '.github/workflows/ci.yml', repository: { full_name: 'engasnm111/lnwjud' },
   referenced_workflows: [{ path: `engasnm111/lnwjud/.github/workflows/update-package-builder.yml@${'b'.repeat(40)}`, ref: 'refs/heads/main', sha: 'b'.repeat(40) }] });

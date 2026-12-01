@@ -91,7 +91,7 @@ test('desktop serves the real MCP client development workflow', async () => {
       'shell', 'dom_cdp', 'computer_use', 'accessibility', 'input_event', 'vision', 'vision_annotated_capture', 'ui_target_action', 'window', 'health',
       'system_info', 'notification', 'file_dialog', 'clipboard', 'web_fetch',
       'audio', 'screen_record', 'office', 'scheduler', 'wsl_exec', 'wsl_fs',
-      'skills_list', 'skills_read', 'ponytail_session', 'mcp_list', 'mcp_describe', 'mcp_call',
+      'skills_list', 'skills_read', 'mcp_list', 'mcp_describe', 'mcp_call',
       'workspace_context', 'workspace_context_continue', 'workspace_full_scan', 'workspace_full_scan_continue',
       'workspace_snapshot', 'search_all', 'read_many_files', 'read_file_page', 'read_file_page_continue',
       'workspace_index', 'workspace_index_status', 'workspace_index_watch', 'workspace_index_stop',
@@ -105,7 +105,7 @@ test('desktop serves the real MCP client development workflow', async () => {
     ];
     const advertisedTools = tools.tools.map((tool) => tool.name);
     const advertisedUpgradeTools = UPGRADE_TOOL_CATALOG
-      .filter((entry) => !isCodexDelegationTool(entry.name) && isAdvertisedDeliveryState(entry.deliveryState) && (!entry.name.startsWith('ecc_') || entry.name === 'ecc_status'))
+      .filter((entry) => !isCodexDelegationTool(entry.name) && isAdvertisedDeliveryState(entry.deliveryState) && !entry.name.startsWith('ecc_'))
       .map((entry) => entry.name);
     expect(advertisedTools).toEqual([
       ...expectedCoreTools,

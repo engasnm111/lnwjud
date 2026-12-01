@@ -1,0 +1,195 @@
+name: Native Rust Candidate
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/native-rust-candidate.yml'
+      - 'native/**'
+      - 'apps/desktop/**'
+      - 'packages/ipc-contracts/**'
+      - 'packages/shared/**'
+      - 'scripts/verify-native-*'
+      - 'scripts/build-windows-containment-helper.ps1'
+      - 'docs/architecture/TOOL_CONTRACT.md'
+      - 'config/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/native-rust-candidate.yml'
+      - 'native/**'
+      - 'apps/desktop/**'
+      - 'packages/ipc-contracts/**'
+      - 'packages/shared/**'
+      - 'scripts/verify-native-*'
+      - 'scripts/build-windows-containment-helper.ps1'
+      - 'docs/architecture/TOOL_CONTRACT.md'
+      - 'config/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-rust-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Native Rust Candidate (${{ matrix.platform }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            platform: win32
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            platform: darwin
+            arch: arm64
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            platform: darwin
+            arch: x64
+            target: x86_64-apple-darwin
+          - os: ubuntu-24.04
+            platform: linux
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.local-artifacts/native-ci-target
+      CARGO_BUILD_JOBS: '2'
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      LNWJUD_RUST_TARGET: ${{ matrix.target }}
+      LNWJUD_CANDIDATE_EVIDENCE: .local-artifacts/native-ci-evidence
+
+    steps:
+      - name: Check out the candidate commit and legacy fixture tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: '10.15.0'
+          run_install: false
+
+      - name: Install Linux Tauri prerequisites
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 ripgrep
+          printf '%s\n' 'CFLAGS=-DSHA1DC_FORCE_ALIGNED_ACCESS' >> "$GITHUB_ENV"
+
+      - name: Set up the Windows containment compiler
+        if: runner.os == 'Windows'
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $channel = [regex]::Match((Get-Content -LiteralPath native/runtime/rust-toolchain.toml -Raw), '(?m)^channel = "([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+          if (-not $channel) { throw 'The Rust toolchain version is missing.' }
+          rustup toolchain install $channel --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $compiler = rustc "+$channel" -vV
+          if ($compiler -notcontains "host: $env:LNWJUD_RUST_TARGET") { throw 'This runner does not match the native target.' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel"
+
+      - name: Build the native renderer
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter '@lnwjud/ipc-contracts...' --filter '@lnwjud/shared...' build
+          pnpm --filter @lnwjud/desktop build:renderer:native
+
+      - name: Build and pin the Windows containment payload
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $containment = Join-Path $PWD '.local-artifacts/native-ci-containment'
+          & scripts/build-windows-containment-helper.ps1 -OutputDirectory $containment
+          $helper = Get-Item -LiteralPath (Join-Path $containment 'lnwjud-containment.exe')
+          $helperSha = (Get-FileHash -LiteralPath $helper.FullName).Hash.ToLowerInvariant()
+          $pinSha = (Get-FileHash -LiteralPath (Join-Path $containment 'lnwjud-containment-pin.node')).Hash.ToLowerInvariant()
+          $manifestSha = (Get-FileHash -LiteralPath (Join-Path $containment 'manifest.json')).Hash.ToLowerInvariant()
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @(
+            "LNWJUD_CONTAINMENT_HELPER_SHA256=$helperSha",
+            "LNWJUD_CONTAINMENT_HELPER_BYTES=$($helper.Length)",
+            "LNWJUD_CONTAINMENT_PIN_SHA256=$pinSha",
+            "LNWJUD_CONTAINMENT_MANIFEST_SHA256=$manifestSha",
+            "LNWJUD_CI_CONTAINMENT=$containment"
+          )
+
+      - name: Build and test the Rust apps
+        shell: bash
+        run: |
+          cargo test --locked --release --manifest-path native/runtime/Cargo.toml
+          cargo test --locked --release --manifest-path native/desktop/Cargo.toml
+          cargo build --locked --release --manifest-path native/runtime/Cargo.toml --bin lnwjud-runtime
+          cargo build --locked --release --manifest-path native/desktop/Cargo.toml --bin lnwjud
+
+      - name: Check Windows containment binding
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $runtime = Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud-runtime.exe'
+          & $runtime --verify-windows-containment $env:LNWJUD_CI_CONTAINMENT
+
+      - name: Verify native MCP and legacy profile migration
+        shell: bash
+        run: |
+          runtime="$CARGO_TARGET_DIR/release/lnwjud-runtime"
+          if [[ "$RUNNER_OS" == Windows ]]; then runtime="$runtime.exe"; fi
+          node scripts/verify-native-mcp.mjs "$runtime"
+          node scripts/verify-native-dev-tools.mjs "$runtime"
+          node scripts/verify-native-legacy-profiles.mjs "$runtime" v5.0.0 v5.9.0 v5.9.7
+          pnpm exec vitest run tests/packaging/native-desktop-package.test.ts
+
+      - name: Verify the original React renderer launches
+        shell: bash
+        run: |
+          desktop="$CARGO_TARGET_DIR/release/lnwjud"
+          runtime="$CARGO_TARGET_DIR/release/lnwjud-runtime"
+          if [[ "$RUNNER_OS" == Windows ]]; then desktop="$desktop.exe"; runtime="$runtime.exe"; fi
+          mkdir -p "$LNWJUD_CANDIDATE_EVIDENCE"
+          command=(node scripts/verify-native-desktop-candidate.mjs
+            --desktop "$desktop" --runtime "$runtime"
+            --output "$LNWJUD_CANDIDATE_EVIDENCE/candidate.json")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            dbus-run-session -- xvfb-run -a "${command[@]}"
+          else
+            "${command[@]}"
+          fi
+
+      - name: Upload candidate verification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-rust-candidate-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
+          path: .local-artifacts/native-ci-evidence/candidate.json
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7

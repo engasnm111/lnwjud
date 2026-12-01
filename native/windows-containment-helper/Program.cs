@@ -50,7 +50,9 @@ internal static class Program
 #if !NATIVE_CONTAINMENT_TESTS
             if (args.Length == 1 && args[0] == "service") { WindowsContainmentService.Run(); return 0; }
             if (args.Length == 1 && args[0] == "service-install") { WindowsContainmentServiceInstaller.Install(); return 0; }
+            if (args.Length == 1 && args[0] == "service-install-v6") { WindowsContainmentServiceInstaller.Install(allowOwnedPredecessor: true); return 0; }
             if (args.Length == 1 && args[0] == "service-uninstall") { WindowsContainmentServiceInstaller.Uninstall(); return 0; }
+            if (args.Length == 1 && args[0] == "service-uninstall-v6") { WindowsContainmentServiceInstaller.Uninstall(requireOwnedIdleService: true); return 0; }
 #endif
 #if NATIVE_CONTAINMENT_TESTS
             if (args.Length != 1 || args[0] != "run-v2") throw new IOException("HELPER_COMMAND_INVALID");

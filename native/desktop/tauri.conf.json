@@ -1,0 +1,40 @@
+{
+  "productName": "lnwjud",
+  "identifier": "com.lnwjud.desktop",
+  "build": {
+    "frontendDist": "../../apps/desktop/dist/native-desktop"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'",
+      "capabilities": [
+        {
+          "identifier": "desktop",
+          "description": "Packaged desktop renderer and window state subscription",
+          "local": true,
+          "webviews": ["main"],
+          "permissions": [
+            "allow-desktop-request",
+            "core:event:allow-listen",
+            "core:event:allow-unlisten"
+          ]
+        },
+        {
+          "identifier": "log-viewer",
+          "description": "Packaged standalone log viewer",
+          "local": true,
+          "webviews": ["log-viewer"],
+          "permissions": ["allow-desktop-request"]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../../apps/desktop/build/icon.ico",
+      "../../apps/desktop/build/icon.png"
+    ]
+  }
+}

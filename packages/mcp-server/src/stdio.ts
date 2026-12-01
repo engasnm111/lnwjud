@@ -1,4 +1,5 @@
 import { serveStdio, StdioServerTransport, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
+import type { Readable } from 'node:stream';
 import { createMcpServer, type McpServerOptions } from './server.js';
 import { createMcpContinuationState } from './tool-registry.js';
 import { ModernTasksProtocol } from './modern-tasks-protocol.js';
@@ -10,6 +11,7 @@ import { PonytailActivationLedger } from './ponytail-runtime.js';
 import { createStdioRequestScope } from './request-scope.js';
 
 export interface McpStdioOptions extends McpServerOptions {
+  readonly input?: Readable;
   readonly onError?: (error: Error) => void;
 }
 
@@ -33,7 +35,7 @@ export function startMcpStdio(options: McpStdioOptions): StdioServerHandle {
   const continuationState = options.continuationState ?? createMcpContinuationState();
   const requestScope = options.requestScope ?? createStdioRequestScope();
   const modernTasks = new ModernTasksProtocol(options.services, { actor: options.actor });
-  const transport = createModernTasksTransport(new StdioServerTransport(), modernTasks);
+  const transport = createModernTasksTransport(new StdioServerTransport(options.input), modernTasks);
   return serveStdio(
     () => createMcpServer({ ...options, runBudgetGuard, incrementalVerifier, setOfMarksStore, ponytailActivationLedger, continuationState, legacyTasksProtocol: false, requestScope }),
     { legacy: 'reject', onerror: options.onError ?? writeStdioDiagnostic, transport },

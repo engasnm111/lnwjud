@@ -83,7 +83,7 @@ A good pull request should include:
 - Screenshots for meaningful desktop UI changes.
 - Migration or rollback notes when storage/schema behavior changes.
 
-The 5.9.0 native-process and Engineering-contract migration is documented in
-[the migration guide](docs/development/V5_9_MIGRATION.md).
+See the [5.9.0 native-process and Engineering-contract remediation plan](docs/codebase/2026-10-18-v5.9.0-issues-213-214-remediation-plan.md)
+and the [6.0.0 Rust rewrite plan](docs/codebase/2026-11-30-v6.0.0-rust-rewrite-plan.md) for historical and current migration context.
 
 By contributing, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

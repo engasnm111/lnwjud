@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="th">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>จับคู่ lnwjud Watcher</title>
+<style>
+  body { background:#141316; color:#f5eee0; font:16px system-ui,sans-serif; margin:0; padding:2rem 1.25rem; }
+  main { margin:0 auto; max-width:38rem; } h1 { font-size:1.6rem; }
+  label { display:block; color:#e8bc50; margin:1.5rem 0 .4rem; }
+  div { display:flex; gap:.6rem; } input { min-width:0; flex:1; }
+  input,button { padding:.7rem; border:1px solid #65543c; border-radius:.4rem; background:#262226; color:inherit; }
+  button { cursor:pointer; } button:focus-visible,input:focus-visible { outline:2px solid #e8bc50; }
+</style>
+<main>
+  <h1>จับคู่ lnwjud Watcher</h1>
+  <p>กรอก Endpoint และ Session token ใน Settings ของ Watcher</p>
+  <label for="endpoint">Endpoint</label>
+  <div><input id="endpoint" readonly value="{{ENDPOINT}}"><button data-copy="endpoint">คัดลอก</button></div>
+  <label for="token">Session token</label>
+  <div><input id="token" type="password" readonly value="{{TOKEN}}"><button data-copy="token">คัดลอก</button></div>
+  <p id="feedback" role="status"></p>
+</main>
+<script nonce="{{NONCE}}">
+  document.querySelectorAll("[data-copy]").forEach(button => {
+    button.addEventListener("click", async () => {
+      const field = document.getElementById(button.dataset.copy);
+      const feedback = document.getElementById("feedback");
+      try {
+        await navigator.clipboard.writeText(field.value);
+        feedback.textContent = "คัดลอกแล้ว";
+      } catch {
+        field.focus();
+        field.select();
+        feedback.textContent = "กด Ctrl+C หรือ Command+C เพื่อคัดลอก";
+      }
+    });
+  });
+</script>
+</html>

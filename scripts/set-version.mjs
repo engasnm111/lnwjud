@@ -33,6 +33,31 @@ function isMissingPath(error) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
 
+async function syncNativeCrateVersion(directory, name, version, localDependencies = []) {
+  const native = path.join(rootDir, 'native', directory);
+  const manifest = path.join(native, 'Cargo.toml');
+  const lockfile = path.join(native, 'Cargo.lock');
+  const [toml, lock] = await Promise.all([readFile(manifest, 'utf8'), readFile(lockfile, 'utf8')]);
+  const manifestPattern = new RegExp(`(\\[package\\]\\r?\\nname = "${name}"\\r?\\nversion = ")[^"]+("\\r?\\n)`);
+  if (!manifestPattern.test(toml)) {
+    throw new Error(`The ${name} version could not be located in Cargo.toml and Cargo.lock`);
+  }
+  const update = (_match, prefix, suffix) => `${prefix}${version}${suffix}`;
+  let updatedLock = lock;
+  for (const packageName of [name, ...localDependencies]) {
+    const lockPattern = new RegExp(`(\\[\\[package\\]\\]\\r?\\nname = "${packageName}"\\r?\\nversion = ")[^"]+("\\r?\\n)`);
+    if (!lockPattern.test(updatedLock)) {
+      throw new Error(`The ${packageName} version could not be located in ${directory}/Cargo.lock`);
+    }
+    updatedLock = updatedLock.replace(lockPattern, update);
+  }
+  await Promise.all([
+    writeFile(manifest, toml.replace(manifestPattern, update), 'utf8'),
+    writeFile(lockfile, updatedLock, 'utf8'),
+  ]);
+  console.log(`Updated native/${directory}/Cargo.toml and Cargo.lock -> v${version}`);
+}
+
 async function syncAllVersions() {
   const rootPkgPath = path.join(rootDir, 'package.json');
   const rootPkg = JSON.parse(await readFile(rootPkgPath, 'utf8'));
@@ -40,6 +65,12 @@ async function syncAllVersions() {
   const name = rootPkg.name || 'lnwjud';
 
   console.log(`Synchronizing single source of truth for name "${name}" and version "${version}"...`);
+
+  await Promise.all([
+    syncNativeCrateVersion('runtime', 'lnwjud-runtime', version),
+    syncNativeCrateVersion('desktop-preview', 'lnwjud-desktop-preview', version),
+    syncNativeCrateVersion('desktop', 'lnwjud-desktop', version, ['lnwjud-runtime']),
+  ]);
 
   // 1. Root package.json
   await updatePackageJson(rootPkgPath, version);
@@ -118,7 +149,6 @@ async function syncAllVersions() {
       .replace(/v[0-9.]+ keeps that fix while/g, `v${version} keeps that fix while`)
       .replace(/The v[0-9.]+ release target and runtime contract/g, 'The v' + version + ' release target and runtime contract')
       .replace(/current source\/release candidate is `v[0-9.]+`/g, 'current version is `v' + version + '`')
-      .replace(/current v[0-9.]+ source line/g, `current v${version} source line`)
       .replace(/apps\/desktop\/dist\/installers\/lnwjud-Setup-[0-9.]+\.exe/g, `apps/desktop/dist/installers/lnwjud-Setup-${version}.exe`)
       .replace(/apps\/desktop\/dist\/installers\/lnwjud-Portable-[0-9.]+\.exe/g, `apps/desktop/dist/installers/lnwjud-Portable-${version}.exe`)
       .replace(/current v[0-9.]+ `ToolRegistry`/g, 'current v' + version + ' `ToolRegistry`');
@@ -138,23 +168,20 @@ async function syncAllVersions() {
       .replace(/(\*\*Current (?:version|release candidate):\*\*[^\r\n]*Windows installer `lnwjud-Setup-)[0-9.]+(\.exe`)/g, (_match, prefix, suffix) => prefix + version + suffix)
       .replace(/(portable executable `lnwjud-Portable-)[0-9.]+(\.exe`)/g, (_match, prefix, suffix) => prefix + version + suffix)],
     ['docs/development/PACKAGING_WINDOWS.md', (content) => content
-      .replace(/For v[0-9.]+:/g, `For v${version}:`)
       .replace(/current v[0-9.]+ packaging contract/g, `current v${version} packaging contract`)
-      .replace(/lnwjud-Setup-[0-9.]+\.exe/g, `lnwjud-Setup-${version}.exe`)
-      .replace(/lnwjud-Portable-[0-9.]+\.exe/g, `lnwjud-Portable-${version}.exe`)],
-    ['docs/INSTALL_MACOS.md', (content) => content.replace(/This guide covers the v[0-9.]+ native macOS release target/g, `This guide covers the v${version} native macOS release target`)],
+      .replace(/(apps\/desktop\/dist\/installers\/lnwjud-Setup-)[0-9.]+(\.exe)/g, (_match, prefix, suffix) => prefix + version + suffix)],
+    ['docs/INSTALL_MACOS.md', (content) => content.replace(/v[0-9.]+ native macOS release target/g, `v${version} native macOS release target`)],
     ['docs/USAGE_TH.md', (content) => content
       .replace(/^# คู่มือใช้งาน lnwjud v[0-9.]+ \(ภาษาไทย\)/m, `# คู่มือใช้งาน lnwjud v${version} (ภาษาไทย)`)
-      .replace(/^คู่มือนี้อัปเดตตาม (?:source|public release)[^\r\n]*$/m, `คู่มือนี้อัปเดตตาม source ` + '`v' + version + '`; public release `v' + publishedVersion + '` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v' + publishedVersion + ')')
+      .replace(/^คู่มือนี้อัปเดตตาม (?:source|public release)[^\r\n]*$/m, `คู่มือนี้อัปเดตตาม source \`v${version}\` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release \`v${publishedVersion}\` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v${publishedVersion})`)
       .replace(/lnwjud-Setup-[0-9.]+\.exe/g, `lnwjud-Setup-${publishedVersion}.exe`)
       .replace(/lnwjud-Portable-[0-9.]+\.exe/g, `lnwjud-Portable-${publishedVersion}.exe`)
       .replace(/apps\/desktop\/dist\/installers\/lnwjud-Setup-[0-9.]+\.exe/g, `apps/desktop/dist/installers/lnwjud-Setup-${version}.exe`)
       .replace(/apps\/desktop\/dist\/installers\/lnwjud-Portable-[0-9.]+\.exe/g, `apps/desktop/dist/installers/lnwjud-Portable-${version}.exe`)],
-    ['docs/LNWJUD_CAPABILITIES.md', (content) => content.replace(/lnwjud v[0-9.]+/g, `lnwjud v${version}`).replace(/ความสามารถหลักใน v[0-9.]+(?= source\/runtime ปัจจุบัน คือ:| คือ:)/g, `ความสามารถหลักใน v${version}`)],
+    ['docs/LNWJUD_CAPABILITIES.md', (content) => content.replace(/(ใน source `v)[0-9.]+(` สำหรับตรวจ)/g, (_match, prefix, suffix) => prefix + version + suffix)],
     ['config/release-scope.json', (content) => content
       .replace(/"version": "[0-9.]+"/, `"version": "${version}"`)
       .replace(/No macOS v[0-9.]+ binaries\./, `No macOS v${version} binaries.`)],
-    ['docs/architecture/MULTI_WORKSPACE_CONCURRENCY.md', (content) => content.replace(/current v[0-9.]+ runtime contract/g, `current v${version} runtime contract`)],
     ['docs/architecture/TOOL_CONTRACT.md', (content) => content.replace(/snapshot synchronized for `v[0-9.]+`/g, `snapshot synchronized for ` + '`v' + version + '`')],
     ['docs/architecture/UPGRADE_ARCHITECTURE.md', (content) => content.replace(/checkpoint synchronized for `v[0-9.]+`/g, `checkpoint synchronized for ` + '`v' + version + '`')],
   ];

@@ -54,6 +54,16 @@ describe('service-owned attempt handles', () => {
     expect(await f.authority.inspect({ binding })).toEqual({ state: 'termination_unknown', binding, reason: 'SERVICE_ENDPOINT_NOT_INSTALLED' });
   });
 
+  it.each([
+    { message: 'ATTEMPT_STORE_SIZE_LIMIT', refusal: 'ATTEMPT_STORE_SIZE_LIMIT' },
+    { message: 'SERVICE_ENDPOINT_PACKAGE_MISMATCH', refusal: 'SERVICE_ENDPOINT_PACKAGE_MISMATCH' },
+    { message: 'C:\\Users\\private\\attempts.json', refusal: false },
+  ])('reports only symbolic writer registration refusals: $message', async ({ message, refusal }) => {
+    const f = fixture(async () => { throw new Error(message); });
+    expect(await f.authority.registerManagedWriter(binding)).toBe(refusal);
+    expect(f.request).toHaveBeenCalledWith({ protocol: 3, command: 'register_managed_writer', identity: binding });
+  });
+
   it('keeps a recoverable handle after ambiguous dispatch without replaying it', async () => {
     let inspected = false;
     const f = fixture(async (request) => {

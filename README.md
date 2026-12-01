@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Cross-platform local AI-agent runtime and MCP gateway</strong><br />
-  <em>299 total tool definitions for local files, Git, processes, Windows automation, WSL, browser control, durable goal continuation, Engineering Harness, native Goal automation, context capsules, indexing, observability, Office semantic automation, ECC integration, and extensibility; 287 are advertised by default and all 299 when Codex delegation plus Agent Swarm is enabled.</em>
+  <em>v6.0.0 development: Rust runtime, Tauri desktop and 76 core MCP tools. Published v5.9.7 remains available below; native functional parity is still being verified.</em>
 </p>
 
 <p align="center">
@@ -17,8 +17,8 @@
   <a href="https://github.com/engasnm111/lnwjud/releases/latest"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/engasnm111/lnwjud" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4" />
-  <img alt="Node" src="https://img.shields.io/badge/Node.js-24.x-339933" />
-  <img alt="MCP" src="https://img.shields.io/badge/MCP-299%20tools-6f42c1" />
+  <img alt="Node.js for source development" src="https://img.shields.io/badge/Node.js-24.x-339933" />
+  <img alt="Native MCP development catalog" src="https://img.shields.io/badge/MCP-76%20core%20tools-6f42c1" />
 </p>
 
 <h2 align="center">Download lnwjud</h2>
@@ -53,13 +53,13 @@
 
 ## Current published version: v5.9.7
 
-## Current source version: v5.9.7
+## Current source version: v6.0.0
 
-The development source includes the [local Goal Event API](docs/development/GOAL_EVENT_API.md) for explicitly approved workspace companions.
+The source includes a Rust runtime and a Tauri desktop that embeds the original React Agent Control Center. The native runtime advertises **76 core MCP tools**; the 289-tool TypeScript compatibility inventory reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows fixtures launched the desktop after clean installation and upgrades using the flat and slotted 5.x layouts. Migration keeps the original profile and stages a separate working profile with a verified backup. The Windows installer restores the previous registration, shortcuts, and MCP launcher on rollback. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 
-### Ponytail developer skills (v5.9.0 source)
+The Rust runtime provisions verified OpenAI and Cloudflare tunnel dependencies in **Auto** mode. **Manual** mode keeps the selected path. A staged dependency update waits for confirmation before restarting an active, owned tunnel. [Local tunnel continuity](docs/development/OPENAI_TUNNEL_LOCAL_CONTINUITY.md)
 
-The six bundled Ponytail document skills are pinned to [upstream v5.3.2](https://github.com/DietrichGebert/ponytail/releases/tag/v5.3.2), the latest stable release verified on 2026-10-21. They provide Lite/Full/Ultra coding guidance, review, audit, debt, impact and help; **there is no separate upstream hook/plugin installation**. Ponytail is OFF by default unless enabled explicitly through Global, Workspace or Current Goal settings. Coding actions remain subject to exact bundled-skill activation and normal workspace/Goal safety checks. See [Ponytail integration and package acceptance](docs/PONYTAIL.md) for pinned SHA, commands, provenance, validation and limitations.
+Production packaging requires verified coverage of the retained desktop and MCP behavior. Publication also requires the user's installed acceptance test. The installation and connection instructions below describe the published release. [Release process](docs/development/RELEASE_PROCESS.md) · [Local Goal Event API](docs/development/GOAL_EVENT_API.md)
 
 ## Install
 
@@ -75,19 +75,19 @@ Windows-only features such as WSL, Registry, Windows Sandbox, Windows OCR and Ou
 
 ### macOS 13+
 
-Download the artifact that matches the Mac architecture (`arm64` for Apple silicon or `x64` for Intel). Do not swap architectures just because both filenames contain the word “Mac”. Computers remain unusually literal about this.
+Download the artifact that matches the Mac architecture. Use `arm64` for Apple silicon or `x64` for Intel.
 
 See [Install lnwjud on macOS](docs/INSTALL_MACOS.md) for DMG/ZIP installation, permissions, MCP launcher paths, Gatekeeper/signing expectations, and troubleshooting.
 
 ### Linux
 
-Choose the release artifact that matches the Linux architecture and package type. Ubuntu 24.04 LTS x64 is the primary Linux release target; arm64 remains architecture-specific and evidence-gated.
+Choose the release artifact that matches your architecture and package type. Ubuntu 24.04 LTS has separate x64 and arm64 packages.
 
 See [Install lnwjud on Linux](docs/INSTALL_LINUX.md) for AppImage/DEB installation, Wayland/X11 behavior, secure storage, MCP, and platform limits.
 
 ### Local data vs workspace metadata
 
-Installed lnwjud keeps per-user runtime data outside your source repository: `%APPDATA%\lnwjud` on Windows, `~/Library/Application Support/lnwjud` on macOS, and `$XDG_DATA_HOME/lnwjud` (or `~/.local/share/lnwjud`) on Linux unless `LNWJUD_DATA_PATH` is explicitly set. A workspace may contain `.lnwjud/project-profile.json` for project-scoped policy such as Ponytail or Engineering Harness mode/profile; `.lnwjud/` is local metadata and is ignored by this repository.
+The published release keeps per-user runtime data outside your source repository. Default locations are `%APPDATA%\lnwjud` on Windows, `~/Library/Application Support/lnwjud` on macOS, and `$XDG_DATA_HOME/lnwjud` or `~/.local/share/lnwjud` on Linux. An explicit `LNWJUD_DATA_PATH` selects a different path. A workspace may contain `.lnwjud/project-profile.json` for project-scoped Engineering Harness settings. This repository ignores `.lnwjud/` local metadata.
 
 ### Engineering Harness (opt-in)
 
@@ -106,7 +106,9 @@ For the Thai setup and workflow guide, see [docs/USAGE_TH.md](docs/USAGE_TH.md#8
 
 ## What can lnwjud do?
 
-lnwjud exposes **299 tool definitions** through one local runtime and MCP gateway. The default advertised set is 287; all 299 are available when Codex delegation plus Agent Swarm is enabled.
+The table covers the published product. The count describes the TypeScript reference registry in this checkout. The Rust candidate tracks its runtime coverage against that reference.
+
+The published 5.x TypeScript reference exposes **289 tool definitions** through one local runtime and MCP gateway. The default advertised set is 277; all 289 are available when Codex delegation plus Agent Swarm is enabled.
 
 | Area | Examples |
 | --- | --- |
@@ -125,7 +127,7 @@ For the complete generated catalog, see [MCP Tool Catalog](docs/mcp/MCP_TOOL_CAT
 
 ## Platform compatibility
 
-lnwjud composes providers for the detected host instead of instantiating a Windows provider everywhere and hoping for the best.
+The published release selects capability providers for the detected operating system.
 
 | Feature | Windows | macOS | Linux |
 | --- | --- | --- | --- |

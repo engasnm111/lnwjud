@@ -1,5 +1,9 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export function electronExecutablePath(desktopRoot: string, platform: NodeJS.Platform = process.platform): string {
   const executable = platform === 'win32' ? ['electron.exe']
@@ -8,30 +12,53 @@ export function electronExecutablePath(desktopRoot: string, platform: NodeJS.Pla
   return path.join(desktopRoot, 'node_modules', 'electron', 'dist', ...executable);
 }
 
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (hasExited(child)) return true;
+  return new Promise<boolean>((resolve) => {
+    const settle = (exited: boolean): void => {
+      clearTimeout(timer);
+      child.removeListener('exit', onExit);
+      resolve(exited);
+    };
+    const onExit = (): void => settle(true);
+    const timer = setTimeout(() => settle(hasExited(child)), timeoutMs);
+    child.once('exit', onExit);
+    if (hasExited(child)) settle(true);
+  });
+}
+
 // POSIX launchers use detached:true so cleanup owns this process group only.
 export async function terminateProcessTree(child: ChildProcess): Promise<void> {
-  if (child.pid === undefined) return;
+  const pid = child.pid;
+  if (pid === undefined) return;
   if (process.platform === 'win32') {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    await new Promise<void>((resolve, reject) => {
-      const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true });
-      killer.once('error', reject);
-      killer.once('close', () => resolve());
-    });
-  } else {
-    try {
-      process.kill(-child.pid, 'SIGKILL');
-    } catch (error: unknown) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
+    // taskkill can fail transiently while Electron is closing. Do not discard
+    // its exit status or report cleanup success until the owned child exits.
+    const failures: string[] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (hasExited(child)) return;
+      try {
+        await execFileAsync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+          shell: false, windowsHide: true, timeout: 5_000, maxBuffer: 64 * 1024,
+        });
+      } catch (error: unknown) {
+        failures.push(error instanceof Error ? error.message : String(error));
+      }
+      if (await waitForExit(child, 2_000)) return;
+      if (attempt < 2) await delay(100);
     }
+    throw new Error(`Could not terminate owned E2E Electron process ${pid}: ${failures.join('; ') || 'taskkill returned but root exit was not observed'}`);
   }
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise<void>((resolve, reject) => {
-    const onExit = (): void => { clearTimeout(timer); resolve(); };
-    const timer = setTimeout(() => {
-      child.removeListener('exit', onExit);
-      reject(new Error('Timed out terminating E2E Electron process'));
-    }, 10_000);
-    child.once('exit', onExit);
-  });
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch (error: unknown) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
+  }
+  if (!await waitForExit(child, 10_000)) {
+    throw new Error(`Timed out terminating E2E Electron process group ${pid}`);
+  }
 }

@@ -116,8 +116,15 @@ export class SharedManagedWriterAdmission {
     if (this.platform === 'darwin' && nativeBinding !== undefined && !await this.macosNativeAuthority?.register(nativeBinding)) {
       return err(appError('CONFLICT', 'macOS native process owner could not register this attempt; no reservation was created'));
     }
-    if (windowsContained && nativeBinding !== undefined && !await this.nativeAuthority?.registerManagedWriter(nativeBinding)) {
-      return err(appError('CONFLICT', 'Windows containment service could not register this writer. Check the matching all-users installation before retrying.'));
+    if (windowsContained && nativeBinding !== undefined) {
+      const registration = await this.nativeAuthority?.registerManagedWriter(nativeBinding);
+      if (registration !== true) {
+        const diagnostic = typeof registration === 'string' ? ` (${registration})` : '';
+        const nextAction = registration === 'ATTEMPT_STORE_SIZE_LIMIT'
+          ? 'Recover unresolved containment attempts through the service to free active ledger capacity.'
+          : 'Check the matching all-users installation before retrying.';
+        return err(appError('CONFLICT', `Windows containment service could not register this writer${diagnostic}. ${nextAction}`));
+      }
     }
     const reserved = await this.index.reserve({
       taskId: id,

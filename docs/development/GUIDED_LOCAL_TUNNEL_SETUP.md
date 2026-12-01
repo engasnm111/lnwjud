@@ -1,6 +1,6 @@
 # Guided Local Tunnel Setup
 
-lnwjud includes a bilingual first-run guide for connecting ChatGPT through the official OpenAI Secure MCP Tunnel without requiring users to edit config files or run Terminal commands.
+This guide describes the bilingual Secure MCP Tunnel setup in the published 5.x app. The Rust source keeps the original React setup UI and the runtime manages verified tunnel binaries in Auto mode. [Rust tunnel behavior](OPENAI_TUNNEL_LOCAL_CONTINUITY.md#current-rust-source)
 
 ## Who sees the first-run Tips dialog
 

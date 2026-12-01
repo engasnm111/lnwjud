@@ -1,6 +1,10 @@
 # OpenAI Secure MCP Tunnel — Local-First Continuity Guide
 
-Status: **v4.11.0 design note**
+## Current Rust source
+
+The Rust runtime keeps the existing tunnel identity when it starts an eligible migrated tunnel. **Auto** resolves missing OpenAI and Cloudflare binaries by platform and architecture and verifies each download. **Manual** uses the configured path. An update can be staged while the current owned session stays active. The restart action asks for confirmation before changing the active binary. With Auto Reconnect enabled, desktop startup restores the persisted running state using the saved tunnel identity and runtime credential. An explicit Stop persists the stopped state and cancels pending retries. Eligible owned-process startup or exit failures use bounded exponential backoff; a retry limit of zero means unlimited attempts. External processes whose ownership is not established are not automatically replaced. [Native release checks](RELEASE_PROCESS.md)
+
+## Original v4.11.0 continuity design
 Goal: keep each user's lnwjud installation local while reusing the OpenAI Secure MCP Tunnel and tunnel-client they already own.
 
 ## Recommendation

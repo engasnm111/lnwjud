@@ -32,6 +32,7 @@ export function isTunnelRunning(tunnel: TunnelStatus): boolean {
 }
 
 export interface TunnelActionActivity {
+  readonly clientUpdating?: boolean;
   readonly startPending: boolean;
   readonly stopPending: boolean;
 }
@@ -50,7 +51,7 @@ export function tunnelControlAvailability(
   const runtimeMayBeActive = tunnel.state !== 'stopped' || persistentAliasMayBeActive;
 
   return {
-    startDisabled: activity.startPending
+    startDisabled: activity.clientUpdating === true || activity.startPending
       || activity.stopPending
       || tunnel.state === 'starting'
       || tunnel.state === 'running'
