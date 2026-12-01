@@ -199,6 +199,7 @@ export function createNativeDesktopApi(request: NativeDesktopRequest): { api: Ln
   let updateStatus: UpdateStatus | null = null;
   const updateListeners = new Set<(status: UpdateStatus) => void>();
   let checkPending: Promise<UpdateStatus> | null = null;
+  let installPending: Promise<{ accepted: boolean; status: UpdateStatus }> | null = null;
   let updateTimer: ReturnType<typeof setTimeout> | null = null;
   let updateScheduleGeneration = 0;
 
@@ -209,23 +210,60 @@ export function createNativeDesktopApi(request: NativeDesktopRequest): { api: Ln
   }
 
   function checkAppRelease(current: NativeDesktopSnapshot): Promise<UpdateStatus> {
+    if (installPending !== null) return installPending.then(({ status }) => status);
     if (checkPending !== null) return checkPending;
     const previous = updateStatus ?? applicationUpdateStatus(current);
     const t = createTranslator(current.locale);
-    publishUpdate({ ...previous, phase: 'checking', message: t('shell.checkUpdates') });
-    checkPending = request<string | null>('checkAppUpdate').then((version) => publishUpdate({
-      ...previous,
-      phase: version === null ? 'up-to-date' : 'available',
-      availableVersion: version,
-      lastCheckedAt: new Date().toISOString(),
-      message: version === null ? t('shell.updateCurrent', { version: current.version }) : t('shell.downloadUpdate', { version }),
-    })).catch(() => publishUpdate({
+    publishUpdate({ ...previous, phase: 'checking', canInstall: false, message: t('shell.checkUpdates') });
+    checkPending = request<string | null>('checkAppUpdate').then(async (version) => {
+      const automatic = version !== null && current.platform === 'windows'
+        && await request<boolean>('appUpdateCapability').catch(() => false);
+      return publishUpdate({
+        ...previous,
+        phase: version === null ? 'up-to-date' : 'available',
+        mode: automatic ? 'platform' : 'download',
+        availableVersion: version,
+        canInstall: automatic,
+        lastCheckedAt: new Date().toISOString(),
+        message: version === null ? t('shell.updateCurrent', { version: current.version })
+          : automatic ? t('shell.installUpdate', { version }) : t('shell.downloadUpdate', { version }),
+      });
+    }).catch(() => publishUpdate({
       ...previous,
       phase: 'error',
+      canInstall: false,
       lastCheckedAt: new Date().toISOString(),
       message: t('app.updateCheckError'),
     })).finally(() => { checkPending = null; });
     return checkPending;
+  }
+
+  function installNativeUpdate(): Promise<{ accepted: boolean; status: UpdateStatus }> {
+    if (installPending !== null) return installPending;
+    const previous = updateStatus;
+    if (previous?.mode !== 'platform' || previous.phase !== 'available' || previous.availableVersion === null) {
+      return Promise.reject(new Error('No installable native update is selected'));
+    }
+    const version = previous.availableVersion;
+    installPending = (async () => {
+      const current = await snapshot();
+      const t = createTranslator(current.locale);
+      publishUpdate({ ...previous, phase: 'downloading', canInstall: false, progressPercent: null,
+        message: t('shell.downloadUpdate', { version }) });
+      try {
+        const response = await request<{ accepted: boolean }>('installAppUpdate', { version });
+        if (!response.accepted) throw new Error('Update handoff was not accepted');
+        return { accepted: true, status: publishUpdate({
+          ...previous, phase: 'installing', canInstall: false, message: t('shell.updateInstalling', { version }),
+        }) };
+      } catch (cause: unknown) {
+        const detail = cause instanceof Error ? cause.message
+          : typeof cause === 'object' && cause !== null && 'message' in cause ? String(cause.message) : String(cause);
+        publishUpdate({ ...previous, phase: 'error', canInstall: false, message: detail });
+        throw cause;
+      }
+    })().finally(() => { installPending = null; });
+    return installPending;
   }
 
   function scheduleAppChecks(startup: boolean): void {
@@ -363,12 +401,14 @@ export function createNativeDesktopApi(request: NativeDesktopRequest): { api: Ln
       return updateStatus ??= applicationUpdateStatus(current);
     },
     checkForUpdates: async () => {
+      if (installPending !== null) return (await installPending).status;
       const previous = updateStatus;
-      if (previous?.phase === 'available' && previous.availableVersion !== null) {
-        await request('openAppRelease', { version: previous.availableVersion });
-        return previous;
+      const status = previous?.phase === 'available' ? previous : await checkAppRelease(await snapshot());
+      if (status.phase === 'available' && status.availableVersion !== null) {
+        if (status.canInstall && status.mode === 'platform') return (await installNativeUpdate()).status;
+        if (previous?.phase === 'available') await request('openAppRelease', { version: status.availableVersion });
       }
-      return checkAppRelease(await snapshot());
+      return status;
     },
     getInstallActivity: async () => nativeInstallActivity(await snapshot(), new Date().toISOString()),
     getToolCatalog: ({ locale }) => toolCatalog(locale),
@@ -439,10 +479,7 @@ export function createNativeDesktopApi(request: NativeDesktopRequest): { api: Ln
     stopRemoteMcp: () => request('stopRemoteMcp'),
     resetRemoteMcpOAuth: () => request('resetRemoteMcpOAuth'),
     factoryReset: () => request('factoryReset'),
-    installUpdate: async () => {
-      const response = await request<{ accepted: boolean }>('installUpdate');
-      return { accepted: response.accepted, status: applicationUpdateStatus(await snapshot()) };
-    },
+    installUpdate: installNativeUpdate,
     getMutationApprovalPrompt: () => request('getMutationApprovalPrompt'),
     resolveMutationApprovalPrompt: ({ approved }) => request('resolveMutationApprovalPrompt', { approved }),
     launchManagedBrowser: () => request('launchManagedBrowser'),

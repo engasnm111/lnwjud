@@ -18,6 +18,10 @@ pub struct Args {
     /// Report the executable's embedded renderer identity and exit.
     #[arg(long, exclusive = true, value_name = "ABSOLUTE_FILE")]
     pub desktop_build_info: Option<PathBuf>,
+    /// Internal worker entry point for a verified, staged Windows update.
+    #[cfg(windows)]
+    #[arg(long, hide = true, exclusive = true)]
+    pub apply_staged_app_update: bool,
     /// Create a file after the original React renderer initializes.
     #[arg(long, env = "LNWJUD_DESKTOP_READY", value_name = "ABSOLUTE_FILE")]
     pub ready_file: Option<PathBuf>,

@@ -270,6 +270,16 @@ try {
     Run-Installer $package.setup
     Require ((Get-FileHash -LiteralPath $legacyLauncher -Algorithm SHA256).Hash -eq $oldLauncher) 'Setup changed the legacy launch image.'
 
+    # Exercise the exact silent one-click argument shape on a registered
+    # installation with spaces in its path. A mismatched root must fail closed.
+    $wrongRoot = Join-Path $evidence 'unrelated install'
+    $wrong = Start-Process -FilePath $package.setup -WindowStyle Hidden -ArgumentList "/S /oneclick-update /D=$wrongRoot" -Wait -PassThru
+    Require ($wrong.ExitCode -eq 5) "Wrong one-click target returned $($wrong.ExitCode)."
+    Require (-not (Test-Path -LiteralPath $wrongRoot)) 'One-click created an unrelated installation.'
+    $silent = Start-Process -FilePath $package.setup -WindowStyle Hidden -ArgumentList "/S /oneclick-update /D=$install" -Wait -PassThru
+    Require ($silent.ExitCode -eq 0) "One-click silent Setup returned $($silent.ExitCode)."
+    Require ((Get-Content -LiteralPath (Join-Path $install 'native/setup-last.log') -Raw) -match 'Activation completed:') 'One-click activation was not logged.'
+
     # Simulate failure after a native-to-native activation has changed the registration.
     $trackedActivation = @($shortcut, $desktopShortcut, $stdioLauncher, (Join-Path $install 'uninstall-native.exe'))
     $priorHashes = @{}

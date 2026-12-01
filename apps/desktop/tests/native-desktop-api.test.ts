@@ -59,6 +59,41 @@ const snapshot: NativeDesktopSnapshot = {
 };
 
 describe('the original renderer on the Rust desktop host', () => {
+  it('installs an available Windows update on the first explicit version click and deduplicates concurrent clicks', async () => {
+    const invoke = vi.fn(async (command: string, fields?: Readonly<Record<string, unknown>>) => {
+      if (command === 'snapshot') return snapshot;
+      if (command === 'checkAppUpdate') return '6.0.1';
+      if (command === 'appUpdateCapability') return true;
+      if (command === 'installAppUpdate') {
+        expect(fields).toEqual({ version: '6.0.1' });
+        return { accepted: true };
+      }
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) =>
+      invoke(command, fields).then((value) => value as T));
+    const [first, second] = await Promise.all([api.checkForUpdates(), api.checkForUpdates()]);
+    expect(first).toMatchObject({ phase: 'installing', mode: 'platform', availableVersion: '6.0.1', canInstall: false });
+    expect(second).toEqual(first);
+    expect(invoke.mock.calls.filter(([command]) => command === 'installAppUpdate')).toHaveLength(1);
+    expect(invoke.mock.calls.some(([command]) => command === 'openAppRelease')).toBe(false);
+  });
+
+  it('keeps browser download fallback for unsupported installations', async () => {
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') return snapshot;
+      if (command === 'checkAppUpdate') return '6.0.1';
+      if (command === 'appUpdateCapability') return false;
+      if (command === 'openAppRelease') return null;
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    expect(await api.checkForUpdates()).toMatchObject({ phase: 'available', mode: 'download', canInstall: false });
+    await api.checkForUpdates();
+    expect(invoke.mock.calls.filter(([command]) => command === 'openAppRelease')).toHaveLength(1);
+    expect(invoke.mock.calls.some(([command]) => command === 'installAppUpdate')).toBe(false);
+  });
+
   it('passes through the selected workspace, saved settings and archived projects', async () => {
     const invoke = vi.fn(async () => snapshot);
     const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));

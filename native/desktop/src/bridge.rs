@@ -40,6 +40,11 @@ impl IpcError {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn is_conflict(&self) -> bool {
+        self.code == "CONFLICT"
+    }
+
     fn disconnected() -> Self {
         Self::new("UNAVAILABLE", "The desktop runtime connection closed")
     }

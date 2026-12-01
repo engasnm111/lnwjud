@@ -3,6 +3,10 @@ use std::time::Duration;
 use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
 
+#[cfg(windows)]
+#[path = "app_update_windows.rs"]
+pub mod windows;
+
 use crate::{Result, RuntimeError};
 
 const REPOSITORY: &str = "https://github.com/engasnm111/lnwjud";
@@ -14,9 +18,12 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[cfg(windows)]
+    #[serde(default)]
+    assets: Vec<windows::Asset>,
 }
 
-pub async fn latest() -> Result<Option<String>> {
+async fn fetch_latest() -> Result<Release> {
     let client = Client::builder()
         .https_only(true)
         .redirect(Policy::none())
@@ -39,7 +46,11 @@ pub async fn latest() -> Result<Option<String>> {
         }
         bytes.extend(chunk);
     }
-    let release: Release = serde_json::from_slice(&bytes).map_err(|_| RuntimeError::Unavailable)?;
+    serde_json::from_slice(&bytes).map_err(|_| RuntimeError::Unavailable)
+}
+
+pub async fn latest() -> Result<Option<String>> {
+    let release = fetch_latest().await?;
     Ok(newer_release(&release, env!("CARGO_PKG_VERSION")).map(str::to_owned))
 }
 
@@ -137,6 +148,8 @@ mod tests {
             tag_name: "v6.1.0".to_owned(),
             draft: false,
             prerelease: false,
+            #[cfg(windows)]
+            assets: Vec::new(),
         };
         assert_eq!(newer_release(&release, "6.0.0"), Some("6.1.0"));
         assert_eq!(newer_release(&release, "6.1.0"), None);

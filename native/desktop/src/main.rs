@@ -43,6 +43,8 @@ struct Desktop {
     snapshot_succeeded: AtomicBool,
     ready: OnceCell<()>,
     checking_updates: Semaphore,
+    installing_update: AtomicBool,
+    automatic_update_supported: bool,
     picking_file: Semaphore,
     log_window: Mutex<()>,
     maximized: AtomicBool,
@@ -91,6 +93,8 @@ enum ShellCommand {
     StartDrag,
     RendererReady,
     CheckAppUpdate,
+    AppUpdateCapability,
+    InstallAppUpdate(String),
     OpenAppRelease(String),
     OpenExternalSetupPage(SetupLink),
     ChooseFile(FilePicker),
@@ -113,6 +117,16 @@ impl ShellCommand {
             "windowStartDrag" => Self::StartDrag,
             "rendererReady" => Self::RendererReady,
             "checkAppUpdate" => Self::CheckAppUpdate,
+            "appUpdateCapability" => Self::AppUpdateCapability,
+            "installAppUpdate" if request.len() == 2 => {
+                let version = request
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                    .ok_or_else(invalid)?;
+                return Ok(Some(Self::InstallAppUpdate(version.to_owned())));
+            }
+            "installAppUpdate" => return Err(invalid()),
             "chooseTunnelClientPath" => Self::ChooseFile(FilePicker::TunnelClient),
             "chooseWorkflowDataFile" => Self::ChooseFile(FilePicker::WorkflowData),
             "openLogViewer" => Self::OpenLogViewer,
@@ -228,6 +242,82 @@ impl ShellCommand {
                     .await?
                     .map_or(Value::Null, Value::String));
             }
+            Self::AppUpdateCapability => {
+                return Ok(Value::Bool(desktop.automatic_update_supported));
+            }
+            Self::InstallAppUpdate(version) => {
+                #[cfg(windows)]
+                {
+                    if !desktop.automatic_update_supported {
+                        return Err(IpcError::new(
+                            "INVALID_INPUT",
+                            "Silent update requires the installed Windows desktop",
+                        ));
+                    }
+                    if desktop.installing_update.swap(true, Ordering::AcqRel) {
+                        return Err(IpcError::new(
+                            "CONFLICT",
+                            "An update is already in progress",
+                        ));
+                    }
+                    let result: IpcResult<PathBuf> = async {
+                        let staged = app_updates::windows::stage(&version).await?;
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(60);
+                        loop {
+                            match desktop
+                                .runtime
+                                .request(Map::from_iter([(
+                                    "command".into(),
+                                    Value::from("prepareAppUpdate"),
+                                )]))
+                                .await
+                            {
+                                Ok(_) => break,
+                                Err(error)
+                                    if error.is_conflict()
+                                        && std::time::Instant::now() < deadline =>
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        match staged.launch().await {
+                            Ok(marker) => Ok(marker),
+                            Err(error) => {
+                                let _ = desktop
+                                    .runtime
+                                    .request(Map::from_iter([(
+                                        "command".into(),
+                                        Value::from("cancelAppUpdate"),
+                                    )]))
+                                    .await;
+                                Err(error.into())
+                            }
+                        }
+                    }
+                    .await;
+                    match result {
+                        Ok(marker) => {
+                            quit_for_update(window.app_handle(), marker);
+                            return Ok(serde_json::json!({"accepted": true}));
+                        }
+                        Err(error) => {
+                            desktop.installing_update.store(false, Ordering::Release);
+                            return Err(error);
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = version;
+                    return Err(IpcError::new(
+                        "INVALID_INPUT",
+                        "Silent update is not supported on this platform",
+                    ));
+                }
+            }
             Self::OpenAppRelease(version) => app_updates::open_release(&version).await?,
             Self::OpenExternalSetupPage(target) => app_updates::open_setup(target).await?,
             Self::ChooseFile(picker) => {
@@ -336,7 +426,11 @@ fn renderer_may_request(label: &str, command: &str) -> bool {
     match label {
         MAIN_WINDOW => !matches!(
             command,
-            "renderLogExport" | "prepareBackupRestore" | "scheduleNativeBackupRestore"
+            "renderLogExport"
+                | "prepareBackupRestore"
+                | "scheduleNativeBackupRestore"
+                | "prepareAppUpdate"
+                | "cancelAppUpdate"
         ),
         LOG_WINDOW => matches!(
             command,
@@ -403,6 +497,23 @@ async fn open_log_viewer(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn quit(app: &AppHandle, code: i32) {
+    // During staging, normal close must not race the worker handoff.
+    if app
+        .state::<Desktop>()
+        .installing_update
+        .load(Ordering::Acquire)
+    {
+        return;
+    }
+    quit_with_marker(app, code, None);
+}
+
+#[cfg(windows)]
+fn quit_for_update(app: &AppHandle, marker: PathBuf) {
+    quit_with_marker(app, 0, Some(marker));
+}
+
+fn quit_with_marker(app: &AppHandle, code: i32, marker: Option<PathBuf>) {
     let Some(task) = app.state::<Desktop>().runtime.begin_shutdown() else {
         return;
     };
@@ -419,6 +530,17 @@ fn quit(app: &AppHandle, code: i32) {
                 1
             }
         };
+        let code = if code == 0
+            && let Some(marker) = marker
+        {
+            if cli::write_new(&marker, b"ready").is_err() {
+                1
+            } else {
+                0
+            }
+        } else {
+            code
+        };
         app.state::<Desktop>()
             .cleaned_up
             .store(true, Ordering::Release);
@@ -429,6 +551,24 @@ fn quit(app: &AppHandle, code: i32) {
 fn run() -> Result<ExitCode, Box<dyn Error>> {
     let args = Args::parse();
     args.validate_paths()?;
+    #[cfg(windows)]
+    if args.apply_staged_app_update {
+        let result = async_runtime::block_on(app_updates::windows::apply_staged());
+        if let Err(error) = result {
+            rfd::MessageDialog::new()
+                .set_title("lnwjud update")
+                .set_description(error.to_string())
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            return Ok(ExitCode::FAILURE);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    #[cfg(windows)]
+    let automatic_update_supported =
+        args.profile.isolated_root().is_none() && app_updates::windows::supported();
+    #[cfg(not(windows))]
+    let automatic_update_supported = false;
     let mut context: Context<Wry> = tauri::generate_context!();
     if let Some(path) = &args.desktop_build_info {
         cli::write_build_info(&context, path)?;
@@ -464,6 +604,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 snapshot_succeeded: AtomicBool::new(false),
                 ready: OnceCell::new(),
                 checking_updates: Semaphore::new(1),
+                installing_update: AtomicBool::new(false),
+                automatic_update_supported,
                 picking_file: Semaphore::new(1),
                 log_window: Mutex::new(()),
                 maximized: AtomicBool::new(false),
@@ -646,6 +788,29 @@ mod tests {
             ));
             request.insert("userConfirmed".to_owned(), Value::Bool(true));
             assert!(ShellCommand::from_request(command, &request).is_err());
+        }
+    }
+
+    #[test]
+    fn one_click_update_accepts_only_a_version_from_the_main_window() {
+        assert!(renderer_may_request(MAIN_WINDOW, "installAppUpdate"));
+        assert!(!renderer_may_request(LOG_WINDOW, "installAppUpdate"));
+        assert!(!renderer_may_request(MAIN_WINDOW, "prepareAppUpdate"));
+        assert!(!renderer_may_request(MAIN_WINDOW, "cancelAppUpdate"));
+        let valid = json!({"command":"installAppUpdate","version":"6.0.1"});
+        assert!(matches!(
+            ShellCommand::from_request("installAppUpdate", valid.as_object().unwrap()),
+            Ok(Some(ShellCommand::InstallAppUpdate(_)))
+        ));
+        for invalid in [
+            json!({"command":"installAppUpdate"}),
+            json!({"command":"installAppUpdate","version":"6.0.1","url":"https://example.invalid/setup.exe"}),
+            json!({"command":"installAppUpdate","version":"6.0.1","path":"C:/unverified.exe"}),
+        ] {
+            assert!(
+                ShellCommand::from_request("installAppUpdate", invalid.as_object().unwrap())
+                    .is_err()
+            );
         }
     }
 

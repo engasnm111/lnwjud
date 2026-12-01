@@ -265,6 +265,11 @@ impl McpHost {
         name: String,
         arguments: Map<String, Value>,
     ) -> CallToolResult {
+        if *self.store.update_shutdown.borrow() {
+            return tool_error(RuntimeError::Conflict(
+                "lnwjud is shutting down for an update".to_owned(),
+            ));
+        }
         let permit = match self.active_calls.enter() {
             Ok(permit) => permit,
             Err(error) => return tool_error(error),
@@ -295,6 +300,11 @@ impl McpHost {
                 }
             }
         };
+        if *self.store.update_shutdown.borrow() {
+            return tool_error(RuntimeError::Conflict(
+                "lnwjud is shutting down for an update".to_owned(),
+            ));
+        }
         let host = self.clone();
         let call_id = uuid::Uuid::new_v4().to_string();
         let goal_id = arguments

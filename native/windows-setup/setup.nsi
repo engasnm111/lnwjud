@@ -77,6 +77,7 @@ Var Mutex
 Var AttemptReceipt
 Var FailureStep
 Var SetupLog
+Var UpdateRoot
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -179,6 +180,17 @@ Function .onInit
   !insertmacro OwnSetup
   StrCpy $Scope "user"
   StrCpy $RegistryView "64"
+  ; Capture /D before either the fixture or registry can change $INSTDIR.
+  StrCpy $UpdateRoot ""
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/oneclick-update" $1
+  ${IfNot} ${Errors}
+    IfSilent +3
+    SetErrorLevel 5
+    Abort
+    StrCpy $UpdateRoot "$INSTDIR"
+  ${EndIf}
   !ifdef FIXTURE_INSTALL_DIR
     StrCpy $INSTDIR "${FIXTURE_INSTALL_DIR}"
     !insertmacro DetectInstallation HKCU user 64
@@ -200,8 +212,19 @@ Function .onInit
         StrCpy $INSTDIR "$PROGRAMFILES64\lnwjud"
       ${EndIf}
     ${EndIf}
+    IfSilent skip_setup_language
     !insertmacro MUI_LANGDLL_DISPLAY
+    skip_setup_language:
   !endif
+  ; Never turn an explicit one-click update into a fresh install or redirect
+  ; it to a different registration, even with an elevated Windows account.
+  ${If} $UpdateRoot != ""
+    ${If} $LegacyPath == ""
+    ${OrIf} $LegacyPath != $UpdateRoot
+      SetErrorLevel 5
+      Abort
+    ${EndIf}
+  ${EndIf}
   ${If} $LegacyPath != ""
     StrCpy $INSTDIR "$LegacyPath"
   ${EndIf}

@@ -40,6 +40,7 @@ pub struct Store {
     connection: Mutex<Connection>,
     pub(crate) activity: ActivityTracker,
     pub(crate) mcp_handoff: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) update_shutdown: tokio::sync::watch::Sender<bool>,
     pub(crate) mcp_processes: Arc<crate::mcp::ManagedMcpProcesses>,
 }
 
@@ -58,6 +59,7 @@ impl Store {
             connection: Mutex::new(connection),
             activity: ActivityTracker::default(),
             mcp_handoff: Arc::new(tokio::sync::RwLock::new(())),
+            update_shutdown: tokio::sync::watch::channel(false).0,
             mcp_processes: Arc::default(),
         })
     }

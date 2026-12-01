@@ -152,6 +152,7 @@ impl Broker {
             .route("/open", post(open_session))
             .route("/invoke", post(invoke))
             .route("/close", post(close_session))
+            .route("/update-status", get(update_status))
             .layer(middleware::from_fn_with_state(digest, authorize));
         if accept_desktop {
             app = app.merge(
@@ -194,9 +195,26 @@ impl Broker {
         let _drained = self.desktop.wait_for_detach().await;
         self.maintenance.abort();
         let _ = (&mut self.maintenance).await;
+        let updating = self.desktop.host.lock().await.app_update_pending();
+        if !updating {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+            return self.desktop.host.lock().await.close_desktop().await;
+        }
+        let (result, updating) = {
+            let mut host = self.desktop.host.lock().await;
+            let result = host.close_desktop().await;
+            let updating = *host.state.update_shutdown.borrow();
+            (result, updating)
+        };
+        // Same-profile STDIO adapters receive the authenticated shutdown signal
+        // before their broker exits. No force-kill of unrelated programs.
+        if updating {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         self.task.abort();
         let _ = (&mut self.task).await;
-        self.desktop.host.lock().await.close_desktop().await
+        result
     }
 }
 
@@ -227,6 +245,14 @@ async fn invoke(
         Ok(Some((host, name, args))) => host.invoke(name, args).await,
         Err(error) => tool_error(error),
     }))
+}
+
+async fn update_status(State(server): State<Arc<RouterState>>) -> StatusCode {
+    if *server.store.update_shutdown.borrow() {
+        StatusCode::GONE
+    } else {
+        StatusCode::NO_CONTENT
+    }
 }
 
 async fn open_session(
@@ -285,6 +311,9 @@ impl RouterState {
     }
 
     fn open_session(&self, requested: Option<PathBuf>) -> Result<Uuid> {
+        if *self.store.update_shutdown.borrow() {
+            return Err(RuntimeError::Unavailable);
+        }
         let workspace = self.select_workspace(requested.as_deref())?;
         let mut sessions = self
             .sessions
@@ -550,6 +579,25 @@ impl Adapter {
         current.ok_or(RuntimeError::Unavailable)
     }
 
+    async fn update_requested(&self) -> bool {
+        self.client
+            .get(format!("{}/update-status", self.endpoint))
+            .bearer_auth(self.key.as_str())
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == StatusCode::GONE)
+    }
+
+    async fn await_update_shutdown(&self) {
+        loop {
+            if self.update_requested().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     async fn close(&self) {
         let session = self.session.lock().await.take();
         if let Some(session) = session
@@ -646,6 +694,45 @@ mod adapter_tests {
     use crate::store::write_setting;
 
     #[tokio::test]
+    async fn update_shutdown_is_authenticated_and_scoped_to_its_owner() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let profile = ProfileHost::open(data.path())?;
+        let workspace = profile.state.register_workspace(workspace.path())?;
+        write_setting(
+            &*profile.state.connection()?,
+            ACTIVE_WORKSPACES,
+            &serde_json::json!([workspace.id]).to_string(),
+        )?;
+        let owner = Broker::start(profile, None, false).await?;
+        let adapter = Adapter::open(data.path(), None).await?;
+        assert!(!adapter.update_requested().await);
+        let unauthenticated = adapter
+            .client
+            .get(format!("{}/update-status", adapter.endpoint))
+            .send()
+            .await?;
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let (reply, _) = owner
+            .desktop
+            .host
+            .lock()
+            .await
+            .desktop_request(crate::host::DesktopRequest::PrepareAppUpdate { request_id: 1 })
+            .await;
+        assert_eq!(reply["value"], true);
+        let closed = tokio::spawn(owner.stop());
+        tokio::time::timeout(Duration::from_secs(5), adapter.await_update_shutdown())
+            .await
+            .map_err(|_| {
+                RuntimeError::Conflict("Adapter did not receive the update shutdown signal".into())
+            })?;
+        adapter.close().await;
+        closed.await.map_err(|_| RuntimeError::Unavailable)??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn authenticated_adapters_receive_independent_sessions_and_close_one_at_a_time()
     -> Result<()> {
         let data = tempfile::tempdir()?;
@@ -733,10 +820,21 @@ pub async fn serve_stdio(
             } else {
                 host
             };
+            let mut shutdown = profile.state.update_shutdown.subscribe();
             let broker = Broker::start(profile, fixed, true).await?;
             let result: std::result::Result<(), Box<dyn std::error::Error>> =
                 match host.serve(stdio()).await {
-                    Ok(service) => service.waiting().await.map(|_| ()).map_err(Into::into),
+                    Ok(service) => {
+                        let cancellation = service.cancellation_token();
+                        let monitor = tokio::spawn(async move {
+                            if shutdown.wait_for(|requested| *requested).await.is_ok() {
+                                cancellation.cancel();
+                            }
+                        });
+                        let result = service.waiting().await.map(|_| ()).map_err(Into::into);
+                        monitor.abort();
+                        result
+                    }
                     Err(error) => Err(error.into()),
                 };
             let closed = broker.stop().await;
@@ -747,7 +845,17 @@ pub async fn serve_stdio(
             let adapter = Adapter::open(profile, requested).await?;
             let result: std::result::Result<(), Box<dyn std::error::Error>> =
                 match adapter.clone().serve(stdio()).await {
-                    Ok(service) => service.waiting().await.map(|_| ()).map_err(Into::into),
+                    Ok(service) => {
+                        let cancellation = service.cancellation_token();
+                        let shutdown = adapter.clone();
+                        let monitor = tokio::spawn(async move {
+                            shutdown.await_update_shutdown().await;
+                            cancellation.cancel();
+                        });
+                        let result = service.waiting().await.map(|_| ()).map_err(Into::into);
+                        monitor.abort();
+                        result
+                    }
                     Err(error) => Err(error.into()),
                 };
             adapter.close().await;

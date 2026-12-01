@@ -134,6 +134,7 @@ pub struct ProfileHost {
     backup_restore_error: Option<&'static str>,
     desktop_initialized: bool,
     desktop_startup: bool,
+    update_guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     pub(crate) fixed_stdio_workspace: Option<String>,
     pub(crate) owner: Arc<File>,
 }
@@ -170,6 +171,7 @@ impl ProfileHost {
             backup_restore_error,
             desktop_initialized: false,
             desktop_startup: true,
+            update_guard: None,
             fixed_stdio_workspace: None,
             owner: Arc::new(owner),
         })
@@ -1203,6 +1205,12 @@ pub(crate) enum DesktopRequest {
     GetActivitySummary {
         request_id: u64,
     },
+    PrepareAppUpdate {
+        request_id: u64,
+    },
+    CancelAppUpdate {
+        request_id: u64,
+    },
     GetNativeToolCatalog {
         request_id: u64,
     },
@@ -1438,6 +1446,8 @@ impl DesktopRequest {
             | Self::GetGitSummary { request_id, .. }
             | Self::GetGitDiff { request_id, .. }
             | Self::GetActivitySummary { request_id, .. }
+            | Self::PrepareAppUpdate { request_id }
+            | Self::CancelAppUpdate { request_id }
             | Self::GetNativeToolCatalog { request_id }
             | Self::SetNativeToolAvailability { request_id, .. }
             | Self::GetLogSnapshot { request_id }
@@ -1491,6 +1501,49 @@ impl ProfileHost {
         Ok(())
     }
 
+    async fn prepare_app_update(&mut self) -> Result<()> {
+        if self.update_guard.is_some() {
+            return Err(RuntimeError::Conflict(
+                "An app update is already in progress".to_owned(),
+            ));
+        }
+        let guard = self
+            .state
+            .mcp_handoff
+            .clone()
+            .try_write_owned()
+            .map_err(|_| {
+                RuntimeError::Conflict("Active MCP work must finish before updating".to_owned())
+            })?;
+        if !self.state.activity.view()?.0.is_empty() {
+            return Err(RuntimeError::Conflict(
+                "Active MCP work must finish before updating".to_owned(),
+            ));
+        }
+        let registrations = crate::store::workspace_registrations(&*self.state.connection()?)?;
+        for registration in registrations {
+            let workspace = registration.workspace;
+            if self.processes.has_active_in_workspace(&workspace.id).await
+                || self
+                    .state
+                    .mcp_processes
+                    .has_active_in_workspace(&workspace.id)?
+                || crate::jobs::active_in_workspace(&*self.state.connection()?, &workspace.id)?
+                || self.state.legacy_writer_is_active(&workspace.id)?
+            {
+                return Err(RuntimeError::Conflict(
+                    "An active workspace process prevents safe updating".to_owned(),
+                ));
+            }
+        }
+        self.update_guard = Some(guard);
+        Ok(())
+    }
+
+    pub(crate) fn app_update_pending(&self) -> bool {
+        self.update_guard.is_some() || *self.state.update_shutdown.borrow()
+    }
+
     pub(crate) async fn close_desktop(&mut self) -> Result<()> {
         self.desktop_initialized = false;
         self.desktop_startup = true;
@@ -1501,9 +1554,15 @@ impl ProfileHost {
         ) {
             self.tunnel.take();
         }
-        self.stop_mcp().await?;
+        let result = self.stop_mcp().await;
         self.dependencies.clear();
-        Ok(())
+        // Signal attached STDIO owners/adapters only after the desktop's own
+        // services are quiescent. Keep admission closed until the owner exits.
+        if result.is_ok() && self.update_guard.is_some() {
+            self.state.update_shutdown.send_replace(true);
+        }
+        self.update_guard.take();
+        result.map(|_| ())
     }
 
     pub(crate) async fn resume_desktop_tunnel(&mut self) {
@@ -1523,7 +1582,7 @@ impl ProfileHost {
     pub(crate) async fn maintain_remote_mcp(&mut self) {
         // Do not start services in a headless STDIO-only profile or after
         // the Desktop detached. Initial restoration belongs to snapshot.
-        if !self.desktop_initialized || self.desktop_startup {
+        if !self.desktop_initialized || self.desktop_startup || self.update_guard.is_some() {
             return;
         }
         let local = self
@@ -1551,6 +1610,20 @@ impl ProfileHost {
     }
 
     pub(crate) async fn desktop_request(&mut self, frame: DesktopRequest) -> (Value, bool) {
+        if *self.state.update_shutdown.borrow()
+            || (self.update_guard.is_some()
+                && !matches!(&frame, DesktopRequest::CancelAppUpdate { .. }))
+        {
+            return (
+                desktop_reply(
+                    frame.id(),
+                    Err(RuntimeError::Conflict(
+                        "lnwjud is preparing to update".to_owned(),
+                    )),
+                ),
+                false,
+            );
+        }
         if let Err(error) = self.initialize_desktop() {
             return (desktop_reply(frame.id(), Err(error)), false);
         }
@@ -2187,6 +2260,14 @@ impl ProfileHost {
             DesktopRequest::GetActivitySummary { request_id } => {
                 (request_id, desktop_views::activity_summary(&host.state))
             }
+            DesktopRequest::PrepareAppUpdate { request_id } => (
+                request_id,
+                payload(host.prepare_app_update().await.map(|()| true)),
+            ),
+            DesktopRequest::CancelAppUpdate { request_id } => {
+                host.update_guard.take();
+                (request_id, Ok(Value::Bool(true)))
+            }
             DesktopRequest::GetNativeToolCatalog { request_id } => {
                 (request_id, crate::mcp::desktop_tool_catalog(&host.state))
             }
@@ -2547,6 +2628,30 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn app_update_blocks_new_mcp_calls_until_cancelled_or_closed() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let tracker = host.state.mcp_handoff.clone();
+        let active = tracker.clone().try_read_owned().unwrap();
+        assert!(host.prepare_app_update().await.is_err());
+        drop(active);
+        host.prepare_app_update().await?;
+        assert!(tracker.clone().try_read_owned().is_err());
+        let (reply, _) = host
+            .desktop_request(DesktopRequest::Snapshot { request_id: 1 })
+            .await;
+        assert_eq!(reply["error"]["code"], "CONFLICT");
+        let (_, _) = host
+            .desktop_request(DesktopRequest::CancelAppUpdate { request_id: 2 })
+            .await;
+        assert!(tracker.clone().try_read_owned().is_ok());
+        host.prepare_app_update().await?;
+        host.close_desktop().await?;
+        assert!(tracker.try_read_owned().is_ok());
         Ok(())
     }
 
