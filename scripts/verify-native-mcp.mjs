@@ -24,7 +24,7 @@ const fixtureText = 'ข้อความทดสอบ\r\nsecond line\r\n';
 const tempRoot = await realpath(tmpdir());
 const folder = await mkdtemp(join(tempRoot, 'lnwjud-native-mcp-'));
 const verifyWindowsEngineering = process.platform === 'win32' && process.env.LNWJUD_VERIFY_WINDOWS_ENGINEERING === '1';
-const timeout = globalThis.AbortSignal.timeout(verifyWindowsEngineering ? 120_000 : 20_000);
+const requestTimeout = () => globalThis.AbortSignal.timeout(20_000);
 let requestId = 0;
 
 try {
@@ -180,6 +180,9 @@ async function withHost(args, verify) {
   child.stderr.on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-8192);
   });
+  // Each host has its own bounded lifetime: earlier STDIO and scheduled
+  // fixtures must not exhaust the later HTTP host's time budget.
+  const timeout = globalThis.AbortSignal.timeout(verifyWindowsEngineering ? 120_000 : 60_000);
   const abort = () => child.kill();
   timeout.addEventListener('abort', abort, { once: true });
   try {
@@ -221,8 +224,8 @@ async function verifyDesktopAttachesToHeadlessProfile(profile) {
     const original = await readMarker();
     const port = JSON.parse(original).port;
     const local = `http://127.0.0.1:${port}/desktop`;
-    assert.equal((await fetch(local, { signal: timeout })).status, 401);
-    assert.equal((await fetch(local, { headers: { Origin: 'https://fixture.invalid' }, signal: timeout })).status, 403);
+    assert.equal((await fetch(local, { signal: requestTimeout() })).status, 401);
+    assert.equal((await fetch(local, { headers: { Origin: 'https://fixture.invalid' }, signal: requestTimeout() })).status, 403);
 
     await withHost([...args, '--desktop-ipc'], async (desktop) => {
       const lines = createInterface({ input: desktop.stdout });
@@ -531,7 +534,7 @@ async function verifyLegacyProfile(workspacePath) {
   const destination = join(folder, 'migrated');
   const result = await promisify(execFile)(binary, [
     '--stage-legacy-database', oldDatabase, '--data-path', destination,
-  ], { windowsHide: true, signal: timeout });
+  ], { windowsHide: true, signal: requestTimeout() });
   assert.deepEqual(JSON.parse(result.stdout), { workspaceCount: 1, settingCount: 1 });
   assert.deepEqual(await readFile(oldDatabase), originalBytes);
 
@@ -557,7 +560,7 @@ async function verifyHttp(child, token) {
     method: 'POST',
     headers: contentType,
     body: JSON.stringify(rpc('initialize', init)),
-    signal: timeout,
+    signal: requestTimeout(),
   });
   assert.equal(refused.status, 401);
   await refused.text();
@@ -568,7 +571,7 @@ async function verifyHttp(child, token) {
       method: 'POST',
       headers,
       body: JSON.stringify(rpc(method, params, notification)),
-      signal: timeout,
+      signal: requestTimeout(),
     });
     const body = await response.text();
     assert.ok(response.ok, `${method} HTTP ${response.status}: ${body}`);
