@@ -325,6 +325,55 @@ describe('MVP release verification gate', () => {
     expect(signer.indexOf('inspectSigningPolicy(app')).toBeGreaterThan(signer.indexOf("run(['--verify', '--deep', '--strict', app])"));
   });
 
+  it('routes v6 publication only to exact native production bundles and fails without fallback', async () => {
+    const workflow = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'release.yml'), 'utf8')).replaceAll('\r\n', '\n');
+    const downloadStep = workflow.split('- name: Download verified target-native CI artifacts for the exact commit')[1]
+      ?.split('\n      - name:')[0];
+    const run = downloadStep?.split('        run: |\n')[1]?.split('\n').map(line => line.slice(10)).join('\n');
+    expect(run).toBeTruthy();
+    const exec = promisify(execFile);
+    const bash = process.platform === 'win32'
+      ? path.resolve((await exec('git', ['--exec-path'])).stdout.trim(), '../../../bin/bash.exe')
+      : 'bash';
+    const sha = 'a'.repeat(40);
+    const targets = ['win32-x64', 'darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'];
+    const stub = [
+      'gh() {',
+      '  if [[ "$1 $2" == "run list" ]]; then printf "111\\t2\\tcompleted\\tsuccess\\n"; return; fi',
+      '  if [[ "$1 $2" != "run download" ]]; then return 9; fi',
+      '  while [[ $# -gt 0 ]]; do if [[ "$1" == --name ]]; then shift; echo "downloaded:$1"; if [[ "$FAIL_NATIVE" == 1 ]]; then return 9; fi; return; fi; shift; done',
+      '  return 9',
+      '}',
+    ].join('\n') + '\n';
+    for (const [mode, missing] of [['true', '0'], ['false', '0'], ['true', '1'], ['unknown', '0']] as const) {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-release-routing-'));
+      try {
+        const result = await exec(bash, ['-c', stub + run], {
+          cwd: root,
+          windowsHide: true,
+          env: { ...process.env, GITHUB_REPOSITORY: 'engasnm111/lnwjud', GITHUB_SHA: sha,
+            GITHUB_ENV: 'ci.env', LNWJUD_NATIVE_RELEASE: mode, FAIL_NATIVE: missing },
+        }).then(value => ({ ok: true, stdout: value.stdout }), (error: { stdout: string }) => ({ ok: false, stdout: error.stdout ?? '' }));
+        const names = result.stdout.split(/\r?\n/).filter(line => line.startsWith('downloaded:')).map(line => line.slice(11));
+        if (mode === 'unknown') {
+          expect(result.ok).toBe(false);
+          expect(names).toEqual([]);
+        } else if (missing === '1') {
+          expect(result.ok).toBe(false);
+          expect(names).toEqual(['native-production-win32-x64-' + sha]);
+        } else {
+          expect(result.ok).toBe(true);
+          expect(names).toEqual(mode === 'true'
+            ? targets.map(target => 'native-production-' + target + '-' + sha)
+            : ['windows-release-' + sha, ...targets.slice(1).map(target => 'native-' + target + '-' + sha)]);
+          expect(await readFile(path.join(root, 'ci.env'), 'utf8')).toContain('LNWJUD_RELEASE_CI_RUN_ID=111');
+        }
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  });
+
   it('pins the macOS signer binary detector to the protobuf-safe release', async () => {
     const workspace = await readFile(path.join(repositoryRoot, 'pnpm-workspace.yaml'), 'utf8');
     expect(workspace).toContain('"@electron/osx-sign>isbinaryfile": 5.0.7');
