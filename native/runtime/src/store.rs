@@ -42,6 +42,7 @@ pub struct Store {
     pub(crate) mcp_handoff: Arc<tokio::sync::RwLock<()>>,
     pub(crate) update_shutdown: tokio::sync::watch::Sender<bool>,
     pub(crate) mcp_processes: Arc<crate::mcp::ManagedMcpProcesses>,
+    pub(crate) desktop_processes: Arc<crate::processes::ManagedProcesses>,
 }
 
 impl Store {
@@ -61,6 +62,7 @@ impl Store {
             mcp_handoff: Arc::new(tokio::sync::RwLock::new(())),
             update_shutdown: tokio::sync::watch::channel(false).0,
             mcp_processes: Arc::default(),
+            desktop_processes: Arc::default(),
         })
     }
 

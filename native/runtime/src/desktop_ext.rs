@@ -1008,6 +1008,9 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
     if store
         .mcp_processes
         .has_active_in_workspace(&args.workspace_id)?
+        || store
+            .desktop_processes
+            .blocks_workspace_mutation(&args.workspace_id)
         || store.legacy_writer_is_active(&args.workspace_id)?
     {
         return Err(RuntimeError::Conflict(

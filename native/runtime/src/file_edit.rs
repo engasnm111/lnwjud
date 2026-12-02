@@ -294,6 +294,11 @@ pub(crate) fn write(
     let mut database = store.connection()?;
     let tx = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_file_mutation_lease(&tx, id, actor, request.goal_lease.as_ref())?;
+    if store.desktop_processes.blocks_workspace_mutation(id) {
+        return Err(RuntimeError::Conflict(
+            "A Desktop managed process is still active in this workspace".to_owned(),
+        ));
+    }
     if store.legacy_writer_is_active(id)? {
         return Err(RuntimeError::Conflict(
             "A writer from the previous profile still owns this workspace".to_owned(),

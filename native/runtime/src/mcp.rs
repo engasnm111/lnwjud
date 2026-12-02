@@ -242,6 +242,15 @@ impl McpHost {
         self.verify_goal_mutation(proof)?;
         if self
             .store
+            .desktop_processes
+            .blocks_workspace_mutation(&self.files.workspace().id)
+        {
+            return Err(RuntimeError::Conflict(
+                "A Desktop managed process is still active in this workspace".to_owned(),
+            ));
+        }
+        if self
+            .store
             .legacy_writer_is_active(&self.files.workspace().id)?
         {
             return Err(RuntimeError::Conflict(

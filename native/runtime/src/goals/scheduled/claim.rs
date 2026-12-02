@@ -186,6 +186,12 @@ fn claim_recurring(
     };
     if !providers_ready
         || jobs::active_in_workspace(db, &goal.workspace_id)?
+        || store
+            .desktop_processes
+            .blocks_workspace_mutation(&goal.workspace_id)
+        || store
+            .mcp_processes
+            .has_active_in_workspace(&goal.workspace_id)?
         || store.legacy_writer_is_active(&goal.workspace_id)?
     {
         return busy(db, &goal, &continuation, &tick, now, tick_wait);

@@ -232,6 +232,8 @@ impl ProfileHost {
             .iter()
             .any(|event| event.workspace == id)
             || jobs::active_in_workspace(database, id)?
+            || self.state.desktop_processes.blocks_workspace_mutation(id)
+            || self.state.mcp_processes.has_active_in_workspace(id)?
             || self.state.legacy_writer_is_active(id)?
         {
             return Err(RuntimeError::Conflict(

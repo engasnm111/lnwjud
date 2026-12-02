@@ -323,6 +323,11 @@ fn reserve(
         gate_id,
         &policy_digest,
     )?;
+    if store.desktop_processes.blocks_workspace_mutation(workspace) {
+        return Err(conflict(
+            "A Desktop managed process is still active in this workspace",
+        ));
+    }
     if store.legacy_writer_is_active(workspace)? {
         return Err(conflict(
             "A writer from the previous profile still owns this workspace",

@@ -61,6 +61,11 @@ impl ManagedProcesses {
                 "A workspace writer or managed process is still active".to_owned(),
             ));
         }
+        if self.blocks_workspace_mutation(workspace_id) {
+            return Err(RuntimeError::Conflict(
+                "A Desktop managed process is already active in this workspace".to_owned(),
+            ));
+        }
         let root = workspace_root(store, workspace_id)?;
         let (executable, args) = if fixture {
             if std::env::var("LNWJUD_E2E_FIXTURE").ok().as_deref() != Some("1") {
@@ -175,6 +180,18 @@ impl ManagedProcesses {
             },
         );
         Ok(summary)
+    }
+
+    /// Synchronous admission check: an unavailable process inventory is not
+    /// evidence of an idle workspace. Never block while holding the store DB.
+    pub(crate) fn blocks_workspace_mutation(&self, workspace_id: &str) -> bool {
+        let Ok(mut entries) = self.entries.try_lock() else {
+            return true;
+        };
+        retain_processes(&mut entries);
+        entries
+            .values()
+            .any(|entry| entry.workspace_id == workspace_id && !terminal(entry.state))
     }
 
     pub(crate) async fn has_active_in_workspace(&self, workspace_id: &str) -> bool {
@@ -375,6 +392,85 @@ fn project_dev_command(root: &Path) -> Result<(String, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn desktop_process_fences_mcp_mutations_until_verified_stop() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let independent = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let workspace = store.register_workspace(project.path())?;
+        let other = store.register_workspace(independent.path())?;
+        {
+            let db = store.connection()?;
+            crate::store::write_setting(&db, "permission_profile", "full")?;
+        }
+        let host = crate::mcp::McpHost::new(
+            crate::files::WorkspaceFiles::open(workspace.clone())?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        let other_host = crate::mcp::McpHost::new(
+            crate::files::WorkspaceFiles::open(other)?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        let (executable, args) = if cfg!(windows) {
+            (
+                "ping.exe",
+                vec!["-n".to_owned(), "30".to_owned(), "127.0.0.1".to_owned()],
+            )
+        } else {
+            ("/bin/sleep", vec!["30".to_owned()])
+        };
+        let mut command = Command::new(executable);
+        command
+            .args(&args)
+            .current_dir(project.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let started = store
+            .desktop_processes
+            .spawn(&workspace.id, project.path(), executable, &args, command)
+            .await?;
+        let id = started["id"].as_str().unwrap();
+        let call = |name: &str, args: Value| {
+            host.invoke(name.to_owned(), args.as_object().unwrap().clone())
+        };
+        let shell = call("shell", json!({"command":"echo marker > shell.txt"})).await;
+        let write = call("write_file", json!({"path":"write.txt","content":"marker"})).await;
+        let other_write = other_host
+            .invoke(
+                "write_file".to_owned(),
+                json!({"path":"other.txt","content":"marker"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .await;
+        let stopped = store.desktop_processes.stop(id).await?;
+        assert_eq!(stopped["stopped"], true);
+        assert_eq!(
+            shell.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert_eq!(
+            write.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert!(!project.path().join("shell.txt").exists());
+        assert!(!project.path().join("write.txt").exists());
+        assert!(!other_write.is_error.unwrap_or_default(), "{other_write:?}");
+        assert!(independent.path().join("other.txt").exists());
+        let after = call("write_file", json!({"path":"write.txt","content":"marker"})).await;
+        assert!(!after.is_error.unwrap_or_default(), "{after:?}");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("write.txt"))?,
+            "marker"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn desktop_start_rejects_unreconciled_migrated_writer() -> Result<()> {

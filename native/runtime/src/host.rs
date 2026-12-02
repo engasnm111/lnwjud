@@ -124,7 +124,7 @@ pub struct ProfileHost {
     pub(crate) data: PathBuf,
     pub(crate) state: Arc<Store>,
     mcp: Option<RunningMcp>,
-    processes: crate::processes::ManagedProcesses,
+    processes: Arc<crate::processes::ManagedProcesses>,
     remote_mcp: crate::remote_mcp::RemoteMcp,
     dependencies: BTreeMap<Provider, DependencyWorker>,
     tunnel: Option<TunnelService>,
@@ -159,9 +159,9 @@ impl ProfileHost {
         let state = Arc::new(Store::open(&data_path)?);
         Ok(Self {
             data: data_path,
+            processes: state.desktop_processes.clone(),
             state,
             mcp: None,
-            processes: crate::processes::ManagedProcesses::default(),
             remote_mcp: crate::remote_mcp::RemoteMcp::default(),
             dependencies: BTreeMap::new(),
             tunnel: None,
