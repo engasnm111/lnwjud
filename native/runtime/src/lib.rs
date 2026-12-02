@@ -52,6 +52,7 @@ mod windows_processes;
 pub mod windows_secrets;
 mod workflows;
 mod workspace_tree;
+pub mod writer_lease;
 
 use thiserror::Error;
 

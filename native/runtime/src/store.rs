@@ -326,6 +326,7 @@ fn initialize(connection: &mut Connection) -> Result<()> {
     }
     crate::file_edit::prepare_schema(&transaction)?;
     crate::jobs::prepare_schema(&transaction)?;
+    crate::writer_lease::prepare_schema(&transaction)?;
     crate::audit::prepare_schema(&transaction)?;
     transaction.commit()?;
     Ok(())
