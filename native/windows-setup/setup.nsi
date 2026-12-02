@@ -493,8 +493,31 @@ Section "Install lnwjud"
       IfErrors revert_activation
     ${EndIf}
 
-    StrCpy $FailureStep "stop existing processes"
-    nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --stop-windows-install-processes "$INSTDIR"'
+    ; Test-only barrier: exercise a process that starts after the first idle
+    ; check. Production Setup never accepts the fixture switch.
+    !ifdef FIXTURE_INSTALL_DIR
+      ${GetParameters} $0
+      ClearErrors
+      ${GetOptions} $0 "/fixture-pause-activation" $1
+      ${IfNot} ${Errors}
+        FileOpen $9 "$INSTDIR\fixture-activation-ready" w
+        IfErrors revert_activation
+        FileClose $9
+        StrCpy $8 200
+        ${Do}
+          ${If} ${FileExists} "$INSTDIR\fixture-activation-continue"
+            ${ExitDo}
+          ${EndIf}
+          Sleep 100
+          IntOp $8 $8 - 1
+          StrCmp $8 0 revert_activation
+        ${Loop}
+      ${EndIf}
+    !endif
+    ; A new writer could have started during staging. Do not force-stop it
+    ; without its own shutdown acknowledgement, even in silent mode.
+    StrCpy $FailureStep "recheck installation idle"
+    nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --check-windows-install-idle "$INSTDIR"'
     Pop $0
     StrCmp $0 "0" +2
     Goto revert_activation

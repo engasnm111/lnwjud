@@ -68,7 +68,7 @@ function Verify-InstalledPayload($Package, [string] $Release) {
     }
 }
 
-function Verify-RunningInstallationGuard([string] $Setup) {
+function Verify-RunningInstallationGuard([string] $Setup, [switch] $Late) {
     $heldRuntime = Join-Path $install 'lnwjud-mcp-stdio.exe'
     $guardProfile = Join-Path $evidence 'running guard profile'
     $guardToken = Join-Path $evidence 'runtime-guard.token'
@@ -81,8 +81,26 @@ function Verify-RunningInstallationGuard([string] $Setup) {
         '--workspace', ('"' + $project + '"'),
         '--http-token-file', ('"' + $guardToken + '"')
     )
-    $held = Start-Process -FilePath $heldRuntime -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardError $guardLog
+    $activationReady = Join-Path $install 'fixture-activation-ready'
+    $activationContinue = Join-Path $install 'fixture-activation-continue'
+    $attempt = $null
+    $held = $null
+    $priorStdio = (Get-FileHash -LiteralPath $stdioLauncher -Algorithm SHA256).Hash
+    $prior = $registry.OpenSubKey($uninstallKey)
+    $priorVersion = $prior.GetValue('DisplayVersion')
+    $prior.Dispose()
     try {
+        if ($Late) {
+            $attempt = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '/S /fixture-pause-activation' -PassThru
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(60)
+            do {
+                $attempt.Refresh()
+                Require (-not $attempt.HasExited) 'Setup exited before the activation barrier.'
+                Start-Sleep -Milliseconds 100
+            } until ((Test-Path -LiteralPath $activationReady -PathType Leaf) -or [DateTimeOffset]::UtcNow -gt $deadline)
+            Require (Test-Path -LiteralPath $activationReady -PathType Leaf) 'Setup did not reach the activation barrier.'
+        }
+        $held = Start-Process -FilePath $heldRuntime -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardError $guardLog
         $deadline = [DateTimeOffset]::UtcNow.AddSeconds(10)
         do {
             $held.Refresh()
@@ -91,18 +109,40 @@ function Verify-RunningInstallationGuard([string] $Setup) {
             $ready = (Get-Content -LiteralPath $guardLog -ErrorAction SilentlyContinue -Raw) -match 'lnwjud MCP listening at http://127\.0\.0\.1:'
         } until ($ready -or [DateTimeOffset]::UtcNow -gt $deadline)
         Require $ready 'The running installation fixture did not reach readiness.'
-        $attempt = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
+        if ($Late) {
+            Set-Content -LiteralPath $activationContinue -Value 'continue' -Encoding ascii
+            Require ($attempt.WaitForExit(30000)) 'Setup did not exit after the activation barrier.'
+        } else {
+            $attempt = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
+        }
         Require ($attempt.ExitCode -eq 5) 'Setup did not defer while an installation-owned MCP process was still running.'
         $held.Refresh()
         Require (-not $held.HasExited) 'Setup stopped the running installation-owned MCP process.'
-        Require (-not (Test-Path -LiteralPath (Join-Path $install 'native/releases'))) 'A blocked Setup started activating a release.'
-    } finally {
-        $held.Refresh()
-        if (-not $held.HasExited) {
-            Stop-Process -InputObject $held
-            $null = $held.WaitForExit(4000)
+        if (-not $Late) {
+            Require (-not (Test-Path -LiteralPath (Join-Path $install 'native/releases'))) 'A blocked Setup started activating a release.'
         }
-        $held.Dispose()
+        Require ((Get-FileHash -LiteralPath $stdioLauncher -Algorithm SHA256).Hash -eq $priorStdio) 'A blocked Setup replaced the MCP launcher.'
+        $restored = $registry.OpenSubKey($uninstallKey)
+        try { Require ($restored.GetValue('DisplayVersion') -ceq $priorVersion) 'A blocked Setup changed the registered version.' }
+        finally { $restored.Dispose() }
+    } finally {
+        if ($attempt) {
+            $attempt.Refresh()
+            if (-not $attempt.HasExited) {
+                Stop-Process -InputObject $attempt
+                $null = $attempt.WaitForExit(4000)
+            }
+            $attempt.Dispose()
+        }
+        if ($held) {
+            $held.Refresh()
+            if (-not $held.HasExited) {
+                Stop-Process -InputObject $held
+                $null = $held.WaitForExit(4000)
+            }
+            $held.Dispose()
+        }
+        Remove-Item -LiteralPath $activationReady,$activationContinue -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $heldRuntime -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $guardToken -ErrorAction SilentlyContinue
     }
@@ -259,6 +299,7 @@ try {
     $package = Build-FixturePackage
     if ($ExerciseRunningGuard) {
         Verify-RunningInstallationGuard $package.setup
+        Verify-RunningInstallationGuard $package.setup -Late
     }
     Run-Installer $package.setup
     $release = Join-Path $install "native/releases/$($package.releaseId)"
@@ -429,6 +470,7 @@ try {
         restoredOriginalRegistry = $true
         exercisedDesktopFirstLaunch = [bool]$ExerciseDesktop
         deferredWhileOwnedMcpWasRunning = [bool]$ExerciseRunningGuard
+        deferredWhenOwnedMcpStartedDuringActivation = [bool]$ExerciseRunningGuard
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'verified.json') -Encoding utf8
     Get-Content -LiteralPath (Join-Path $evidence 'verified.json')
 } finally {

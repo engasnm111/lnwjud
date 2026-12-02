@@ -124,7 +124,7 @@ pub fn stop_running(root: &Path) -> Result<u32> {
         let owned = process
             .image
             .as_ref()
-            .is_none_or(|path| contained_image(path, &root));
+            .is_some_and(|path| contained_image(path, &root));
         if !owned {
             continue;
         }
