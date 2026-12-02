@@ -131,3 +131,19 @@ await writeFile(join(evidence,'unix-package.json'),JSON.stringify({
  notCovered:process.platform==='darwin'?['notarization','real-upgrade','public-updater']:['system-install','real-upgrade','public-updater','appimage-fuse-mount'],
 },null,2)+'\n',{flag:'wx'});
 EOF
+
+# Keep the exact packages that survived all native fixture assertions. These
+# remain explicitly non-production candidates, not release-ready artifacts.
+package_evidence="$evidence/package-assets"
+mkdir -p "$package_evidence"
+case "$(uname -s)" in
+    Linux) extensions=(deb AppImage) ;;
+    Darwin) extensions=(dmg zip) ;;
+esac
+for extension in "${extensions[@]}"; do
+    source="$work/packages/$base.$extension"
+    destination="$package_evidence/$base.$extension"
+    test -f "$source" && test ! -e "$destination"
+    cp "$source" "$destination"
+    cmp "$source" "$destination"
+done

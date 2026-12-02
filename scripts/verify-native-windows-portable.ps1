@@ -95,11 +95,23 @@ try {
     if ((Get-Item -LiteralPath $runtime).Length -ne 3) { throw 'A damaged immutable release was overwritten.' }
 
     New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
+    # Publish only the already-exercised Portable bytes as an explicitly
+    # non-production candidate. Do not overwrite an earlier QA artifact.
+    $candidateDirectory = Join-Path $EvidenceDirectory 'package-assets'
+    New-Item -ItemType Directory -Path $candidateDirectory -Force | Out-Null
+    $candidateName = "lnwjud-Portable-$($receipt.version)-candidate.exe"
+    $candidatePath = Join-Path $candidateDirectory $candidateName
+    if (Test-Path -LiteralPath $candidatePath) { throw 'A candidate Portable artifact already exists.' }
+    Copy-Item -LiteralPath $exe -Destination $candidatePath -ErrorAction Stop
+    if ((Get-FileHash -LiteralPath $candidatePath).Hash.ToLowerInvariant() -cne $receipt.portableSha256) {
+        throw 'The copied candidate Portable digest changed.'
+    }
     [ordered]@{
         schemaVersion = 1
         mode = 'native-portable-fixture'
         sourceCommit = (git rev-parse HEAD)
         artifactSha256 = $receipt.portableSha256
+        candidateArtifactName = $candidateName
         releaseId = $receipt.releaseId
         desktopBuild = $receipt.desktopBuild
         extractedVerified = $true

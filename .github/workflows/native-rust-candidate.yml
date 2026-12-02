@@ -233,6 +233,14 @@ jobs:
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ExerciseDesktop -ExerciseRunningGuard
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -FlatLegacy -ExerciseDesktop
           & scripts/verify-native-windows-portable.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -EvidenceDirectory $env:LNWJUD_CANDIDATE_EVIDENCE
+          # A trial Setup is a QA-only package, not a release or a verified updater payload.
+          $candidateDirectory = Join-Path $env:LNWJUD_CANDIDATE_EVIDENCE 'package-assets'
+          & scripts/build-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -OutputDirectory $candidateDirectory -Trial
+          $trialReceipt = Get-Content -LiteralPath (Join-Path $candidateDirectory 'native-windows-setup.json') -Raw | ConvertFrom-Json
+          if ($trialReceipt.mode -cne 'local-trial' -or
+              (Get-FileHash -LiteralPath $trialReceipt.setup -Algorithm SHA256).Hash.ToLowerInvariant() -cne $trialReceipt.setupSha256) {
+            throw 'Native trial setup does not match its QA-only receipt.'
+          }
 
       - name: Exercise the native Unix package layout and renderer
         if: runner.os != 'Windows'
@@ -248,3 +256,16 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 7
+
+      # These are fixture-validated Rust/Tauri packages for QA only. The
+      # production collector must not consume or publish candidate assets.
+      - name: Upload target-native candidate packages for acceptance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-rust-candidate-packages-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            .local-artifacts/native-ci-evidence/package-assets/*-candidate.*
+            .local-artifacts/native-ci-evidence/package-assets/*-trial.exe
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
