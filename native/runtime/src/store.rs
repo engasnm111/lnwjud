@@ -57,6 +57,7 @@ impl Store {
         crate::goals::configure_connection(&connection)?;
         initialize(&mut connection)?;
         Ok(Self {
+            mutation_gate: crate::writer_lease::MutationGate::new(&data_dir),
             profile_dir: data_dir,
             connection: Mutex::new(connection),
             activity: ActivityTracker::default(),
@@ -64,7 +65,6 @@ impl Store {
             update_shutdown: tokio::sync::watch::channel(false).0,
             mcp_processes: Arc::default(),
             desktop_processes: Arc::default(),
-            mutation_gate: Default::default(),
         })
     }
 

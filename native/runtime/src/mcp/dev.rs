@@ -103,6 +103,7 @@ struct Managed {
     logs: Arc<Mutex<LogRing>>,
     started: Instant,
     state: &'static str,
+    mutation: Option<crate::writer_lease::MutationPermit>,
 }
 
 #[derive(Default)]
@@ -176,8 +177,12 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
         "process_start" => {
             let input: ProcessStart = decode(arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
+            host.verify_idle_workspace()?;
+            let mutation = host.store.mutation_gate.enter(&host.files.workspace().id)?;
+            host.verify_idle_workspace()?;
             host.verify_development_mutation(input.goal_lease.as_ref())?;
             host.processes.start(
+                mutation,
                 &host.files.workspace().id,
                 host.session_id(),
                 &host.files.workspace().real_root_path,
@@ -234,6 +239,12 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
 }
 
 impl Processes {
+    pub(crate) fn refresh_all(&self) {
+        if let Ok(mut entries) = self.entries.try_lock() {
+            retain_processes(&mut entries);
+        }
+    }
+
     pub(crate) fn has_active_in_workspace(&self, workspace: &str) -> Result<bool> {
         let mut entries = self.entries.lock().map_err(|_| RuntimeError::Unavailable)?;
         retain_processes(&mut entries);
@@ -244,6 +255,7 @@ impl Processes {
 
     fn start(
         &self,
+        mutation: crate::writer_lease::MutationPermit,
         workspace_id: &str,
         session_id: &str,
         root: &Path,
@@ -346,6 +358,7 @@ impl Processes {
                 logs,
                 started: Instant::now(),
                 state: "running",
+                mutation: Some(mutation),
             },
         );
         Ok(summary)
@@ -467,6 +480,7 @@ impl Processes {
             }
             entry.child.wait()?;
             entry.state = "stopped";
+            entry.mutation.take();
         }
         Ok(json!({ "stopped": true }))
     }
@@ -771,6 +785,7 @@ fn refresh(entry: &mut Managed) {
                 }
             }
             entry.state = if status.success() { "exited" } else { "failed" };
+            entry.mutation.take();
         }
         Ok(None) => entry.state = "running",
         Err(_) => entry.state = "termination_unverified",

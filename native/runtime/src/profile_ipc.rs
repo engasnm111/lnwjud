@@ -176,11 +176,14 @@ impl Broker {
         });
         let maintenance = {
             let desktop = desktop.clone();
+            let process_store = desktop.host.lock().await.state.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(5));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     interval.tick().await;
+                    process_store.mcp_processes.refresh_all();
+                    process_store.desktop_processes.refresh_all();
                     if let Ok(mut host) = desktop.host.try_lock() {
                         host.maintain_remote_mcp().await;
                     }

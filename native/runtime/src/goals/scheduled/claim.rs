@@ -52,6 +52,8 @@ impl Store {
                 "Scheduled continuation belongs to another workspace",
             ));
         }
+        self.mcp_processes.refresh_all();
+        self.desktop_processes.refresh_all();
         let mutation = self.mutation_gate.try_enter(workspace)?;
         let mut connection = self.connection()?;
         let db = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

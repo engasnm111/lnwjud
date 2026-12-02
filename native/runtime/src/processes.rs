@@ -35,6 +35,7 @@ struct Managed {
     logs: Arc<Mutex<LogRing>>,
     started: Instant,
     state: &'static str,
+    mutation: Option<crate::writer_lease::MutationPermit>,
 }
 
 #[derive(Default)]
@@ -43,6 +44,12 @@ pub(crate) struct ManagedProcesses {
 }
 
 impl ManagedProcesses {
+    pub(crate) fn refresh_all(&self) {
+        if let Ok(mut entries) = self.entries.try_lock() {
+            retain_processes(&mut entries);
+        }
+    }
+
     pub(crate) async fn start(
         &self,
         store: &Store,
@@ -66,6 +73,7 @@ impl ManagedProcesses {
                 "A Desktop managed process is already active in this workspace".to_owned(),
             ));
         }
+        let mutation = store.mutation_gate.enter(workspace_id)?;
         let root = workspace_root(store, workspace_id)?;
         let (executable, args) = if fixture {
             if std::env::var("LNWJUD_E2E_FIXTURE").ok().as_deref() != Some("1") {
@@ -111,12 +119,13 @@ impl ManagedProcesses {
         {
             command.creation_flags(0x0800_0000);
         }
-        self.spawn(workspace_id, &root, &executable, &args, command)
+        self.spawn(mutation, workspace_id, &root, &executable, &args, command)
             .await
     }
 
     async fn spawn(
         &self,
+        mutation: crate::writer_lease::MutationPermit,
         workspace_id: &str,
         cwd: &Path,
         executable: &str,
@@ -177,6 +186,7 @@ impl ManagedProcesses {
                 logs,
                 started: Instant::now(),
                 state: "running",
+                mutation: Some(mutation),
             },
         );
         Ok(summary)
@@ -252,7 +262,10 @@ impl ManagedProcesses {
             }
             match tokio::time::timeout(std::time::Duration::from_secs(3), entry.child.wait()).await
             {
-                Ok(Ok(_)) => entry.state = "stopped",
+                Ok(Ok(_)) => {
+                    entry.state = "stopped";
+                    entry.mutation.take();
+                }
                 Ok(Err(error)) => {
                     entry.state = "termination_unverified";
                     return Err(error.into());
@@ -310,6 +323,7 @@ fn refresh(entry: &mut Managed) {
                 }
             }
             entry.state = if status.success() { "exited" } else { "failed" };
+            entry.mutation.take();
         }
         Ok(None) => entry.state = "running",
         Err(_) => entry.state = "termination_unverified",
@@ -432,7 +446,14 @@ mod tests {
             .stderr(Stdio::null());
         let started = store
             .desktop_processes
-            .spawn(&workspace.id, project.path(), executable, &args, command)
+            .spawn(
+                store.mutation_gate.enter(&workspace.id)?,
+                &workspace.id,
+                project.path(),
+                executable,
+                &args,
+                command,
+            )
             .await?;
         let id = started["id"].as_str().unwrap();
         let call = |name: &str, args: Value| {

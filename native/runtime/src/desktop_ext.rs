@@ -1017,6 +1017,7 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
             "Another writer still owns this workspace".to_owned(),
         ));
     }
+    let _mutation = store.mutation_gate.enter(&args.workspace_id)?;
     let workspace = store
         .list_workspaces()?
         .into_iter()

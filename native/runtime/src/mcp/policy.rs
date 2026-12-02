@@ -247,12 +247,12 @@ pub(super) fn starts_workspace_mutation(name: &str, arguments: &Map<String, Valu
             | "edit_file"
             | "restore_checkpoint"
             | "shell"
-            | "process_start"
             | "project_test"
             | "project_build"
             | "project_lint"
             | "project_typecheck"
             | "engineering_start_task"
+            | "engineering_inspect_diff"
     ) || (name == "git"
         && !arguments
             .get("operation")

@@ -418,6 +418,9 @@ impl McpHost {
             let (scoped, policy) = host.admit(&name, &arguments)?;
             let workspace = scoped.files.workspace().id.clone();
             let _mutation = if policy::starts_workspace_mutation(&name, &arguments) {
+                // Refresh locally completed managed processes before attempting
+                // the cross-process lock, which those processes may still own.
+                scoped.verify_idle_workspace()?;
                 let guard = scoped.store.mutation_gate.enter(&workspace)?;
                 scoped.verify_idle_workspace()?;
                 Some(guard)
@@ -600,13 +603,14 @@ impl McpHost {
             "run_goal" => {
                 let request: RunGoal = decode(arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
-                if request.resume_lease.is_some()
-                    && self.processes.has_active_in_workspace(workspace)?
-                {
-                    return Err(RuntimeError::Conflict(
-                        "Managed processes are still active in this workspace".to_owned(),
-                    ));
-                }
+                let _mutation = if request.resume_lease.is_some() {
+                    self.verify_idle_workspace()?;
+                    let guard = self.store.mutation_gate.enter(workspace)?;
+                    self.verify_idle_workspace()?;
+                    Some(guard)
+                } else {
+                    None
+                };
                 self.store.run_goal(workspace, self.actor, request)
             }
             "get_goal" => {
@@ -653,7 +657,14 @@ impl McpHost {
             }
             "finish_goal" => {
                 let request: FinishGoal = decode(arguments)?;
+                let _mutation = if matches!(request.status, FinishStatus::Completed) {
+                    self.verify_idle_workspace()?;
+                    Some(self.store.mutation_gate.enter(workspace)?)
+                } else {
+                    None
+                };
                 if matches!(request.status, FinishStatus::Completed) {
+                    self.verify_idle_workspace()?;
                     engineering::verify_completion(
                         &self.store,
                         &self.files,
@@ -1292,7 +1303,14 @@ mod tests {
             store.clone(),
             "desktop-mcp-http",
         );
+        let independent_store = Store::open(profile.path())?;
         let guard = store.mutation_gate.enter(&workspace.id)?;
+        assert!(
+            independent_store
+                .mutation_gate
+                .try_enter(&workspace.id)?
+                .is_none()
+        );
         let args = json!({"path":"marker.txt","content":"marker"});
         let blocked = second
             .invoke("write_file".to_owned(), args.as_object().unwrap().clone())
@@ -1322,6 +1340,12 @@ mod tests {
             )
             .await;
         assert!(!started.is_error.unwrap_or_default(), "{started:?}");
+        assert!(
+            independent_store
+                .mutation_gate
+                .try_enter(&workspace.id)?
+                .is_none()
+        );
         let id = started.structured_content.unwrap()["processId"]
             .as_str()
             .unwrap()
@@ -1345,6 +1369,12 @@ mod tests {
             )
             .await;
         assert_eq!(stopped.structured_content.unwrap()["stopped"], true);
+        assert!(
+            independent_store
+                .mutation_gate
+                .try_enter(&workspace.id)?
+                .is_some()
+        );
         assert_eq!(
             blocked.structured_content.unwrap()["error"]["code"],
             "CONFLICT"

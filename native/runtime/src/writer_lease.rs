@@ -17,41 +17,64 @@ use crate::{Result, RuntimeError, store::Store};
 
 const GRACE_MS: i64 = 60_000;
 
-/// Serializes synchronous mutation admission within the one profile owner.
-/// It does not certify process termination across owner crashes.
-#[derive(Default)]
+/// Live admission across native profile owners and separate Engineering CLI
+/// processes. Lock files are stable and never unlinked by admission. This is
+/// not durable termination evidence after a process or host crash.
 pub(crate) struct MutationGate {
-    active: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    directory: std::path::PathBuf,
 }
 
-pub(crate) struct MutationPermit<'a> {
-    gate: &'a MutationGate,
-    workspace: String,
+pub(crate) struct MutationPermit {
+    _lock: std::fs::File,
 }
 
 impl MutationGate {
-    pub(crate) fn try_enter(&self, workspace: &str) -> Result<Option<MutationPermit<'_>>> {
-        let mut active = self.active.lock().map_err(|_| RuntimeError::Unavailable)?;
-        if !active.insert(workspace.to_owned()) {
-            return Ok(None);
+    pub(crate) fn new(profile: &std::path::Path) -> Self {
+        Self {
+            directory: profile.join("workspace-mutation-locks"),
         }
-        Ok(Some(MutationPermit {
-            gate: self,
-            workspace: workspace.to_owned(),
-        }))
     }
 
-    pub(crate) fn enter(&self, workspace: &str) -> Result<MutationPermit<'_>> {
+    pub(crate) fn try_enter(&self, workspace: &str) -> Result<Option<MutationPermit>> {
+        use std::fs::{self, OpenOptions, TryLockError};
+        fs::create_dir_all(&self.directory)?;
+        if dunce::canonicalize(&self.directory)? != self.directory {
+            return Err(conflict("Workspace mutation lock directory is linked"));
+        }
+        #[cfg(windows)]
+        let _directories = crate::windows_process_authority::pin_directories(&self.directory)?;
+        let path = self.directory.join(format!("{}.lock", hash(workspace)));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            options
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let lock = options.open(&path)?;
+        if !crate::profiles::is_regular(&lock.metadata()?) {
+            return Err(conflict("Workspace mutation lock is not a regular file"));
+        }
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(MutationPermit { _lock: lock })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn enter(&self, workspace: &str) -> Result<MutationPermit> {
         self.try_enter(workspace)?
             .ok_or_else(|| conflict("Another workspace mutation is in progress"))
-    }
-}
-
-impl Drop for MutationPermit<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut active) = self.gate.active.lock() {
-            active.remove(&self.workspace);
-        }
     }
 }
 
