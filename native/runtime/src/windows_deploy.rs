@@ -13,6 +13,7 @@ mod legacy_cache;
 pub use legacy_cache::clean_legacy_update_cache;
 mod desktop_payload;
 pub use desktop_payload::remove_desktop_payload;
+pub(crate) use desktop_payload::verify_update_slot;
 mod service;
 pub use crate::windows_process_authority::bundled_service_pin;
 pub use service::{configure_service, verify_service_payload};

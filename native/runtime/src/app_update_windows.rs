@@ -10,7 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
@@ -24,7 +24,7 @@ use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{
         CREATE_NO_WINDOW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
     },
     UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
 };
@@ -237,6 +237,30 @@ fn active_slot(root: &Path, version: &str) -> Result<PathBuf> {
     ))
 }
 
+fn verified_active_slot(root: &Path, version: &str) -> Result<PathBuf> {
+    let image = active_slot(root, version)?;
+    let slot = image
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(RuntimeError::Unavailable)?;
+    crate::windows_deploy::verify_update_slot(slot, version)?;
+    Ok(image)
+}
+
+fn parent_image(parent: &OwnedHandle) -> Result<PathBuf> {
+    let mut path = vec![0u16; 32_768];
+    let mut length = path.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(parent.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(dunce::canonicalize(PathBuf::from(
+        std::ffi::OsString::from_wide(&path[..length as usize]),
+    ))?)
+}
+
 pub fn supported() -> bool {
     std::env::current_exe()
         .ok()
@@ -255,7 +279,7 @@ pub struct StagedUpdate {
 pub async fn stage(version: &str) -> Result<StagedUpdate> {
     let previous = dunce::canonicalize(std::env::current_exe()?)?;
     let root = installation_root(&previous)?;
-    if active_slot(&root, env!("CARGO_PKG_VERSION"))? != previous {
+    if verified_active_slot(&root, env!("CARGO_PKG_VERSION"))? != previous {
         return Err(denied(
             "Start the currently registered version before updating",
         ));
@@ -380,7 +404,7 @@ pub async fn apply_staged() -> Result<()> {
     let dir = worker.parent().ok_or(RuntimeError::Unavailable)?;
     let manifest = read_manifest(&dir.join(MANIFEST))?;
     if installation_root(&manifest.previous)? != manifest.root
-        || active_slot(&manifest.root, env!("CARGO_PKG_VERSION"))? != manifest.previous
+        || verified_active_slot(&manifest.root, env!("CARGO_PKG_VERSION"))? != manifest.previous
     {
         return Err(denied("The previous installation could not be verified"));
     }
@@ -395,6 +419,11 @@ pub async fn apply_staged() -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     let parent = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if parent_image(&parent)? != manifest.previous {
+        return Err(denied(
+            "The update worker parent is not the verified previous Desktop",
+        ));
+    }
     File::create_new(dir.join(READY))?.sync_all()?;
     let wait = unsafe { WaitForSingleObject(parent.as_raw_handle(), 90_000) };
     if wait == WAIT_TIMEOUT {
@@ -429,14 +458,14 @@ pub async fn apply_staged() -> Result<()> {
             }
         }
         silent_setup(&package, &manifest.root)?;
-        active_slot(&manifest.root, &latest.version)
+        verified_active_slot(&manifest.root, &latest.version)
     }
     .await;
     // Never restart an elevated process. This worker still has the original
     // desktop user's token; only NSIS may have requested OS elevation.
     let restart = match &result {
         Ok(path) => path.clone(),
-        Err(_) => active_slot(&manifest.root, env!("CARGO_PKG_VERSION"))
+        Err(_) => verified_active_slot(&manifest.root, env!("CARGO_PKG_VERSION"))
             .map_err(|_| RuntimeError::Conflict(
                 "Update failed and the previous active release could not be verified; see native/setup-last.log".to_owned()
             ))?,

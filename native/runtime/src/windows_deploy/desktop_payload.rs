@@ -145,6 +145,97 @@ pub(super) fn verify_installed(root: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
+/// Verify the native slot selected by Windows registration before an updater
+/// handoff or restart. The slot name binds the two digest prefixes; the full
+/// runtime and renderer hashes come from the manifest-bound build receipt.
+/// This is installed-byte consistency, not a substitute for authenticating
+/// the official downloaded Setup or trusting the installation directory.
+pub(crate) fn verify_update_slot(root: &Path, version: &str) -> Result<()> {
+    let _directories = pin_directories(root)?;
+    let slot = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid_payload)?;
+    let prefix = format!("{version}-");
+    let (runtime_prefix, manifest_prefix) = slot
+        .strip_prefix(&prefix)
+        .and_then(|value| value.split_once('-'))
+        .ok_or_else(invalid_payload)?;
+    let hex_prefix = |value: &str| {
+        value.len() == 12
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    if !hex_prefix(runtime_prefix) || !hex_prefix(manifest_prefix) {
+        return Err(invalid_payload());
+    }
+    let bytes =
+        read_small_file(&root.join(MANIFEST), MANIFEST_LIMIT)?.ok_or_else(invalid_payload)?;
+    let manifest_digest = hex::encode(Sha256::digest(&bytes));
+    if !manifest_digest.starts_with(manifest_prefix) {
+        return Err(invalid_payload());
+    }
+    let manifest = parse_manifest(&bytes)?;
+    if manifest.schema_version != 2 {
+        return Err(invalid_payload());
+    }
+    let _desktop = pin_directories(&root.join("desktop"))?;
+    let receipt_entry = manifest
+        .files
+        .iter()
+        .find(|entry| entry.path.eq_ignore_ascii_case(BUILD_INFO))
+        .ok_or_else(invalid_payload)?;
+    let receipt =
+        read_small_file(&root.join(BUILD_INFO), 16 * 1024)?.ok_or_else(invalid_payload)?;
+    if receipt.len() as u64 != receipt_entry.bytes
+        || !hex::encode(Sha256::digest(&receipt)).eq_ignore_ascii_case(&receipt_entry.sha256)
+    {
+        return Err(invalid_payload());
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Build {
+        schema_version: u32,
+        product: String,
+        host: String,
+        version: String,
+        renderer: String,
+        runtime_sha256: String,
+        desktop_sha256: String,
+    }
+    let build: Build = serde_json::from_slice(&receipt).map_err(|_| invalid_payload())?;
+    let entry = manifest
+        .files
+        .iter()
+        .find(|entry| entry.path.eq_ignore_ascii_case(ENTRY_POINT))
+        .ok_or_else(invalid_payload)?;
+    if build.schema_version != 1
+        || build.product != "lnwjud-desktop"
+        || build.host != "tauri"
+        || build.renderer != "original-react"
+        || build.version != version
+        || build.runtime_sha256.len() != 64
+        || !build
+            .runtime_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || !build.runtime_sha256.starts_with(runtime_prefix)
+        || !build.desktop_sha256.eq_ignore_ascii_case(&entry.sha256)
+    {
+        return Err(invalid_payload());
+    }
+    verify(
+        &root.join("lnwjud-runtime.exe"),
+        &build.runtime_sha256,
+        io::sink(),
+    )?;
+    for entry in &manifest.files {
+        verify_entry(root, entry, io::sink())?;
+    }
+    Ok(())
+}
+
 fn verify_entry(root: &Path, entry: &Entry, output: impl io::Write) -> Result<()> {
     let path = root.join(&entry.path);
     let _parents = pin_directories(path.parent().ok_or_else(invalid_payload)?)?;
@@ -239,6 +330,57 @@ mod tests {
             (LEGACY_ARCHIVE, b"archive"),
         ];
         assert!(parse_manifest(&manifest_bytes(1, &legacy)).is_ok());
+    }
+
+    #[test]
+    fn updater_rejects_corrupted_or_mismatched_installed_slots() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let runtime = b"runtime";
+        let desktop = b"desktop";
+        let runtime_sha = hex::encode(Sha256::digest(runtime));
+        let desktop_sha = hex::encode(Sha256::digest(desktop));
+        let build = serde_json::to_vec(&json!({
+            "schemaVersion": 1, "product": "lnwjud-desktop", "host": "tauri",
+            "version": "6.0.0", "renderer": "original-react",
+            "desktopSha256": desktop_sha, "runtimeSha256": runtime_sha
+        }))
+        .unwrap();
+        let bytes = manifest_bytes(2, &[(ENTRY_POINT, desktop), (BUILD_INFO, &build)]);
+        let manifest_sha = hex::encode(Sha256::digest(&bytes));
+        let slot = fixture.path().join(format!(
+            "6.0.0-{}-{}",
+            &runtime_sha[..12],
+            &manifest_sha[..12]
+        ));
+        fs::create_dir_all(slot.join("desktop"))?;
+        fs::write(slot.join("lnwjud-runtime.exe"), runtime)?;
+        fs::write(slot.join(ENTRY_POINT), desktop)?;
+        fs::write(slot.join(BUILD_INFO), &build)?;
+        fs::write(slot.join(MANIFEST), &bytes)?;
+        verify_update_slot(&slot, "6.0.0")?;
+        assert!(verify_update_slot(&slot, "6.0.1").is_err());
+        for (file, original, modified) in [
+            (
+                "lnwjud-runtime.exe",
+                runtime.as_slice(),
+                b"runtimE".as_slice(),
+            ),
+            (ENTRY_POINT, desktop.as_slice(), b"desktoP".as_slice()),
+            (BUILD_INFO, build.as_slice(), b"{}"),
+            (MANIFEST, bytes.as_slice(), b"{}"),
+        ] {
+            fs::write(slot.join(file), modified)?;
+            assert!(
+                verify_update_slot(&slot, "6.0.0").is_err(),
+                "accepted changed {file}"
+            );
+            fs::write(slot.join(file), original)?;
+            verify_update_slot(&slot, "6.0.0")?;
+        }
+        let renamed = fixture.path().join("6.0.0-000000000000-000000000000");
+        fs::rename(&slot, &renamed)?;
+        assert!(verify_update_slot(&renamed, "6.0.0").is_err());
+        Ok(())
     }
 
     #[test]
