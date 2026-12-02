@@ -240,6 +240,26 @@ impl Policy {
     }
 }
 
+pub(super) fn starts_workspace_mutation(name: &str, arguments: &Map<String, Value>) -> bool {
+    matches!(
+        name,
+        "write_file"
+            | "edit_file"
+            | "restore_checkpoint"
+            | "shell"
+            | "process_start"
+            | "project_test"
+            | "project_build"
+            | "project_lint"
+            | "project_typecheck"
+            | "engineering_start_task"
+    ) || (name == "git"
+        && !arguments
+            .get("operation")
+            .and_then(Value::as_str)
+            .is_some_and(|operation| operation.trim().eq_ignore_ascii_case("status")))
+}
+
 fn has_native_approval(name: &str) -> bool {
     matches!(
         name,

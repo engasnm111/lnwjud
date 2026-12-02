@@ -235,6 +235,26 @@ impl McpHost {
         Ok(host)
     }
 
+    fn verify_idle_workspace(&self) -> Result<()> {
+        let workspace = &self.files.workspace().id;
+        if self
+            .store
+            .desktop_processes
+            .blocks_workspace_mutation(workspace)
+            || self
+                .store
+                .mcp_processes
+                .has_active_in_workspace(workspace)?
+            || self.store.legacy_writer_is_active(workspace)?
+            || crate::jobs::active_in_workspace(&*self.store.connection()?, workspace)?
+        {
+            return Err(RuntimeError::Conflict(
+                "Workspace has an active managed writer or engineering job".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_development_mutation(
         &self,
         proof: Option<&crate::goals::GoalLeaseProof>,
@@ -397,6 +417,13 @@ impl McpHost {
             let _handoff = handoff;
             let (scoped, policy) = host.admit(&name, &arguments)?;
             let workspace = scoped.files.workspace().id.clone();
+            let _mutation = if policy::starts_workspace_mutation(&name, &arguments) {
+                let guard = scoped.store.mutation_gate.enter(&workspace)?;
+                scoped.verify_idle_workspace()?;
+                Some(guard)
+            } else {
+                None
+            };
             let activity =
                 scoped
                     .store
@@ -1238,6 +1265,104 @@ mod tests {
         assert!(!allowed.is_error.unwrap_or_default(), "{allowed:?}");
         assert_eq!(allowed.structured_content.unwrap()["exitCode"], 0);
         assert!(std::fs::read_to_string(project.path().join("marker.txt"))?.contains("verified"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workspace_mutation_gate_blocks_other_sessions_and_managed_processes() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let independent = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let workspace = store.register_workspace(project.path())?;
+        let other = store.register_workspace(independent.path())?;
+        {
+            let db = store.connection()?;
+            write_setting(&db, "permission_profile", "full")?;
+            write_setting(&db, "desktop_full_bypass_all", "true")?;
+        }
+        let host = McpHost::new(
+            WorkspaceFiles::open(workspace.clone())?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        let second = host.clone().with_new_session();
+        let independent_host = McpHost::new(
+            WorkspaceFiles::open(other)?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        let guard = store.mutation_gate.enter(&workspace.id)?;
+        let args = json!({"path":"marker.txt","content":"marker"});
+        let blocked = second
+            .invoke("write_file".to_owned(), args.as_object().unwrap().clone())
+            .await;
+        assert_eq!(
+            blocked.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert!(!project.path().join("marker.txt").exists());
+        let allowed = independent_host
+            .invoke("write_file".to_owned(), args.as_object().unwrap().clone())
+            .await;
+        assert!(!allowed.is_error.unwrap_or_default(), "{allowed:?}");
+        assert!(independent.path().join("marker.txt").exists());
+        drop(guard);
+        let started = host
+            .invoke(
+                "process_start".to_owned(),
+                if cfg!(windows) {
+                    json!({"executable":"ping.exe","args":["-n","30","127.0.0.1"]})
+                } else {
+                    json!({"executable":"/bin/sleep","args":["30"]})
+                }
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .await;
+        assert!(!started.is_error.unwrap_or_default(), "{started:?}");
+        let id = started.structured_content.unwrap()["processId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let blocked = second
+            .invoke("write_file".to_owned(), args.as_object().unwrap().clone())
+            .await;
+        let shell = second
+            .invoke(
+                "shell".to_owned(),
+                json!({"command":"echo marker > shell.txt"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .await;
+        let stopped = host
+            .invoke(
+                "process_stop".to_owned(),
+                json!({"processId":id}).as_object().unwrap().clone(),
+            )
+            .await;
+        assert_eq!(stopped.structured_content.unwrap()["stopped"], true);
+        assert_eq!(
+            blocked.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert_eq!(
+            shell.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert!(!project.path().join("marker.txt").exists());
+        assert!(!project.path().join("shell.txt").exists());
+        let after = second
+            .invoke("write_file".to_owned(), args.as_object().unwrap().clone())
+            .await;
+        assert!(!after.is_error.unwrap_or_default(), "{after:?}");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("marker.txt"))?,
+            "marker"
+        );
         Ok(())
     }
 

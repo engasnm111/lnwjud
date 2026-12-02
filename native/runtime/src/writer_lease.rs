@@ -17,6 +17,44 @@ use crate::{Result, RuntimeError, store::Store};
 
 const GRACE_MS: i64 = 60_000;
 
+/// Serializes synchronous mutation admission within the one profile owner.
+/// It does not certify process termination across owner crashes.
+#[derive(Default)]
+pub(crate) struct MutationGate {
+    active: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+pub(crate) struct MutationPermit<'a> {
+    gate: &'a MutationGate,
+    workspace: String,
+}
+
+impl MutationGate {
+    pub(crate) fn try_enter(&self, workspace: &str) -> Result<Option<MutationPermit<'_>>> {
+        let mut active = self.active.lock().map_err(|_| RuntimeError::Unavailable)?;
+        if !active.insert(workspace.to_owned()) {
+            return Ok(None);
+        }
+        Ok(Some(MutationPermit {
+            gate: self,
+            workspace: workspace.to_owned(),
+        }))
+    }
+
+    pub(crate) fn enter(&self, workspace: &str) -> Result<MutationPermit<'_>> {
+        self.try_enter(workspace)?
+            .ok_or_else(|| conflict("Another workspace mutation is in progress"))
+    }
+}
+
+impl Drop for MutationPermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.gate.active.lock() {
+            active.remove(&self.workspace);
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Proof {

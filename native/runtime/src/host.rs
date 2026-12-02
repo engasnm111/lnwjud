@@ -1707,6 +1707,16 @@ impl ProfileHost {
                 let result = host
                     .registered_files(&workspace_id)
                     .and_then(|files| {
+                        let _mutation = host.state.mutation_gate.enter(&workspace_id)?;
+                        if host
+                            .state
+                            .mcp_processes
+                            .has_active_in_workspace(&workspace_id)?
+                        {
+                            return Err(RuntimeError::Conflict(
+                                "Stop the MCP process before restoring a checkpoint".to_owned(),
+                            ));
+                        }
                         file_edit::restore_confirmed(
                             &host.state,
                             &files,

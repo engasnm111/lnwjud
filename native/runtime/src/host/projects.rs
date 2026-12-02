@@ -118,6 +118,7 @@ impl ProfileHost {
         id: &str,
         archived: bool,
     ) -> Result<WorkspaceRegistration> {
+        let _mutation = self.state.mutation_gate.enter(id)?;
         let mut database = self.state.connection()?;
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let registration = manageable_workspace(&transaction, id)?;
@@ -157,6 +158,7 @@ impl ProfileHost {
                 "Removing a workspace registration requires confirmation".to_owned(),
             ));
         }
+        let _mutation = self.state.mutation_gate.enter(id)?;
         let mut database = self.state.connection()?;
         manageable_workspace(&database, id)?;
         self.require_idle_project(&database, id)?;

@@ -43,6 +43,7 @@ pub struct Store {
     pub(crate) update_shutdown: tokio::sync::watch::Sender<bool>,
     pub(crate) mcp_processes: Arc<crate::mcp::ManagedMcpProcesses>,
     pub(crate) desktop_processes: Arc<crate::processes::ManagedProcesses>,
+    pub(crate) mutation_gate: crate::writer_lease::MutationGate,
 }
 
 impl Store {
@@ -63,6 +64,7 @@ impl Store {
             update_shutdown: tokio::sync::watch::channel(false).0,
             mcp_processes: Arc::default(),
             desktop_processes: Arc::default(),
+            mutation_gate: Default::default(),
         })
     }
 

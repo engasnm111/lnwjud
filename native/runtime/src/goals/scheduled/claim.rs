@@ -52,6 +52,7 @@ impl Store {
                 "Scheduled continuation belongs to another workspace",
             ));
         }
+        let mutation = self.mutation_gate.try_enter(workspace)?;
         let mut connection = self.connection()?;
         let db = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let continuation = select(&db, workspace, actor, Selector::Id(id))?;
@@ -74,6 +75,7 @@ impl Store {
             actor,
             duration,
             OffsetDateTime::now_utc(),
+            mutation.is_none(),
         )?;
         db.commit()?;
         Ok(response)
@@ -88,6 +90,7 @@ fn claim_recurring(
     actor: &str,
     duration: i64,
     now: OffsetDateTime,
+    mutation_busy: bool,
 ) -> Result<Value> {
     let status = continuation.status()?;
     if matches!(
@@ -184,7 +187,8 @@ fn claim_recurring(
         Err(RuntimeError::Conflict(_)) => false,
         Err(error) => return Err(error),
     };
-    if !providers_ready
+    if mutation_busy
+        || !providers_ready
         || jobs::active_in_workspace(db, &goal.workspace_id)?
         || store
             .desktop_processes
@@ -304,6 +308,87 @@ fn busy(
     response["retryAfterSeconds"] = retry.max(1).into();
     response["nextRequiredAction"] = "return_without_mutation_and_wait_for_next_interval".into();
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn due_claim_preserves_current_lease_while_workspace_mutation_is_active() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let workspace = store.register_workspace(project.path())?.id;
+        let actor = "fixture-owner";
+        let goal = store.run_goal(
+            &workspace,
+            actor,
+            serde_json::from_value(json!({
+                "goalKey":"scheduled-mutation-fence", "objective":"Validate scheduling",
+                "scheduledContinuation":"auto"
+            }))
+            .unwrap(),
+        )?;
+        let prepared = store.prepare_scheduled_continuation(&workspace, actor, serde_json::from_value(json!({
+            "goalId":goal["goalId"], "leaseToken":goal["leaseToken"], "expectedRevision":goal["revision"],
+            "currentPhase":"validation", "summary":"Fixture ready", "nextAction":"Continue validation"
+        })).unwrap())?;
+        let id = prepared["continuation"]["continuationId"].as_str().unwrap();
+        let due = prepared["continuation"]["dueAt"].as_str().unwrap();
+        store.record_schedule_receipt(
+            &workspace,
+            actor,
+            serde_json::from_value(json!({
+                "continuationId":id, "expectedVersion":0, "outcome":"created",
+                "nativeTaskId":"fixture-hourly-task", "dueAt":due, "runsOn":"unverified"
+            }))
+            .unwrap(),
+        )?;
+        {
+            let db = store.connection()?;
+            let now = OffsetDateTime::now_utc();
+            db.execute(
+                "UPDATE goal_scheduled_continuations SET due_at=?2 WHERE id=?1",
+                params![id, timestamp(now - Duration::minutes(1))?],
+            )?;
+            db.execute(
+                "UPDATE goals SET lease_expires_at=?2 WHERE id=?1",
+                params![
+                    goal["goalId"].as_str().unwrap(),
+                    timestamp(now - Duration::seconds(1))?
+                ],
+            )?;
+        }
+        let guard = store.mutation_gate.enter(&workspace)?;
+        let claim = || {
+            store.claim_scheduled_continuation(
+                &workspace,
+                actor,
+                serde_json::from_value(
+                    json!({"continuationId":id,"goalId":goal["goalId"],"workspaceId":workspace}),
+                )
+                .unwrap(),
+            )
+        };
+        let busy = claim()?;
+        assert_eq!(busy["outcome"], "worker_busy_noop");
+        assert!(busy.get("leaseToken").is_none());
+        assert_eq!(busy["goal"]["leaseGeneration"], goal["leaseGeneration"]);
+        assert_eq!(busy["continuation"]["nativeTaskId"], "fixture-hourly-task");
+        drop(guard);
+        let acquired = claim()?;
+        assert_eq!(acquired["outcome"], "recurring_acquired");
+        assert_eq!(
+            acquired["leaseGeneration"],
+            goal["leaseGeneration"].as_i64().unwrap() + 1
+        );
+        assert_eq!(
+            acquired["continuation"]["nativeTaskId"],
+            "fixture-hourly-task"
+        );
+        Ok(())
+    }
 }
 
 fn timestamp(time: OffsetDateTime) -> Result<String> {
