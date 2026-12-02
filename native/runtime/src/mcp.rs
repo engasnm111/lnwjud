@@ -239,6 +239,19 @@ impl McpHost {
         &self,
         proof: Option<&crate::goals::GoalLeaseProof>,
     ) -> Result<()> {
+        self.verify_goal_mutation(proof)?;
+        if self
+            .store
+            .legacy_writer_is_active(&self.files.workspace().id)?
+        {
+            return Err(RuntimeError::Conflict(
+                "A writer from the previous profile still owns this workspace".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_goal_mutation(&self, proof: Option<&crate::goals::GoalLeaseProof>) -> Result<()> {
         let mut database = self.store.connection()?;
         let transaction =
             database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1216,6 +1229,86 @@ mod tests {
         assert!(!allowed.is_error.unwrap_or_default(), "{allowed:?}");
         assert_eq!(allowed.structured_content.unwrap()["exitCode"], 0);
         assert!(std::fs::read_to_string(project.path().join("marker.txt"))?.contains("verified"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrated_writer_blocks_new_development_work_until_legacy_calls_are_reconciled()
+    -> Result<()> {
+        let generation = tempfile::tempdir()?;
+        let legacy = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let data = generation.path().join("profile");
+        let store = Arc::new(Store::open(&data)?);
+        let workspace = store.register_workspace(project.path())?;
+        let source = dunce::canonicalize(legacy.path())?;
+        std::fs::write(
+            generation.path().join("prepared.json"),
+            serde_json::to_vec(&json!({
+                "preparedDataPath": dunce::canonicalize(&data)?,
+                "sourceDataPath": source,
+            }))
+            .unwrap(),
+        )?;
+        let database = rusqlite::Connection::open(source.join("workspace-writer-leases.sqlite"))?;
+        database.execute_batch(
+            "CREATE TABLE workspace_writer_calls (workspace_id TEXT NOT NULL);
+             CREATE TABLE workspace_writer_leases (
+               workspace_id TEXT NOT NULL, lease_id TEXT, expires_at INTEGER NOT NULL
+             );",
+        )?;
+        database.execute(
+            "INSERT INTO workspace_writer_leases VALUES (?1, 'legacy-owner', 4102444800000)",
+            [&workspace.id],
+        )?;
+        {
+            let db = store.connection()?;
+            write_setting(&db, "permission_profile", "full")?;
+            write_setting(&db, "desktop_full_bypass_all", "true")?;
+        }
+        let host = McpHost::new(
+            WorkspaceFiles::open(workspace.clone())?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        let call = |name: &str, arguments: Value| {
+            host.invoke(name.to_owned(), arguments.as_object().unwrap().clone())
+        };
+        let command = json!({"command":"echo verified > marker.txt"});
+        let blocked = call("shell", command.clone()).await;
+        assert_eq!(
+            blocked.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert!(!project.path().join("marker.txt").exists());
+        let start = call(
+            "process_start",
+            json!({"executable":std::env::current_exe()?, "args":["--list"]}),
+        )
+        .await;
+        assert_eq!(
+            start.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        database.execute("UPDATE workspace_writer_leases SET expires_at = 0", [])?;
+        database.execute(
+            "INSERT INTO workspace_writer_calls VALUES (?1)",
+            [&workspace.id],
+        )?;
+        let blocked = call("shell", command.clone()).await;
+        assert_eq!(
+            blocked.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert!(!project.path().join("marker.txt").exists());
+
+        // The fixture simulates reconciliation by the legacy owner. Native
+        // admission is read-only and never clears those reservations itself.
+        database.execute("DELETE FROM workspace_writer_calls", [])?;
+        let allowed = call("shell", command).await;
+        assert!(!allowed.is_error.unwrap_or_default(), "{allowed:?}");
+        assert_eq!(allowed.structured_content.unwrap()["exitCode"], 0);
+        assert!(project.path().join("marker.txt").exists());
         Ok(())
     }
 

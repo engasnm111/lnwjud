@@ -323,6 +323,11 @@ fn reserve(
         gate_id,
         &policy_digest,
     )?;
+    if store.legacy_writer_is_active(workspace)? {
+        return Err(conflict(
+            "A writer from the previous profile still owns this workspace",
+        ));
+    }
     if crate::jobs::active_in_workspace(&transaction, workspace)? {
         return Err(conflict(
             "An Engineering check is already in progress in this workspace",

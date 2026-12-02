@@ -216,7 +216,9 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
         "process_stop" => {
             let input: ProcessId = decode(arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
-            host.verify_development_mutation(input.goal_lease.as_ref())?;
+            // Stopping an owned native process must remain possible while a
+            // legacy writer is being reconciled; it does not start new work.
+            host.verify_goal_mutation(input.goal_lease.as_ref())?;
             host.processes.stop(
                 &host.files.workspace().id,
                 host.session_id(),

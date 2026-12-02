@@ -475,6 +475,11 @@ pub(crate) fn authorize_action(
     let mut connection = store.connection()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_no_rolling_mutation_owner(&transaction, workspace)?;
+    if store.legacy_writer_is_active(workspace)? {
+        return Err(RuntimeError::Conflict(
+            "A writer from the previous profile still owns this workspace".to_owned(),
+        ));
+    }
     if crate::jobs::active_in_workspace(&transaction, workspace)? {
         return Err(RuntimeError::Conflict(
             "A contained Engineering process is active in this workspace".to_owned(),
