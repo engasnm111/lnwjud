@@ -628,12 +628,17 @@ async fn save_observation(
             } else {
                 None
             };
-            let state = if output_digest.is_some() {
-                "completed"
-            } else {
-                "failed"
+            // Use the same terminal rule as background reconciliation. A
+            // successful process is not a failed check simply because its
+            // output is still being finalized or the output RPC failed.
+            let observation = Observation::Terminal {
+                completed,
+                exit_code,
             };
-            (state, Some(exit_code), output_digest)
+            match maintenance_terminal(&observation, output_digest.is_some()) {
+                Some((state, exit_code)) => (state, exit_code, output_digest),
+                None => ("unknown", None, None),
+            }
         }
         _ => ("unknown", None, None),
     };

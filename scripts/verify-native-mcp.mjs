@@ -55,6 +55,7 @@ try {
       assert.ok(project.id);
       const marker = join(desktopProfile, 'profile-stdio-v1.json');
       assert.ok((await readFile(marker, 'utf8')).trim().length > 32);
+      let disconnectedJob;
       await withHost(['--mcp-stdio', '--data-path', desktopProfile, '--workspace', workspace], (adapter) =>
         verifyStdio(adapter, undefined, async (send) => {
           const args = { workspaceId: project.id, path: 'approved.md', content: 'อนุมัติแล้ว\n', userConfirmed: true };
@@ -133,9 +134,13 @@ try {
           assert.equal(await readFile(join(workspace, 'approved.md'), 'utf8'), args.content);
           observeTools('write_file', 'edit_file', 'list_checkpoints', 'restore_checkpoint');
           if (verifyWindowsEngineering) {
-            await verifyContainedJob(send, desktopProfile, workspace, project.id);
+            disconnectedJob = await verifyContainedJob(send, desktopProfile, workspace, project.id);
           }
         }));
+      if (verifyWindowsEngineering) {
+        assert.ok(disconnectedJob, 'Expected an owned timeout job before disconnect');
+        await verifyDisconnectedJob(desktopProfile, disconnectedJob);
+      }
       const denied = spawnSync(binary,
         ['--mcp-stdio', '--data-path', desktopProfile, '--workspace', folder],
         { encoding: 'utf8', timeout: 5_000, windowsHide: true });
@@ -399,9 +404,9 @@ async function verifyContainedJob(send, profile, workspace, workspaceId) {
     expectedUserIntentRevision: goal.userIntentRevision,
   };
   const jobId = randomUUID();
-  function job(action, expectedRevision = access.expectedRevision) {
+  function job(action, expectedRevision = access.expectedRevision, id = jobId, expectedUserIntentRevision = access.expectedUserIntentRevision) {
     const child = spawnSync(binary, ['--data-path', profile, '--workspace', workspace, '--engineering-job'], {
-      input: JSON.stringify({ client: 'stdio', access: { ...access, expectedRevision }, jobId, action }),
+      input: JSON.stringify({ client: 'stdio', access: { ...access, expectedRevision, expectedUserIntentRevision }, jobId: id, action }),
       windowsHide: true, encoding: 'utf8', timeout: 25000,
     });
     assert.equal(child.status, 0, child.stderr);
@@ -457,6 +462,14 @@ async function verifyContainedJob(send, profile, workspace, workspaceId) {
     assert.equal(staleGate.status, 'stale');
     assert.equal(revised.engineering.gates.find((gate) => gate.id === 'docs_impact').status, 'passed');
     console.log('Verified the Windows containment service, immutable job retry, local review, and selective intent revision.');
+    // This bounded job must outlive the one-shot submission and STDIO adapter.
+    // Observe its terminal database state only after that adapter disconnects.
+    const timeoutId = randomUUID();
+    const timed = job({ type: 'run', gateId: 'restart_persistence', executable: process.execPath,
+      arguments: ['-e', 'setTimeout(() => {}, 30000)'], timeoutMs: 5000,
+    }, revised.revision, timeoutId, revised.userIntentRevision);
+    assert.equal(timed.state, 'running', JSON.stringify(timed));
+    return timeoutId;
   } catch (error) {
     try {
       job({ type: 'cancel' });
@@ -464,6 +477,28 @@ async function verifyContainedJob(send, profile, workspace, workspaceId) {
       console.error('The isolated Windows proof fixture could not cancel its check.');
     }
     throw error;
+  }
+}
+
+async function verifyDisconnectedJob(profile, jobId) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const database = new DatabaseSync(join(profile, 'lnwjud.sqlite'), { readOnly: true });
+  try {
+    const read = database.prepare('SELECT state, exit_code AS exitCode, output_digest AS outputDigest FROM native_engineering_jobs WHERE id = ?');
+    const deadline = Date.now() + 45000;
+    let row;
+    do {
+      row = read.get(jobId);
+      assert.ok(row, 'The disconnected native job disappeared');
+      if (['completed', 'failed', 'not_started'].includes(row.state)) break;
+      await new Promise(resolve => globalThis.setTimeout(resolve, 200));
+    } while (Date.now() < deadline);
+    assert.equal(row.state, 'failed', 'No automatic authenticated terminal reconciliation: ' + JSON.stringify(row));
+    assert.equal(row.exitCode, 1);
+    assert.equal(row.outputDigest, null);
+    console.log('Verified an owned Windows timeout is reconciled after STDIO disconnect, without inspection, another writer, or cancellation.');
+  } finally {
+    database.close();
   }
 }
 
