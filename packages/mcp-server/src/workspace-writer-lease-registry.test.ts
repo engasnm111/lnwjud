@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SqliteWorkspaceWriterLease, type WorkspaceWriterLeaseProof } from '@lnwjud/capabilities';
 import { ActivityTracker } from './activity-tracker.js';
+import { startMcpHttp } from './http.js';
 import { ToolRegistry } from './tool-registry.js';
 
 const roots: string[] = [];
@@ -50,6 +52,38 @@ async function fixture(): Promise<{
 }
 
 describe('workspace writer lease control through the registry', () => {
+  it('returns a schema-valid release receipt through the real MCP HTTP SDK', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lnwjud-http-lease-'));
+    roots.push(root);
+    const lease = new SqliteWorkspaceWriterLease(path.join(root, 'leases.sqlite'));
+    const handle = await startMcpHttp({
+      port: 0,
+      actor: { clientId: 'lease-http-client', clientName: 'lease-http-client', sessionId: 'lease-http-session' },
+      services: { workspaceWriterLease: lease },
+      authorizationModeProvider: () => 'full_bypass',
+    });
+    const client = new Client({ name: 'lease-http-regression', version: '1.0.0' },
+      { versionNegotiation: { mode: { pin: '2026-07-28' } } });
+    try {
+      await client.connect(new StreamableHTTPClientTransport(handle.endpoint));
+      const acquired = await client.callTool({ name: 'workspace_writer_lease_acquire',
+        arguments: { workspaceId: 'workspace-http', ttlSeconds: 60 } });
+      expect(acquired.isError).not.toBe(true);
+      const proof = acquired.structuredContent as unknown as WorkspaceWriterLeaseProof;
+      expect(proof.leaseToken).toEqual(expect.any(String));
+      const released = await client.callTool({ name: 'workspace_writer_lease_release',
+        arguments: { workspaceId: 'workspace-http', writerLease: proof } });
+      expect(released.isError).not.toBe(true);
+      expect(released.structuredContent).toEqual({ workspaceId: 'workspace-http', released: true,
+        generation: proof.generation });
+      expect(await lease.inspect('workspace-http')).toMatchObject({ ok: true, value: { state: 'unleased' } });
+      expect(JSON.stringify(released)).not.toContain(proof.leaseToken);
+    } finally {
+      await client.close().catch(() => undefined);
+      await handle.close();
+    }
+  });
+
   it('releases a freshly acquired proof through the control handler', async () => {
     const f = await fixture();
     const released = await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }));
