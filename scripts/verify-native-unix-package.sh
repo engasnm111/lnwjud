@@ -19,7 +19,10 @@ case "$(uname -m)" in
 esac
 work=$(mktemp -d)
 mounted=false
+installed_deb=false
+installed_candidate=false
 cleanup() {
+    if "$installed_deb"; then sudo dpkg --remove lnwjud || return 1; fi
     if "$mounted"; then
         hdiutil detach "$work/mount" || return 1
     fi
@@ -53,6 +56,29 @@ case "$(uname -s)" in
         dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
             --desktop "$install/lnwjud" --runtime "$install/lnwjud-runtime" \
             --output "$evidence/packaged-desktop.json"
+        # Only a disposable hosted runner may modify the system package database.
+        if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            if dpkg-query -W lnwjud >/dev/null 2>&1 || [ -e /opt/lnwjud ] || [ -L /opt/lnwjud ]; then
+                printf '%s\n' 'Refusing to replace an existing lnwjud installation.' >&2
+                exit 1
+            fi
+            installed_deb=true
+            sudo dpkg --install "$package"
+            test "$(dpkg-query -W -f='${Status}' lnwjud)" = 'install ok installed'
+            test "$(dpkg-query -W -f='${Version}' lnwjud)" = "$version"
+            cmp "$runtime" /opt/lnwjud/lnwjud-runtime
+            cmp "$desktop" /opt/lnwjud/lnwjud
+            test "$(/usr/bin/lnwjud-mcp-stdio --version)" = "lnwjud-runtime $version"
+            dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
+                --desktop /opt/lnwjud/lnwjud --runtime /opt/lnwjud/lnwjud-runtime \
+                --output "$evidence/system-installed-desktop.json"
+            node "$project/scripts/verify-native-legacy-profiles.mjs" /opt/lnwjud/lnwjud-runtime v5.9.7
+            sudo dpkg --remove lnwjud
+            installed_deb=false
+            test ! -e /usr/bin/lnwjud
+            test ! -e /usr/bin/lnwjud-runtime
+            installed_candidate=true
+        fi
         image="$work/packages/$base.AppImage"
         test -x "$image"
         mkdir "$work/appimage"
@@ -84,6 +110,12 @@ case "$(uname -s)" in
         cmp "$app/Contents/Info.plist" "$mountedApp/Contents/Info.plist"
         cmp "$app/Contents/MacOS/lnwjud" "$mountedApp/Contents/MacOS/lnwjud"
         cmp "$app/Contents/MacOS/lnwjud-runtime" "$mountedApp/Contents/MacOS/lnwjud-runtime"
+        mkdir "$work/Applications"
+        ditto "$mountedApp" "$work/Applications/lnwjud.app"
+        installedApp="$work/Applications/lnwjud.app"
+        codesign --verify --deep --strict "$installedApp"
+        cmp "$mountedApp/Contents/MacOS/lnwjud" "$installedApp/Contents/MacOS/lnwjud"
+        cmp "$mountedApp/Contents/MacOS/lnwjud-runtime" "$installedApp/Contents/MacOS/lnwjud-runtime"
         hdiutil detach "$work/mount"
         mounted=false
         # Signing may change the executable byte hashes. Probe the signed
@@ -91,22 +123,37 @@ case "$(uname -s)" in
         node "$project/scripts/verify-native-desktop-candidate.mjs" \
             --desktop "$app/Contents/MacOS/lnwjud" --runtime "$app/Contents/MacOS/lnwjud-runtime" \
             --output "$evidence/packaged-desktop.json"
+        node "$project/scripts/verify-native-desktop-candidate.mjs" \
+            --desktop "$installedApp/Contents/MacOS/lnwjud" --runtime "$installedApp/Contents/MacOS/lnwjud-runtime" \
+            --output "$evidence/system-installed-desktop.json"
+        node "$project/scripts/verify-native-legacy-profiles.mjs" "$installedApp/Contents/MacOS/lnwjud-runtime" v5.9.7
+        installed_candidate=true
         ;;
     *) printf '%s\n' 'Unix package exercise requires Linux or macOS.' >&2; exit 1 ;;
 esac
 # Reuse the actual startup receipt and bind each candidate package to its hash.
 # Linux exercises the DEB and the actual pinned-runtime AppImage launcher.
-node --input-type=module - "$work/packages" "$evidence" <<'EOF'
+node --input-type=module - "$work/packages" "$evidence" "$installed_candidate" <<'EOF'
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 import {readFile,readdir,stat,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import process from 'node:process';
-const [packages,evidence]=process.argv.slice(2);
+const [packages,evidence,installed]=process.argv.slice(2);
 const launch=JSON.parse(await readFile(join(evidence,'packaged-desktop.json'),'utf8'));
 assert.equal(launch.rendererStarted,true);
 assert.equal(launch.releaseParityVerified,false);
+const installedChecks=[];
+if(installed==='true'){
+ const receipt=JSON.parse(await readFile(join(evidence,'system-installed-desktop.json'),'utf8'));
+ assert.equal(receipt.rendererStarted,true);
+ assert.equal(receipt.releaseParityVerified,false);
+ assert.equal(receipt.sourceCommit,launch.sourceCommit);
+ assert.equal(receipt.build.runtimeSha256,launch.build.runtimeSha256);
+ assert.equal(receipt.build.desktopSha256,launch.build.desktopSha256);
+ installedChecks.push(process.platform==='darwin'?'dmg-copied-install':'deb-system-install-remove','installed-legacy-profile-fixture');
+}
 const names=(await readdir(packages)).filter(name=>/-candidate\.(deb|dmg|zip|AppImage)$/.test(name)).sort();
 assert.equal(names.length,2);
 if(process.platform==='linux'){
@@ -127,8 +174,8 @@ await writeFile(join(evidence,'unix-package.json'),JSON.stringify({
  schemaVersion:1,mode:'native-package-fixture',releaseParity:false,
  sourceCommit:launch.sourceCommit,sourceDirty:launch.sourceDirty,platform:launch.platform,architecture:launch.architecture,
  artifacts,packagedBuild:launch.build,rendererStarted:true,
- checks:process.platform==='darwin'?['archive-launch','dmg-bundle','ad-hoc-signature','stdio-launcher']:['deb-layout','extracted-launch','binary-digests','stdio-launcher','appimage-extract','appimage-launch','appimage-stdio'],
- notCovered:process.platform==='darwin'?['notarization','real-upgrade','public-updater']:['system-install','real-upgrade','public-updater','appimage-fuse-mount'],
+ checks:[...(process.platform==='darwin'?['archive-launch','dmg-bundle','ad-hoc-signature','stdio-launcher']:['deb-layout','extracted-launch','binary-digests','stdio-launcher','appimage-extract','appimage-launch','appimage-stdio']),...installedChecks],
+ notCovered:process.platform==='darwin'?['notarization','real-upgrade','public-updater']:[...(installed==='true'?[]:['system-install']),'real-upgrade','public-updater','appimage-fuse-mount'],
 },null,2)+'\n',{flag:'wx'});
 EOF
 
