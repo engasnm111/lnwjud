@@ -485,7 +485,7 @@ async function verifyContainedJob(send, profile, workspace, workspaceId) {
 
 async function verifyDisconnectedJob(profile, jobId) {
   const { DatabaseSync } = await import('node:sqlite');
-  const database = new DatabaseSync(join(profile, 'lnwjud.sqlite'), { readOnly: true });
+  const database = new DatabaseSync(join(profile, 'lnwjud.sqlite'), { readOnly: true, timeout: 3000 });
   try {
     const read = database.prepare('SELECT state, exit_code AS exitCode, output_digest AS outputDigest FROM native_engineering_jobs WHERE id = ?');
     const deadline = Date.now() + 45000;
