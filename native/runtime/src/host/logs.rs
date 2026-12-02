@@ -188,7 +188,7 @@ impl LiveLogs {
             entries.extend(legacy_work_log(&database, workspace, Some(session), limit)?);
             entries
         };
-        entries.sort_by(|left, right| right["timestamp"].as_str().cmp(&left["timestamp"].as_str()));
+        entries.sort_by_cached_key(|entry| std::cmp::Reverse(log_timestamp(entry)));
         entries.truncate(usize::from(limit));
         self.record_work_log(entries.clone());
         Ok(json!({ "workLog": entries, "logSnapshot": self.snapshot(store)? }))
@@ -252,7 +252,9 @@ impl LiveLogs {
     }
 
     fn record_work_log(&mut self, mut entries: Vec<Value>) {
-        entries.sort_by(|left, right| left["timestamp"].as_str().cmp(&right["timestamp"].as_str()));
+        // RFC3339 allows variable fractional precision and UTC offsets. String
+        // order can put a completion before its start at a second boundary.
+        entries.sort_by_cached_key(|entry| (log_timestamp(entry), entry["kind"] != "task"));
         for entry in entries {
             let (Some(id), Some(timestamp), Some(action), Some(code)) = (
                 entry["id"].as_str(),
@@ -387,6 +389,10 @@ fn validate_scope(workspace: Option<&str>, session: Option<&str>) -> Result<()> 
     Ok(())
 }
 
+fn log_timestamp(entry: &Value) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(entry["timestamp"].as_str()?, &Rfc3339).ok()
+}
+
 fn matches_scope(
     line: &Line,
     source: Source,
@@ -401,6 +407,44 @@ fn matches_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_events_follow_actual_time_and_start_precedes_equal_time_completion() {
+        let mut logs = LiveLogs::default();
+        let entry = |id: &str, timestamp: &str, kind: &str| {
+            json!({
+                "id": id, "callId": id, "timestamp": timestamp,
+                "kind": kind, "toolName": "read_file", "resultCode": "SUCCESS",
+                "workspaceId": "project",
+            })
+        };
+        logs.record_work_log(vec![
+            entry("first", "2026-01-01T00:00:00.000001Z", "tool"),
+            entry("first", "2026-01-01T07:00:00+07:00", "task"),
+            entry("second", "2026-01-01T00:00:01Z", "tool"),
+            entry("second", "2026-01-01T00:00:01Z", "task"),
+        ]);
+        let phases: Vec<_> = logs
+            .lines
+            .iter()
+            .map(|line| {
+                let correlation = line.correlation.as_ref().unwrap();
+                (
+                    correlation["callId"].as_str().unwrap(),
+                    correlation["phase"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                ("first", "started"),
+                ("first", "completed"),
+                ("second", "started"),
+                ("second", "completed")
+            ]
+        );
+    }
 
     #[test]
     fn native_and_migrated_log_entries_are_retained_scoped_and_exportable() -> Result<()> {
