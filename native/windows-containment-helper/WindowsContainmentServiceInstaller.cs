@@ -377,9 +377,10 @@ internal static class WindowsContainmentServiceInstaller
     private static bool IsVersionedContainment(string directory)
     {
         var name = Path.GetFileName(directory);
-        return name.StartsWith(VersionedContainmentPrefix, StringComparison.Ordinal)
-            && name.Length == VersionedContainmentPrefix.Length + 12
-            && name[VersionedContainmentPrefix.Length..].All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
+        if (!name.StartsWith(VersionedContainmentPrefix, StringComparison.Ordinal)) return false;
+        var parts = name[VersionedContainmentPrefix.Length..].Split('-');
+        return parts.Length is 1 or 2 && parts.All(part => part.Length == 12
+            && part.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f'));
     }
 
     internal static string BuildServiceCommand(string helperPath)
@@ -394,7 +395,7 @@ internal static class WindowsContainmentServiceInstaller
         if (!OperatingSystem.IsWindows()) throw new IOException("SERVICE_INSTALL_WINDOWS_REQUIRED");
     }
 
-    private static void VerifyPackageManifest(string imagePath)
+    internal static void VerifyPackageManifest(string imagePath)
     {
         try
         {
@@ -406,7 +407,10 @@ internal static class WindowsContainmentServiceInstaller
             var manifestInfo = new FileInfo(manifestPath);
             if (!manifestInfo.Exists || manifestInfo.Length is < 2 or > MaximumManifestBytes)
                 throw new IOException("SERVICE_PACKAGE_MANIFEST_INVALID");
-            using var manifest = JsonDocument.Parse(File.ReadAllBytes(manifestPath), new JsonDocumentOptions { MaxDepth = 8 });
+            var manifestBytes = File.ReadAllBytes(manifestPath);
+            if (manifestBytes.Length is < 2 or > MaximumManifestBytes)
+                throw new IOException("SERVICE_PACKAGE_MANIFEST_INVALID");
+            using var manifest = JsonDocument.Parse(manifestBytes, new JsonDocumentOptions { MaxDepth = 8 });
             var root = manifest.RootElement;
             if (root.GetProperty("schemaVersion").GetInt32() != 2
                 || root.GetProperty("buildId").GetString() != Program.BuildId
@@ -419,8 +423,14 @@ internal static class WindowsContainmentServiceInstaller
             var pinHash = root.GetProperty("pinSha256").GetString() ?? throw new IOException();
             ValidateSha256(helperHash);
             ValidateSha256(pinHash);
-            if (IsVersionedContainment(directory) && !helperHash.StartsWith(Path.GetFileName(directory)[VersionedContainmentPrefix.Length..], StringComparison.OrdinalIgnoreCase))
-                throw new IOException("SERVICE_PACKAGE_HASH_MISMATCH");
+            if (IsVersionedContainment(directory))
+            {
+                var parts = Path.GetFileName(directory)[VersionedContainmentPrefix.Length..].Split('-');
+                var manifestHash = Convert.ToHexString(SHA256.HashData(manifestBytes)).ToLowerInvariant();
+                if (!helperHash.StartsWith(parts[0], StringComparison.OrdinalIgnoreCase)
+                    || (parts.Length == 2 && !manifestHash.StartsWith(parts[1], StringComparison.Ordinal)))
+                    throw new IOException("SERVICE_PACKAGE_HASH_MISMATCH");
+            }
             if (!String.Equals(HashFile(imagePath), helperHash, StringComparison.OrdinalIgnoreCase)
                 || !String.Equals(HashFile(pinPath), pinHash, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("SERVICE_PACKAGE_HASH_MISMATCH");
@@ -473,7 +483,9 @@ internal static class WindowsContainmentServiceInstaller
     private static void SecureInstalledImage(string installRoot, string imagePath)
     {
         var resources = Path.Combine(installRoot, "resources");
-        var containment = Path.Combine(resources, "native-containment");
+        // ValidateImagePath has already bound the executable to this installation.
+        // Secure the actual selected package, including a versioned v6 slot.
+        var containment = Path.GetDirectoryName(imagePath) ?? throw new IOException("SERVICE_INSTALL_LAYOUT_INVALID");
         foreach (var directoryPath in new[] { installRoot, resources, containment })
         {
             if (!Directory.Exists(directoryPath) || (File.GetAttributes(directoryPath) & FileAttributes.ReparsePoint) != 0)

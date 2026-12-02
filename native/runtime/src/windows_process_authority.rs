@@ -274,12 +274,16 @@ impl Authority {
         if output.status.success() {
             return Ok(());
         }
-        let reason = std::str::from_utf8(&output.stderr)
+        let reason = std::str::from_utf8(&output.stdout)
             .unwrap_or_default()
             .trim();
         let reason = if !reason.is_empty()
             && reason.len() <= 96
-            && reason.starts_with("SERVICE_")
+            && if install {
+                reason.starts_with("SERVICE_INSTALL_") || reason.starts_with("SERVICE_PACKAGE_")
+            } else {
+                reason.starts_with("SERVICE_REMOVE_")
+            }
             && reason
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
