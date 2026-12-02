@@ -49,6 +49,18 @@ impl ManagedProcesses {
         workspace_id: &str,
         fixture: bool,
     ) -> Result<Value> {
+        // Serialize admission with MCP calls and update handoff. This guard
+        // covers startup, not durable descendant termination after startup.
+        let _handoff = store.mcp_handoff.try_write().map_err(|_| {
+            RuntimeError::Conflict("Workspace work or update handoff is active".to_owned())
+        })?;
+        if store.legacy_writer_is_active(workspace_id)?
+            || store.mcp_processes.has_active_in_workspace(workspace_id)?
+        {
+            return Err(RuntimeError::Conflict(
+                "A workspace writer or managed process is still active".to_owned(),
+            ));
+        }
         let root = workspace_root(store, workspace_id)?;
         let (executable, args) = if fixture {
             if std::env::var("LNWJUD_E2E_FIXTURE").ok().as_deref() != Some("1") {
@@ -313,9 +325,15 @@ where
 
 fn workspace_root(store: &Store, workspace_id: &str) -> Result<PathBuf> {
     let connection = store.connection()?;
+    crate::goals::verify_file_mutation_lease(&connection, workspace_id, "desktop", None)?;
+    if crate::jobs::active_in_workspace(&connection, workspace_id)? {
+        return Err(RuntimeError::Conflict(
+            "An engineering job is still active in this workspace".to_owned(),
+        ));
+    }
     connection
         .query_row(
-            "SELECT real_root_path FROM workspaces WHERE id = ?1",
+            "SELECT real_root_path FROM workspaces WHERE id = ?1 AND archived_at IS NULL",
             [workspace_id],
             |row| row.get::<_, String>(0),
         )
@@ -352,4 +370,51 @@ fn project_dev_command(root: &Path) -> Result<(String, Vec<String>)> {
         ("npm", vec!["run".to_owned(), "dev".to_owned()])
     };
     Ok((command.0.to_owned(), command.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn desktop_start_rejects_unreconciled_migrated_writer() -> Result<()> {
+        let generation = tempfile::tempdir()?;
+        let legacy = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let data = generation.path().join("profile");
+        let store = Store::open(&data)?;
+        let workspace = store.register_workspace(project.path())?;
+        let source = dunce::canonicalize(legacy.path())?;
+        std::fs::write(
+            generation.path().join("prepared.json"),
+            serde_json::to_vec(&json!({
+                "preparedDataPath": dunce::canonicalize(&data)?,
+                "sourceDataPath": source,
+            }))
+            .unwrap(),
+        )?;
+        let database = rusqlite::Connection::open(source.join("workspace-writer-leases.sqlite"))?;
+        database.execute_batch(
+            "CREATE TABLE workspace_writer_calls (workspace_id TEXT NOT NULL);
+             CREATE TABLE workspace_writer_leases (
+               workspace_id TEXT NOT NULL, lease_id TEXT, expires_at INTEGER NOT NULL
+             );",
+        )?;
+        database.execute(
+            "INSERT INTO workspace_writer_leases VALUES (?1, 'legacy-owner', 4102444800000)",
+            [&workspace.id],
+        )?;
+        let manager = ManagedProcesses::default();
+        assert!(matches!(
+            manager.start(&store, &workspace.id, false).await,
+            Err(RuntimeError::Conflict(_))
+        ));
+        assert!(manager.list().await.is_empty());
+        database.execute("DELETE FROM workspace_writer_leases", [])?;
+        assert!(matches!(
+            manager.start(&store, &workspace.id, false).await,
+            Err(RuntimeError::Input(_))
+        ));
+        Ok(())
+    }
 }
