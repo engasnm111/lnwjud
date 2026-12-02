@@ -68,6 +68,13 @@ export interface NativeDesktopSnapshot {
   readonly tunnel: NativeTunnel | null;
   readonly tunnelCredentialPresent?: boolean;
   readonly openaiTunnelId: string | null;
+  readonly pendingApprovals?: readonly {
+    readonly approvalId: string;
+    readonly workspaceId: string;
+    readonly actor: string;
+    readonly action: string;
+    readonly target: string;
+  }[];
 }
 
 const runStates: Readonly<Record<NativeTunnel['phase']['state'], TunnelRunState>> = {

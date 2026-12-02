@@ -84,7 +84,7 @@ function applicationUpdateStatus(snapshot: NativeDesktopSnapshot): UpdateStatus 
   };
 }
 
-export function createNativeDesktopApi(request: NativeDesktopRequest): { api: LnwjudApi; connectedMethods: readonly string[] } {
+export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = confirmAction): { api: LnwjudApi; connectedMethods: readonly string[] } {
   let snapshotRequest: Promise<NativeDesktopSnapshot> | null = null;
   const snapshot = (): Promise<NativeDesktopSnapshot> => {
     snapshotRequest ??= request<NativeDesktopSnapshot>('snapshot').finally(() => { snapshotRequest = null; });
@@ -180,6 +180,21 @@ export function createNativeDesktopApi(request: NativeDesktopRequest): { api: Ln
         for (const listener of activityListeners) listener(activity);
       }
       if (activity.operations.length > 0 || current.tunnel?.phase.state === 'connecting') interval = 1_000;
+      const pending = current.pendingApprovals?.[0];
+      if (pending !== undefined && activityListeners.size > 0) {
+        const workspace = current.workspaces.find(({ id }) => id === pending.workspaceId);
+        const allow = await confirm(createTranslator(current.locale)('native.approvalRequest', {
+          action: JSON.stringify(pending.action),
+          target: JSON.stringify(pending.target),
+          workspace: JSON.stringify(workspace?.rootPath ?? pending.workspaceId),
+          actor: JSON.stringify(pending.actor),
+          id: JSON.stringify(pending.approvalId),
+        }), current.locale);
+        // Only submit the exact ID shown to the operator, never a later queue entry.
+        if (activityListeners.size > 0) await request('decideApproval', { approvalId: pending.approvalId, allow });
+        interval = 1_000;
+        return;
+      }
       const update = current.tunnel?.update;
       if (update?.state === 'restartRequired' && update.approval !== confirmedUpdate) {
         confirmedUpdate = update.approval;

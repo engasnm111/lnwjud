@@ -79,6 +79,40 @@ describe('the original renderer on the Rust desktop host', () => {
     expect(invoke.mock.calls.some(([command]) => command === 'openAppRelease')).toBe(false);
   });
 
+  it.each([true, false])('binds the explicit operator decision (%s) to the displayed native approval ID', async (allow) => {
+    vi.useFakeTimers();
+    const pending = { approvalId: 'approval-1', workspaceId: workspace.id, actor: 'cli-mcp-stdio', action: 'write_file', target: 'protected.txt' };
+    let decided = false;
+    let resolveDecision!: (value: boolean) => void;
+    const confirm = vi.fn<(message: string, locale: 'th' | 'en') => Promise<boolean>>(() => new Promise<boolean>(resolve => { resolveDecision = resolve; }));
+    const invoke = vi.fn(async (command: string, fields?: Readonly<Record<string, unknown>>) => {
+      if (command === 'snapshot') return { ...snapshot, pendingApprovals: decided ? [] : [pending] };
+      if (command === 'decideApproval') {
+        expect(fields).toEqual({ approvalId: pending.approvalId, allow });
+        decided = true;
+        return true;
+      }
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) =>
+      invoke(command, fields).then(value => value as T), confirm);
+    const unsubscribe = api.onInstallActivity(() => undefined);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm.mock.calls[0]?.[0]).toContain(pending.approvalId);
+      expect(confirm.mock.calls[0]?.[0]).toContain(pending.target);
+      expect(invoke.mock.calls.some(([command]) => command === 'decideApproval')).toBe(false);
+      resolveDecision(allow);
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(invoke.mock.calls.filter(([command]) => command === 'decideApproval')).toHaveLength(1);
+      expect(confirm).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps browser download fallback for unsupported installations', async () => {
     const invoke = vi.fn(async (command: string) => {
       if (command === 'snapshot') return snapshot;
