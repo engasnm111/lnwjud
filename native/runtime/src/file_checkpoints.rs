@@ -71,6 +71,9 @@ pub(crate) struct PendingCheckpoint {
 }
 
 impl PendingCheckpoint {
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
     pub fn retain(mut self) -> Uuid {
         self.retained = true;
         self.id

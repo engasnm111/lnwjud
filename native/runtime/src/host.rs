@@ -135,6 +135,7 @@ pub struct ProfileHost {
     desktop_initialized: bool,
     desktop_startup: bool,
     update_guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    update_mutation_guard: Option<File>,
     pub(crate) fixed_stdio_workspace: Option<String>,
     pub(crate) owner: Arc<File>,
 }
@@ -172,6 +173,7 @@ impl ProfileHost {
             desktop_initialized: false,
             desktop_startup: true,
             update_guard: None,
+            update_mutation_guard: None,
             fixed_stdio_workspace: None,
             owner: Arc::new(owner),
         })
@@ -1528,6 +1530,7 @@ impl ProfileHost {
                 "Active MCP work must finish before updating".to_owned(),
             ));
         }
+        let mutation_guard = self.state.mutation_gate.block_for_update()?;
         let registrations = crate::store::workspace_registrations(&*self.state.connection()?)?;
         for registration in registrations {
             let workspace = registration.workspace;
@@ -1544,6 +1547,7 @@ impl ProfileHost {
                 ));
             }
         }
+        self.update_mutation_guard = Some(mutation_guard);
         self.update_guard = Some(guard);
         Ok(())
     }
@@ -1586,6 +1590,7 @@ impl ProfileHost {
                 // Do not authorize Setup when the tunnel supervisor could not
                 // establish a clean stop. Preserve its ownership for recovery.
                 self.update_guard.take();
+                self.update_mutation_guard.take();
                 return match stopped {
                     Ok(Err(error)) => Err(error),
                     _ => Err(RuntimeError::Conflict(
@@ -1603,6 +1608,9 @@ impl ProfileHost {
             self.state.update_shutdown.send_replace(true);
         }
         self.update_guard.take();
+        if !*self.state.update_shutdown.borrow() {
+            self.update_mutation_guard.take();
+        }
         result.map(|_| ())
     }
 
@@ -2104,20 +2112,34 @@ impl ProfileHost {
                 checkpoint_id,
                 expected_current_hashes,
                 user_confirmed,
-            } => (
-                request_id,
-                payload(desktop_ext::restore_task_checkpoint(
-                    &host.state,
-                    desktop_ext::RestoreTaskArgs {
-                        workspace_id,
-                        goal_id,
-                        goal_revision,
-                        checkpoint_id,
-                        expected_current_hashes,
-                        user_confirmed,
-                    },
-                )),
-            ),
+            } => {
+                let selected = match host.project_snapshot() {
+                    Ok(snapshot) => snapshot.selected_workspace_id,
+                    Err(error) => return (desktop_reply(request_id, Err(error)), resume_tunnel),
+                };
+                let result = if selected.as_deref() != Some(workspace_id.as_str()) {
+                    Err(RuntimeError::Denied(
+                        "Goal does not belong to the selected workspace".to_owned(),
+                    ))
+                } else if host.processes.has_active_in_workspace(&workspace_id).await {
+                    Err(RuntimeError::Conflict(
+                        "Stop the workspace process before restoring a checkpoint".to_owned(),
+                    ))
+                } else {
+                    desktop_ext::restore_task_checkpoint(
+                        &host.state,
+                        desktop_ext::RestoreTaskArgs {
+                            workspace_id,
+                            goal_id,
+                            goal_revision,
+                            checkpoint_id,
+                            expected_current_hashes,
+                            user_confirmed,
+                        },
+                    )
+                };
+                (request_id, payload(result))
+            }
             DesktopRequest::CancelOwnedGoalTask {
                 request_id,
                 workspace_id,
@@ -2317,6 +2339,7 @@ impl ProfileHost {
             ),
             DesktopRequest::CancelAppUpdate { request_id } => {
                 host.update_guard.take();
+                host.update_mutation_guard.take();
                 (request_id, Ok(Value::Bool(true)))
             }
             DesktopRequest::GetNativeToolCatalog { request_id } => {
@@ -2690,7 +2713,12 @@ mod tests {
         let active = tracker.clone().try_read_owned().unwrap();
         assert!(host.prepare_app_update().await.is_err());
         drop(active);
+        let other = Store::open(data.path())?;
+        let permit = other.mutation_gate.enter("workspace-a")?;
+        assert!(host.prepare_app_update().await.is_err());
+        drop(permit);
         host.prepare_app_update().await?;
+        assert!(other.mutation_gate.try_enter("workspace-b")?.is_none());
         assert!(tracker.clone().try_read_owned().is_err());
         let (reply, _) = host
             .desktop_request(DesktopRequest::Snapshot { request_id: 1 })
@@ -2700,9 +2728,13 @@ mod tests {
             .desktop_request(DesktopRequest::CancelAppUpdate { request_id: 2 })
             .await;
         assert!(tracker.clone().try_read_owned().is_ok());
+        assert!(other.mutation_gate.try_enter("workspace-b")?.is_some());
         host.prepare_app_update().await?;
         host.close_desktop().await?;
         assert!(tracker.try_read_owned().is_ok());
+        assert!(other.mutation_gate.try_enter("workspace-b")?.is_none());
+        drop(host);
+        assert!(other.mutation_gate.try_enter("workspace-b")?.is_some());
         Ok(())
     }
 

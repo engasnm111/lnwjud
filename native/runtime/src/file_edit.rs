@@ -563,6 +563,21 @@ struct ObservedFile {
     data: Vec<u8>,
 }
 
+pub(crate) fn observed_sha256(files: &WorkspaceFiles, path: &Path) -> Result<String> {
+    let relative = files.scoped_path(path)?;
+    let parent = relative
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let leaf = relative
+        .file_name()
+        .ok_or_else(|| RuntimeError::Input("Choose a file path".to_owned()))?;
+    let directory = files.directory().open_dir(parent)?;
+    current(&directory, Path::new(leaf))?
+        .map(|file| file.sha256)
+        .ok_or_else(|| RuntimeError::Conflict("Checkpoint target is missing".to_owned()))
+}
+
 fn current(directory: &Dir, leaf: &Path) -> Result<Option<ObservedFile>> {
     let metadata = match directory.symlink_metadata(leaf) {
         Ok(metadata) if metadata.is_file() => metadata,

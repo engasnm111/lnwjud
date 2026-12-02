@@ -917,52 +917,88 @@ impl Store {
         actor: &str,
         request: CheckpointGoal,
     ) -> Result<Value> {
-        let request = self.attach_checkpoint_evidence(workspace, request)?;
+        let files = if request
+            .evidence
+            .iter()
+            .any(|e| matches!(e.kind, EvidenceKind::Path))
+        {
+            let registered = self
+                .list_workspaces()?
+                .into_iter()
+                .find(|w| w.id == workspace)
+                .ok_or_else(|| RuntimeError::NotFound("Workspace was not found".to_owned()))?;
+            Some(crate::files::WorkspaceFiles::open(registered)?)
+        } else {
+            None
+        };
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let goal = require_goal(&transaction, workspace, actor, &request.goal_id)?;
+        verify_revision(
+            &goal,
+            request.expected_revision,
+            request.expected_user_intent_revision,
+        )?;
+        let valid: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goals WHERE id = ?1 AND lease_owner_client_id = ?2
+             AND lease_token_hash = ?3 AND status = 'active' AND julianday(lease_expires_at) > julianday('now'))",
+            params![request.goal_id, actor, checked_token(&request.lease_token)?], |row| row.get(0))?;
+        if !valid {
+            return Err(conflict("The goal lease is invalid or expired"));
+        }
+        let (request, staged) =
+            self.attach_checkpoint_evidence(workspace, files.as_ref(), request)?;
         let result = Self::checkpoint_in_transaction(&transaction, workspace, actor, request)?;
         transaction.commit()?;
+        for checkpoint in staged {
+            checkpoint.retain();
+        }
         Ok(result)
     }
 
     fn attach_checkpoint_evidence(
         &self,
         workspace: &str,
+        files: Option<&crate::files::WorkspaceFiles>,
         mut request: CheckpointGoal,
-    ) -> Result<CheckpointGoal> {
-        let root = self.connection()?.query_row(
-            "SELECT real_root_path FROM workspaces WHERE id = ?1",
-            [workspace],
-            |row| row.get::<_, String>(0),
-        )?;
-        let root = std::path::PathBuf::from(root);
+    ) -> Result<(
+        CheckpointGoal,
+        Vec<crate::file_checkpoints::PendingCheckpoint>,
+    )> {
+        use std::io::Read;
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        let mut staged = Vec::new();
+        let Some(files) = files else {
+            return Ok((request, staged));
+        };
         for evidence in &mut request.evidence {
             if !matches!(evidence.kind, EvidenceKind::Path) {
                 continue;
             }
             let candidate = std::path::Path::new(&evidence.value);
-            let resolved = if candidate.is_absolute() {
-                candidate.to_path_buf()
-            } else {
-                root.join(candidate)
-            };
-            if !resolved.starts_with(&root) {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&resolved) else {
+            let Ok(relative) = files.scoped_path(candidate) else {
                 continue;
             };
-            if bytes.len() > 2 * 1024 * 1024 {
+            let Ok(file) = files.open_guarded_read(relative) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if file.take(LIMIT + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 > LIMIT
+                || bytes.contains(&0)
+                || std::str::from_utf8(&bytes).is_err()
+            {
                 continue;
             }
             let digest = hex::encode(Sha256::digest(&bytes));
             let checkpoint = crate::file_checkpoints::stage(
-                self, workspace, &resolved, &bytes, &digest, &digest,
+                self, workspace, relative, &bytes, &digest, &digest,
             )?;
             evidence.kind = EvidenceKind::Note;
-            evidence.value = format!("file-checkpoint:{}", checkpoint.retain());
+            evidence.value = format!("file-checkpoint:{}", checkpoint.id());
+            staged.push(checkpoint);
         }
-        Ok(request)
+        Ok((request, staged))
     }
 
     fn checkpoint_in_transaction(
@@ -1896,6 +1932,59 @@ fn conflict(message: &str) -> RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn goal_path_evidence_is_scoped_and_failed_checkpoints_leave_no_snapshots() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("workspace");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("valid.txt"), b"valid")?;
+        std::fs::write(parent.path().join("outside.txt"), b"outside")?;
+        let store = Store::open(profile.path())?;
+        let workspace = store.register_workspace(&root)?;
+        let goal = store.run_goal(&workspace.id, "fixture", serde_json::from_value(json!({
+            "goalKey":"evidence-fixture","objective":"Capture bounded evidence","scheduledContinuation":"off"
+        })).unwrap())?;
+        let request = |token: Value, updates: Value| {
+            serde_json::from_value(json!({
+            "goalId":goal["goalId"],"leaseToken":token,"expectedRevision":goal["revision"],
+            "currentPhase":"fixture","summary":"fixture","nextAction":"continue",
+            "stepUpdates":updates,
+            "evidence":[{"kind":"path","value":"valid.txt"},{"kind":"path","value":"../outside.txt"}]
+        })).unwrap()
+        };
+        assert!(
+            store
+                .checkpoint_goal(
+                    &workspace.id,
+                    "fixture",
+                    request(json!("invalid-token"), json!([]))
+                )
+                .is_err()
+        );
+        assert!(crate::file_checkpoints::desktop_list(&store, &workspace.id)?.is_empty());
+        assert!(
+            store
+                .checkpoint_goal(
+                    &workspace.id,
+                    "fixture",
+                    request(
+                        goal["leaseToken"].clone(),
+                        json!([{"stepId":"missing","status":"completed"}])
+                    )
+                )
+                .is_err()
+        );
+        assert!(crate::file_checkpoints::desktop_list(&store, &workspace.id)?.is_empty());
+        store.checkpoint_goal(
+            &workspace.id,
+            "fixture",
+            request(goal["leaseToken"].clone(), json!([])),
+        )?;
+        let saved = crate::file_checkpoints::desktop_list(&store, &workspace.id)?;
+        assert_eq!(saved.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn migrated_continuations_are_projected_only_for_the_owning_workspace_and_client() -> Result<()>

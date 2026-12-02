@@ -1571,12 +1571,34 @@ pub(crate) fn restore_task_checkpoint(store: &Store, args: RestoreTaskArgs) -> R
             "Restore requires hashes for 1–20 files".to_owned(),
         ));
     }
+    let _handoff = store.mcp_handoff.try_write().map_err(|_| {
+        RuntimeError::Conflict("Wait for active MCP calls before restoring a checkpoint".to_owned())
+    })?;
+    let _mutation = store.mutation_gate.enter(&args.workspace_id)?;
+    if store
+        .mcp_processes
+        .has_active_in_workspace(&args.workspace_id)?
+        || store
+            .desktop_processes
+            .blocks_workspace_mutation(&args.workspace_id)
+        || store.legacy_writer_is_active(&args.workspace_id)?
+    {
+        return Err(RuntimeError::Conflict(
+            "Another writer still owns this workspace".to_owned(),
+        ));
+    }
     let workspace = store
         .list_workspaces()?
         .into_iter()
         .find(|workspace| workspace.id == args.workspace_id)
         .ok_or_else(|| RuntimeError::NotFound("Workspace was not found".to_owned()))?;
     let connection = store.connection()?;
+    crate::goals::verify_file_mutation_lease(&connection, &args.workspace_id, "desktop", None)?;
+    if crate::jobs::active_in_workspace(&connection, &args.workspace_id)? {
+        return Err(RuntimeError::Conflict(
+            "A contained Engineering process is still active in this workspace".to_owned(),
+        ));
+    }
     let goal: (i64, String) = connection
         .query_row(
             "SELECT revision, workspace_id FROM goals WHERE id = ?1",
@@ -1615,31 +1637,49 @@ pub(crate) fn restore_task_checkpoint(store: &Store, args: RestoreTaskArgs) -> R
         .filter_map(|value| value.strip_prefix("file-checkpoint:"))
         .map(str::to_owned)
         .collect();
-    if checkpoint_ids.is_empty() {
-        return Err(RuntimeError::Conflict(
+    let coverage_error = || {
+        RuntimeError::Conflict(
             "Checkpoint has no verified Goal relationship or full current-hash coverage".to_owned(),
-        ));
+        )
+    };
+    if checkpoint_ids.is_empty() || checkpoint_ids.len() != args.expected_current_hashes.len() {
+        return Err(coverage_error());
     }
     let files = crate::files::WorkspaceFiles::open(workspace)?;
+    let path_key = |path: &std::path::Path| -> Result<String> {
+        let relative = files.scoped_path(path)?;
+        Ok(relative.to_string_lossy().replace('\\', "/"))
+    };
+    let mut expected = BTreeMap::new();
+    for (path, hash) in &args.expected_current_hashes {
+        if hash.len() != 64
+            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || expected
+                .insert(path_key(std::path::Path::new(path))?, hash)
+                .is_some()
+        {
+            return Err(coverage_error());
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for id in &checkpoint_ids {
+        let (header, _) = crate::file_checkpoints::recover(store, &args.workspace_id, id)?;
+        let key = path_key(&header.path)?;
+        if !seen.insert(key.clone()) {
+            return Err(coverage_error());
+        }
+        let hash = expected.get(&key).ok_or_else(&coverage_error)?;
+        if !header.replacement_sha256.eq_ignore_ascii_case(hash)
+            || !crate::file_edit::observed_sha256(&files, &header.path)?.eq_ignore_ascii_case(hash)
+        {
+            return Err(RuntimeError::Conflict(
+                "Checkpoint restore conflict detected".to_owned(),
+            ));
+        }
+    }
     let mut paths = Vec::new();
     let mut rollback = None;
     for id in checkpoint_ids {
-        let (header, _) = crate::file_checkpoints::recover(store, &args.workspace_id, &id)?;
-        let key = header.path.to_string_lossy().replace('\\', "/");
-        let expected = args
-            .expected_current_hashes
-            .iter()
-            .find(|(path, _)| path.replace('\\', "/") == key)
-            .map(|(_, hash)| hash);
-        if let Some(expected) = expected {
-            let current = std::fs::read(&header.path)?;
-            let digest = hex::encode(Sha256::digest(&current));
-            if !digest.eq_ignore_ascii_case(expected) {
-                return Err(RuntimeError::Conflict(
-                    "Checkpoint restore conflict detected".to_owned(),
-                ));
-            }
-        }
         let written = crate::file_edit::restore_confirmed(
             store,
             &files,
@@ -1848,4 +1888,82 @@ fn now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod task_restore_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn restore_requires_complete_current_hashes_before_any_write() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        crate::store::write_setting(&*store.connection()?, "permission_profile", "balanced")?;
+        let workspace = store.register_workspace(root.path())?;
+        let hash = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+        let current_hash = hash(b"after");
+        let mut evidence = Vec::new();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(root.path().join(name), b"after")?;
+            let id = crate::file_checkpoints::stage(
+                &store,
+                &workspace.id,
+                Path::new(name),
+                b"before",
+                &hash(b"before"),
+                &current_hash,
+            )?
+            .retain();
+            evidence.push(json!({"kind":"note","value":format!("file-checkpoint:{id}")}));
+        }
+        let goal = store.run_goal(&workspace.id, "fixture", serde_json::from_value(json!({
+            "goalKey":"restore-fixture","objective":"Restore checkpoint safely","scheduledContinuation":"off"
+        })).unwrap())?;
+        let updated = store.checkpoint_goal(&workspace.id, "fixture", serde_json::from_value(json!({
+            "goalId":goal["goalId"],"leaseToken":goal["leaseToken"],"expectedRevision":goal["revision"],
+            "currentPhase":"fixture","summary":"fixture","nextAction":"restore","evidence":evidence,"releaseLease":true
+        })).unwrap())?;
+        let goal_id = goal["goalId"].as_str().unwrap().to_owned();
+        let checkpoint_id: String = store.connection()?.query_row(
+            "SELECT id FROM goal_checkpoints WHERE goal_id = ?1 ORDER BY revision DESC LIMIT 1",
+            [&goal_id],
+            |r| r.get(0),
+        )?;
+        let make_args = |hashes| RestoreTaskArgs {
+            workspace_id: workspace.id.clone(),
+            goal_id: goal_id.clone(),
+            goal_revision: updated["revision"].as_i64().unwrap(),
+            checkpoint_id: checkpoint_id.clone(),
+            expected_current_hashes: hashes,
+            user_confirmed: true,
+        };
+        let complete = BTreeMap::from([
+            ("a.txt".to_owned(), current_hash.clone()),
+            ("b.txt".to_owned(), current_hash.clone()),
+        ]);
+        assert!(
+            restore_task_checkpoint(
+                &store,
+                make_args(BTreeMap::from([("a.txt".to_owned(), current_hash.clone())]))
+            )
+            .is_err()
+        );
+        std::fs::write(root.path().join("b.txt"), b"external")?;
+        assert!(restore_task_checkpoint(&store, make_args(complete.clone())).is_err());
+        assert_eq!(std::fs::read(root.path().join("a.txt"))?, b"after");
+        assert_eq!(std::fs::read(root.path().join("b.txt"))?, b"external");
+        std::fs::write(root.path().join("b.txt"), b"after")?;
+        let other = Store::open(profile.path())?;
+        let permit = other.mutation_gate.enter(&workspace.id)?;
+        assert!(restore_task_checkpoint(&store, make_args(complete.clone())).is_err());
+        drop(permit);
+        let result = restore_task_checkpoint(&store, make_args(complete))?;
+        assert_eq!(result["restored"], true);
+        assert!(result["rollbackCheckpointId"].is_string());
+        assert_eq!(std::fs::read(root.path().join("a.txt"))?, b"before");
+        assert_eq!(std::fs::read(root.path().join("b.txt"))?, b"before");
+        Ok(())
+    }
 }

@@ -26,6 +26,7 @@ pub(crate) struct MutationGate {
 
 pub(crate) struct MutationPermit {
     _lock: std::fs::File,
+    _profile: std::fs::File,
 }
 
 impl MutationGate {
@@ -35,15 +36,15 @@ impl MutationGate {
         }
     }
 
-    pub(crate) fn try_enter(&self, workspace: &str) -> Result<Option<MutationPermit>> {
-        use std::fs::{self, OpenOptions, TryLockError};
+    fn open_lock(&self, name: &str) -> Result<std::fs::File> {
+        use std::fs::{self, OpenOptions};
         fs::create_dir_all(&self.directory)?;
         if dunce::canonicalize(&self.directory)? != self.directory {
             return Err(conflict("Workspace mutation lock directory is linked"));
         }
         #[cfg(windows)]
         let _directories = crate::windows_process_authority::pin_directories(&self.directory)?;
-        let path = self.directory.join(format!("{}.lock", hash(workspace)));
+        let path = self.directory.join(name);
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -65,8 +66,34 @@ impl MutationGate {
         if !crate::profiles::is_regular(&lock.metadata()?) {
             return Err(conflict("Workspace mutation lock is not a regular file"));
         }
+        Ok(lock)
+    }
+
+    pub(crate) fn block_for_update(&self) -> Result<std::fs::File> {
+        let lock = self.open_lock("profile-update.lock")?;
         match lock.try_lock() {
-            Ok(()) => Ok(Some(MutationPermit { _lock: lock })),
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => Err(conflict(
+                "Another native workspace mutation prevents safe updating",
+            )),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn try_enter(&self, workspace: &str) -> Result<Option<MutationPermit>> {
+        use std::fs::TryLockError;
+        let profile = self.open_lock("profile-update.lock")?;
+        match profile.try_lock_shared() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let lock = self.open_lock(&format!("{}.lock", hash(workspace)))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(MutationPermit {
+                _lock: lock,
+                _profile: profile,
+            })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }
