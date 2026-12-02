@@ -146,11 +146,26 @@ impl TunnelService {
     }
 
     pub async fn stop(&self) -> Result<()> {
+        self.stop_inner(false).await
+    }
+
+    pub(crate) async fn stop_confirmed(&self) -> Result<()> {
+        self.stop_inner(true).await
+    }
+
+    async fn stop_inner(&self, require_confirmation: bool) -> Result<()> {
         let (response, reply) = oneshot::channel();
-        if self.sender.send(Control::Stop(response)).await.is_err() {
+        if self.sender.send(Control::Stop(response)).await.is_ok()
+            && let Ok(result) = reply.await
+        {
+            return result;
+        }
+        if !require_confirmation || self.state.borrow().phase == TunnelPhase::Stopped {
             return Ok(());
         }
-        reply.await.unwrap_or(Ok(()))
+        Err(RuntimeError::Conflict(
+            "The tunnel supervisor did not confirm shutdown".to_owned(),
+        ))
     }
 }
 
@@ -430,6 +445,37 @@ mod tests {
             .expect("expected tunnel service event")
             .expect("service should still be active")
             .clone()
+    }
+
+    #[tokio::test]
+    async fn update_stop_requires_a_receipt_or_observed_stopped_phase() -> Result<()> {
+        let (sender, mut receiver) = mpsc::channel(2);
+        let (publish, state) = watch::channel(TunnelStatus {
+            provider: Provider::TunnelClient,
+            phase: TunnelPhase::Connected,
+            selected_version: None,
+            update: None,
+        });
+        let task = tokio::spawn(async move {
+            // Simulate the supervisor disappearing without responding to Stop.
+            let _ = receiver.recv().await;
+        });
+        let service = TunnelService {
+            sender,
+            state,
+            task,
+        };
+        assert!(matches!(
+            service.stop_confirmed().await,
+            Err(RuntimeError::Conflict(_))
+        ));
+        assert!(matches!(
+            service.stop_confirmed().await,
+            Err(RuntimeError::Conflict(_))
+        ));
+        publish.send_modify(|state| state.phase = TunnelPhase::Stopped);
+        service.stop_confirmed().await?;
+        Ok(())
     }
 
     #[tokio::test]

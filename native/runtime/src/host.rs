@@ -494,10 +494,18 @@ impl ProfileHost {
     }
 
     async fn stop_tunnel(&mut self) -> Result<bool> {
+        self.stop_tunnel_inner(false).await
+    }
+
+    async fn stop_tunnel_inner(&mut self, require_confirmation: bool) -> Result<bool> {
         let Some(tunnel) = &self.tunnel else {
             return Ok(false);
         };
-        tunnel.stop().await?;
+        if require_confirmation {
+            tunnel.stop_confirmed().await?;
+        } else {
+            tunnel.stop().await?;
+        }
         self.tunnel = None;
         Ok(true)
     }
@@ -1571,7 +1579,8 @@ impl ProfileHost {
         self.desktop_initialized = false;
         self.desktop_startup = true;
         self.watcher.close().await;
-        let stopped = tokio::time::timeout(Duration::from_secs(18), self.stop_tunnel()).await;
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(18), self.stop_tunnel_inner(updating)).await;
         if !matches!(&stopped, Ok(Ok(_))) {
             if updating {
                 // Do not authorize Setup when the tunnel supervisor could not
