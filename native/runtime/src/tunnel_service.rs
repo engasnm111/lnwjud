@@ -119,6 +119,32 @@ impl TunnelService {
         reply.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_refusing_stop() -> Self {
+        let (sender, mut receiver) = mpsc::channel(2);
+        let (publish, state) = watch::channel(TunnelStatus {
+            provider: Provider::TunnelClient,
+            phase: TunnelPhase::Connected,
+            selected_version: None,
+            update: None,
+        });
+        let task = tokio::spawn(async move {
+            let _publish = publish;
+            while let Some(control) = receiver.recv().await {
+                if let Control::Stop(response) = control {
+                    let _ = response.send(Err(RuntimeError::Conflict(
+                        "Fixture refused tunnel shutdown".to_owned(),
+                    )));
+                }
+            }
+        });
+        Self {
+            sender,
+            state,
+            task,
+        }
+    }
+
     pub async fn stop(&self) -> Result<()> {
         let (response, reply) = oneshot::channel();
         if self.sender.send(Control::Stop(response)).await.is_err() {

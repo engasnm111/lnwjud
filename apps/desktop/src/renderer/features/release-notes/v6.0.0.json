@@ -24,11 +24,11 @@
     "windowsUpgrade": {
       "th": {
         "title": "ปรับปรุงการลงทับบน Windows",
-        "description": "Setup เก็บกวาดไฟล์ดาวน์โหลดอัปเดต 5.x ที่ตรงกับแฮชของรุ่นทางการ บริการจัดการงานเก็บประวัติงานที่จบแล้วแยกจากงานที่ยังค้างเพื่อให้เปิดงานใหม่ได้เมื่อประวัติมีขนาดใหญ่"
+        "description": "Setup เก็บกวาดไฟล์ดาวน์โหลดอัปเดต 5.x ที่ตรงกับแฮชของรุ่นทางการ บริการจัดการงานแยกประวัติงานที่จบแล้วจากงานที่ยังค้าง และระบบอัปเดตต้องได้รับการยืนยันว่า runtime หยุดบริการสำเร็จก่อนเริ่ม Setup"
       },
       "en": {
         "title": "Safer Windows upgrades",
-        "description": "Setup removes cached 5.x downloads that match official release hashes. The Windows service keeps finished attempt history separate from active work so a large history does not block new work."
+        "description": "Setup removes cached 5.x downloads that match official release hashes. The Windows service separates finished attempt history from active work. App updates require confirmed runtime shutdown before Setup."
       }
     },
     "extensions": {

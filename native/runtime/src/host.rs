@@ -1544,21 +1544,53 @@ impl ProfileHost {
         self.update_guard.is_some() || *self.state.update_shutdown.borrow()
     }
 
+    pub(crate) async fn detach_desktop(&mut self) -> Result<()> {
+        // A lost attached websocket is not the authenticated close receipt
+        // requested by the updater. Never publish update shutdown on detach.
+        self.close_desktop_inner(false).await
+    }
+
+    pub(crate) async fn close_prepared_update(&mut self) -> Result<()> {
+        if self.update_guard.is_none() {
+            return Err(RuntimeError::Conflict(
+                "No prepared application update owns this profile".to_owned(),
+            ));
+        }
+        self.close_desktop().await
+    }
+
     pub(crate) async fn close_desktop(&mut self) -> Result<()> {
+        self.close_desktop_inner(true).await
+    }
+
+    async fn close_desktop_inner(&mut self, authorize_update_shutdown: bool) -> Result<()> {
+        if *self.state.update_shutdown.borrow() {
+            return Ok(());
+        }
+        let updating = self.update_guard.is_some();
         self.desktop_initialized = false;
         self.desktop_startup = true;
         self.watcher.close().await;
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(18), self.stop_tunnel()).await,
-            Ok(Ok(_))
-        ) {
+        let stopped = tokio::time::timeout(Duration::from_secs(18), self.stop_tunnel()).await;
+        if !matches!(&stopped, Ok(Ok(_))) {
+            if updating {
+                // Do not authorize Setup when the tunnel supervisor could not
+                // establish a clean stop. Preserve its ownership for recovery.
+                self.update_guard.take();
+                return match stopped {
+                    Ok(Err(error)) => Err(error),
+                    _ => Err(RuntimeError::Conflict(
+                        "The tunnel did not stop before the update deadline".to_owned(),
+                    )),
+                };
+            }
             self.tunnel.take();
         }
         let result = self.stop_mcp().await;
         self.dependencies.clear();
         // Signal attached STDIO owners/adapters only after the desktop's own
         // services are quiescent. Keep admission closed until the owner exits.
-        if result.is_ok() && self.update_guard.is_some() {
+        if result.is_ok() && authorize_update_shutdown && self.update_guard.is_some() {
             self.state.update_shutdown.send_replace(true);
         }
         self.update_guard.take();
@@ -2652,6 +2684,35 @@ mod tests {
         host.prepare_app_update().await?;
         host.close_desktop().await?;
         assert!(tracker.try_read_owned().is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_shutdown_is_not_authorized_by_an_unexpected_detach() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        host.prepare_app_update().await?;
+        host.detach_desktop().await?;
+        assert!(!*host.state.update_shutdown.borrow());
+        assert!(!host.app_update_pending());
+        assert!(host.state.mcp_handoff.clone().try_read_owned().is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_shutdown_refuses_to_discard_a_tunnel_without_a_stop_receipt() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        host.tunnel = Some(TunnelService::fixture_refusing_stop());
+        host.prepare_app_update().await?;
+        assert!(matches!(
+            host.close_prepared_update().await,
+            Err(RuntimeError::Conflict(_))
+        ));
+        assert!(!*host.state.update_shutdown.borrow());
+        assert!(host.tunnel.as_ref().is_some_and(TunnelService::is_active));
+        assert!(!host.app_update_pending());
+        assert!(host.state.mcp_handoff.clone().try_read_owned().is_ok());
         Ok(())
     }
 

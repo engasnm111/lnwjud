@@ -765,6 +765,34 @@ mod adapter_tests {
     }
 
     #[tokio::test]
+    async fn attached_desktop_requires_owner_shutdown_receipt_for_update() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let profile = ProfileHost::open(data.path())?;
+        let workspace = profile.state.register_workspace(workspace.path())?;
+        write_setting(
+            &*profile.state.connection()?,
+            ACTIVE_WORKSPACES,
+            &serde_json::json!([workspace.id]).to_string(),
+        )?;
+        let owner = Broker::start(profile, None, true).await?;
+        let adapter = Adapter::open(data.path(), None).await?;
+        let mut bridge = desktop::DesktopBridge::new(data.path());
+        let bytes = br#"{"command":"prepareAppUpdate","requestId":1}"#;
+        let (reply, _) = bridge
+            .request(crate::host::DesktopRequest::decode(bytes)?, bytes)
+            .await?;
+        assert_eq!(reply["value"], true);
+        assert!(!adapter.update_requested().await);
+        // The local bridge must await the owner's verified clean shutdown.
+        bridge.close().await?;
+        assert!(adapter.update_requested().await);
+        adapter.close().await;
+        owner.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn authenticated_adapters_receive_independent_sessions_and_close_one_at_a_time()
     -> Result<()> {
         let data = tempfile::tempdir()?;

@@ -59,6 +59,8 @@ The source includes a Rust runtime and a Tauri desktop that embeds the original 
 
 The Rust runtime provisions verified OpenAI and Cloudflare tunnel dependencies in **Auto** mode. **Manual** mode keeps the selected path. A staged dependency update waits for confirmation before restarting an active, owned tunnel. [Local tunnel continuity](docs/development/OPENAI_TUNNEL_LOCAL_CONTINUITY.md)
 
+The Windows application updater requires a clean runtime shutdown and an authenticated acknowledgment from an attached profile owner before handing control to Setup. A refused Tunnel stop or lost shutdown receipt cancels the handoff. Production updater acceptance against a newer native release remains pending.
+
 Production packaging requires verified coverage of the retained desktop and MCP behavior. Publication also requires the user's installed acceptance test. The installation and connection instructions below describe the published release. [Release process](docs/development/RELEASE_PROCESS.md) · [Local Goal Event API](docs/development/GOAL_EVENT_API.md)
 
 ## Install

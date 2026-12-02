@@ -179,6 +179,41 @@ jobs:
           $runtime = Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud-runtime.exe'
           & $runtime --verify-windows-containment $env:LNWJUD_CI_CONTAINMENT
 
+      - name: Verify disconnected jobs against an installed protected Windows service
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Only an isolated GitHub-hosted runner may install this test service.
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'The installed-service fixture requires a disposable GitHub-hosted Windows runner.'
+          }
+          if (Get-Service -Name LnwjudContainment -ErrorAction SilentlyContinue) {
+            throw 'A containment service already exists; refusing to replace it.'
+          }
+          $root = Join-Path $env:ProgramFiles ("lnwjud-native-ci-" + [Guid]::NewGuid().ToString('N'))
+          $runtime = Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud-runtime.exe'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $installed = $false
+          try {
+            & $runtime --install-windows-containment $root --containment-source $env:LNWJUD_CI_CONTAINMENT
+            if ($LASTEXITCODE -ne 0) { throw 'The pinned Windows service installation failed.' }
+            $installed = $true
+            if ((Get-Service -Name LnwjudContainment).Status -ne 'Running') {
+              throw 'The installed containment service is not running.'
+            }
+            New-Item -ItemType Directory -Path $env:LNWJUD_CANDIDATE_EVIDENCE -Force | Out-Null
+            $env:LNWJUD_VERIFY_WINDOWS_ENGINEERING = '1'
+            node scripts/verify-native-mcp.mjs $runtime (Join-Path $env:LNWJUD_CANDIDATE_EVIDENCE 'windows-engineering-contract.json')
+            if ($LASTEXITCODE -ne 0) { throw 'The installed-service MCP regression failed.' }
+          } finally {
+            Remove-Item Env:LNWJUD_VERIFY_WINDOWS_ENGINEERING -ErrorAction SilentlyContinue
+            if ($installed) {
+              & $runtime --uninstall-windows-containment $root
+              if ($LASTEXITCODE -ne 0) { throw 'The pinned test service could not be uninstalled safely.' }
+            }
+          }
+
       - name: Verify native MCP and legacy profile migration
         shell: bash
         run: |

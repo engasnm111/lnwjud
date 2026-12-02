@@ -33,6 +33,9 @@ use crate::{
 use super::{Broker, RUNTIME_MARKER, RouterState, read_marker, token_digest, unseal_token};
 
 const PEER_PROOF: &str = "x-lnwjud-profile-proof";
+// Internal authenticated websocket frames, not renderer IPC commands.
+const CLOSE_FOR_UPDATE: &[u8] = b"lnwjud-profile-desktop-v1/close-for-update";
+const UPDATE_CLOSED: &[u8] = b"lnwjud-profile-desktop-v1/update-closed";
 
 pub(super) struct DesktopControl {
     pub(super) host: Mutex<ProfileHost>,
@@ -119,18 +122,32 @@ pub(super) async fn upgrade(
         .max_frame_size(MAX_REQUEST_BYTES)
         .on_upgrade(move |socket| async move {
             let _session = session;
-            serve_attached(&control, socket).await;
-            let _ = control.host.lock().await.close_desktop().await;
+            if !serve_attached(&control, socket).await {
+                let _ = control.host.lock().await.detach_desktop().await;
+            }
         })
 }
 
-async fn serve_attached(control: &DesktopControl, mut socket: WebSocket) {
+async fn serve_attached(control: &DesktopControl, mut socket: WebSocket) -> bool {
     while let Some(Ok(message)) = socket.recv().await {
         let bytes = match message {
             Message::Binary(bytes) => bytes,
             Message::Close(_) => break,
             _ => continue,
         };
+        if bytes.as_ref() == CLOSE_FOR_UPDATE {
+            let result = control.host.lock().await.close_prepared_update().await;
+            if result.is_ok() {
+                let _ = timeout(
+                    Duration::from_secs(5),
+                    socket.send(Message::Binary(UPDATE_CLOSED.to_vec().into())),
+                )
+                .await;
+            }
+            // A refused update must not fall through to best-effort shutdown,
+            // which would discard the tunnel without a successful stop.
+            return true;
+        }
         let Ok(frame) = DesktopRequest::decode(&bytes) else {
             break;
         };
@@ -153,6 +170,7 @@ async fn serve_attached(control: &DesktopControl, mut socket: WebSocket) {
             control.host.lock().await.resume_desktop_tunnel().await;
         }
     }
+    false
 }
 
 enum Backend {
@@ -163,6 +181,7 @@ enum Backend {
 pub(crate) struct DesktopBridge<'a> {
     data_path: &'a Path,
     backend: Option<Backend>,
+    update_prepared: bool,
 }
 
 impl<'a> DesktopBridge<'a> {
@@ -170,6 +189,7 @@ impl<'a> DesktopBridge<'a> {
         Self {
             data_path,
             backend: None,
+            update_prepared: false,
         }
     }
 
@@ -202,8 +222,15 @@ impl<'a> DesktopBridge<'a> {
         bytes: &[u8],
     ) -> Result<(Value, bool)> {
         if self.backend.is_none() {
+            if self.update_prepared {
+                return Err(RuntimeError::Conflict(
+                    "The prepared update lost its profile owner".to_owned(),
+                ));
+            }
             self.backend = Some(self.connect().await?);
         }
+        let prepares_update = matches!(&frame, DesktopRequest::PrepareAppUpdate { .. });
+        let cancels_update = matches!(&frame, DesktopRequest::CancelAppUpdate { .. });
         let result = match self.backend.as_mut().expect("backend established") {
             Backend::Owner(broker) => {
                 return Ok(broker
@@ -216,6 +243,13 @@ impl<'a> DesktopBridge<'a> {
             }
             Backend::Attached(socket) => forward(socket, frame.id(), bytes).await,
         };
+        if result.as_ref().is_ok_and(|reply| reply["value"] == true) {
+            if prepares_update {
+                self.update_prepared = true;
+            } else if cancels_update {
+                self.update_prepared = false;
+            }
+        }
         if result.is_err() {
             // A command can have been committed before the peer disconnects.
             // A later frame can reconnect without replaying this one.
@@ -237,8 +271,38 @@ impl<'a> DesktopBridge<'a> {
     }
 
     pub(crate) async fn close(mut self) -> Result<()> {
-        if let Some(Backend::Owner(broker)) = self.backend.take() {
-            broker.stop().await?;
+        match self.backend.take() {
+            Some(Backend::Owner(broker)) => broker.stop().await?,
+            Some(Backend::Attached(mut socket)) if self.update_prepared => {
+                let confirmed = timeout(Duration::from_secs(60), async {
+                    socket
+                        .send(ClientMessage::Binary(CLOSE_FOR_UPDATE.to_vec().into()))
+                        .await
+                        .ok()?;
+                    while let Some(Ok(message)) = socket.next().await {
+                        match message {
+                            ClientMessage::Binary(bytes) => {
+                                return (bytes.as_ref() == UPDATE_CLOSED).then_some(());
+                            }
+                            ClientMessage::Close(_) => return None,
+                            _ => {}
+                        }
+                    }
+                    None
+                })
+                .await;
+                if !matches!(confirmed, Ok(Some(()))) {
+                    return Err(RuntimeError::Conflict(
+                        "The profile owner did not confirm a clean update shutdown".to_owned(),
+                    ));
+                }
+            }
+            None if self.update_prepared => {
+                return Err(RuntimeError::Conflict(
+                    "The prepared update lost its profile owner".to_owned(),
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
