@@ -449,10 +449,9 @@ fn get_job(
     }))
 }
 
-/// Bounded read-only observation of durable native jobs. This runs in the
-/// profile owner, not an MCP request. Missing or uncertain service proof never
-/// clears a workspace's active-job fence, and no work is replayed or cancelled.
-pub(crate) async fn reconcile_terminal_jobs(store: &Store, after: &str) -> Result<String> {
+/// Select a bounded batch independently of the service. A damaged row
+/// stays fenced but must not starve other jobs behind it in the scan.
+fn maintenance_batch(store: &Store, after: &str) -> Result<(Vec<Job>, String)> {
     let ids = {
         let database = store.connection()?;
         let mut statement = database.prepare(
@@ -471,17 +470,34 @@ pub(crate) async fn reconcile_terminal_jobs(store: &Store, after: &str) -> Resul
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    if ids.is_empty() {
-        return Ok(String::new());
+    let next = if ids.len() == 4 {
+        ids.last().unwrap().0.clone()
+    } else {
+        String::new()
+    };
+    let mut jobs = Vec::with_capacity(ids.len());
+    for (id, workspace, actor, goal) in &ids {
+        // Never mutate a job whose exact persisted identity cannot be decoded.
+        // The scan wraps around, so a later pass can retry that row.
+        if let Ok(Some(job)) = load_job(store, workspace, actor, goal, id)
+            && !job.terminal()
+        {
+            jobs.push(job);
+        }
+    }
+    Ok((jobs, next))
+}
+
+/// Bounded read-only observation of durable native jobs. This runs in the
+/// profile owner, not an MCP request. Missing or uncertain service proof never
+/// clears a workspace's active-job fence, and no work is replayed or cancelled.
+pub(crate) async fn reconcile_terminal_jobs(store: &Store, after: &str) -> Result<String> {
+    let (jobs, next) = maintenance_batch(store, after)?;
+    if jobs.is_empty() {
+        return Ok(next);
     }
     let authority = Authority::open()?;
-    for (id, workspace, actor, goal) in &ids {
-        let Some(job) = load_job(store, workspace, actor, goal, id)? else {
-            continue;
-        };
-        if job.terminal() {
-            continue;
-        }
+    for job in jobs {
         let Ok(observation) = authority.inspect(&job.binding).await else {
             continue;
         };
@@ -515,15 +531,11 @@ pub(crate) async fn reconcile_terminal_jobs(store: &Store, after: &str) -> Resul
                 "UPDATE native_engineering_jobs SET state = ?2, exit_code = ?3, output_digest = ?4,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                  WHERE id = ?1 AND binding_json = ?5 AND state IN ('submitting', 'running', 'unknown')",
-                params![id, state, exit_code, output_digest, encode(&job.binding)?],
+                params![job.binding.task_id, state, exit_code, output_digest, encode(&job.binding)?],
             )?;
         }
     }
-    Ok(if ids.len() == 4 {
-        ids.last().unwrap().0.clone()
-    } else {
-        String::new()
-    })
+    Ok(next)
 }
 
 fn maintenance_terminal(
@@ -548,6 +560,86 @@ fn maintenance_terminal(
 #[cfg(test)]
 mod maintenance_tests {
     use super::*;
+
+    #[test]
+    fn unreadable_job_does_not_starve_other_durable_jobs() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        for index in 0..5 {
+            let path = root.path().join(index.to_string());
+            std::fs::create_dir(&path)?;
+            let workspace = store.register_workspace(&path)?.id;
+            let goal = store.run_goal(
+                &workspace,
+                "fixture-client",
+                serde_json::from_value(json!({
+                    "goalKey": "fixture", "objective": "Verify reconciliation"
+                }))
+                .unwrap(),
+            )?;
+            let id = format!("job-{index}");
+            let binding = Binding {
+                task_id: id.clone(),
+                reservation_id: Uuid::new_v4().to_string(),
+                attempt_id: Uuid::new_v4().to_string(),
+                generation: 1,
+                request_digest: "a".repeat(64),
+                owner_client_id: "fixture-client".to_owned(),
+                owner_session_id: "fixture-session".to_owned(),
+                workspace_id: workspace.clone(),
+            };
+            let operation = Operation {
+                kind: OperationKind::RunProcess,
+                executable: path.join("fixture.exe"),
+                args: vec![],
+                cwd: path,
+                timeout_ms: 1000,
+                windows_verbatim_arguments: false,
+                environment: BTreeMap::new(),
+                maximum_output_bytes: MAX_OUTPUT,
+            };
+            let binding_json = if index == 0 {
+                "unreadable".to_owned()
+            } else {
+                encode(&binding)?
+            };
+            store.connection()?.execute(
+                "INSERT INTO native_engineering_jobs (id, goal_id, workspace_id, owner_client,
+                    gate_id, provider, binding_json, operation_json, policy_digest, source_digest,
+                    user_intent_revision, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'fixture-client', 'focused_validation', ?4, ?5, ?6,
+                    'fixture', 'fixture', 1, 'unknown', 'fixture', 'fixture')",
+                params![
+                    id,
+                    goal["goalId"].as_str().unwrap(),
+                    workspace,
+                    PROVIDER,
+                    binding_json,
+                    encode(&operation)?
+                ],
+            )?;
+        }
+        let (first, cursor) = maintenance_batch(&store, "")?;
+        assert_eq!(
+            first
+                .iter()
+                .map(|job| job.binding.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["job-1", "job-2", "job-3"]
+        );
+        assert_eq!(cursor, "job-3");
+        let (second, cursor) = maintenance_batch(&store, &cursor)?;
+        assert_eq!(second[0].binding.task_id, "job-4");
+        assert!(cursor.is_empty());
+        let state: String = store.connection()?.query_row(
+            "SELECT state FROM native_engineering_jobs WHERE id='job-0'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(state, "unknown");
+        Ok(())
+    }
 
     #[test]
     fn disconnected_job_requires_authenticated_terminal_and_success_output() {
