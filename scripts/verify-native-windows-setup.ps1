@@ -78,6 +78,14 @@ function Verify-LegacyUpdaterLaunch([string] $Setup, [string] $Desktop) {
         } until ([DateTimeOffset]::UtcNow -gt $deadline)
         Require ($desktopRun -and (Test-Path -LiteralPath $ready -PathType Leaf)) 'Legacy Setup did not restart the installed Desktop and reach renderer readiness.'
         Require ((Get-Content -LiteralPath $ready -Raw) -ceq 'ready') 'The Desktop launcher did not produce a valid readiness receipt.'
+    } catch {
+        $errorFile = Join-Path $evidence 'legacy-updater-ready.error'
+        $desktopError = if (Test-Path -LiteralPath $errorFile -PathType Leaf) {
+            (Get-Content -LiteralPath $errorFile -Raw).Trim()
+        } else {
+            'the Desktop left no error marker'
+        }
+        throw "$($_.Exception.Message) Desktop diagnostic: $desktopError"
     } finally {
         # The executable is under this fixture's unique installation root.
         Get-Process -Name lnwjud -ErrorAction SilentlyContinue |

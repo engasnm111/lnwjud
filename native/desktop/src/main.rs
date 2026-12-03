@@ -814,10 +814,55 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }
 
+fn ready_file_from_args<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    while let Some(argument) = args.next() {
+        if argument == "--ready-file" {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(value) = argument
+            .to_str()
+            .and_then(|argument| argument.strip_prefix("--ready-file="))
+        {
+            return Some(PathBuf::from(value));
+        }
+    }
+    std::env::var_os("LNWJUD_DESKTOP_READY").map(PathBuf::from)
+}
+
 fn main() -> ExitCode {
+    let ready = ready_file_from_args(std::env::args_os());
+    if let Some(ready) = ready.clone() {
+        let marker = ready.with_extension("error");
+        std::panic::set_hook(Box::new(move |info| {
+            let detail = if let Some(text) = info.payload().downcast_ref::<&str>() {
+                (*text).to_owned()
+            } else if let Some(text) = info.payload().downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "Desktop panicked".to_owned()
+            };
+            let _ = std::fs::write(
+                &marker,
+                format!(
+                    "panic: {detail}\nlocation: {}\n",
+                    info.location()
+                        .map(|location| location.to_string())
+                        .unwrap_or_else(|| "unknown".to_owned())
+                ),
+            );
+            eprintln!("lnwjud panic: {detail}");
+        }));
+    }
     match run() {
         Ok(code) => code,
         Err(error) => {
+            // The fixture-facing ready file is the only deterministic channel
+            // for a packaged Desktop error; leave its diagnostic next to it.
+            if let Some(ready) = ready {
+                let _ =
+                    cli::write_new(&ready.with_extension("error"), error.to_string().as_bytes());
+            }
             eprintln!("lnwjud: {error}");
             ExitCode::FAILURE
         }
@@ -889,6 +934,30 @@ mod tests {
             staged.path(),
             Some(other.path())
         ));
+    }
+
+    #[test]
+    fn ready_file_argument_supplies_the_failure_marker_path() {
+        use std::ffi::OsString;
+        assert_eq!(
+            ready_file_from_args([
+                OsString::from("lnwjud"),
+                OsString::from("--ready-file"),
+                OsString::from("C:\\fixture\\ready"),
+            ]),
+            Some(PathBuf::from("C:\\fixture\\ready"))
+        );
+        assert_eq!(
+            ready_file_from_args([
+                OsString::from("lnwjud"),
+                OsString::from("--ready-file=C:\\fixture\\ready"),
+            ]),
+            Some(PathBuf::from("C:\\fixture\\ready"))
+        );
+        assert_eq!(
+            ready_file_from_args([OsString::from("lnwjud")]),
+            std::env::var_os("LNWJUD_DESKTOP_READY").map(PathBuf::from)
+        );
     }
 
     #[test]
