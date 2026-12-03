@@ -495,6 +495,8 @@ fn renderer_may_request(label: &str, command: &str) -> bool {
             "snapshot"
                 | "getLogSnapshot"
                 | "getLogEvents"
+                | "resolveActivityTargetDetail"
+                | "searchActivityTargetDetails"
                 | "loadLogSessionHistory"
                 | "clearLogBuffer"
                 | "exportLogs"
@@ -521,6 +523,22 @@ fn packaged_entry(url: &Url) -> bool {
         && url.password().is_none()
         && url.query().is_none()
         && matches!(url.path(), "/" | "/index.html")
+}
+
+/// A staged start must not fail just because the default profile root cannot
+/// be resolved. An unknown default is treated as non-default so the candidate
+/// keeps its own WebView data directory instead of inheriting another user's
+/// or the installed application's profile.
+#[cfg(windows)]
+fn staged_webview_needs_own_root(
+    staged_root: &std::path::Path,
+    default_root: Option<&std::path::Path>,
+) -> bool {
+    !default_root.is_some_and(|default_root| {
+        std::fs::canonicalize(default_root).is_ok_and(|default_root| {
+            std::fs::canonicalize(staged_root).is_ok_and(|staged_root| staged_root == default_root)
+        })
+    })
 }
 
 fn packaged_window<'a, M: Manager<Wry>>(
@@ -691,8 +709,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             .as_deref()
             .and_then(std::path::Path::parent)
             .and_then(std::path::Path::parent)
-        && !std::fs::canonicalize(lnwjud_runtime::desktop_profile::default_root()?).is_ok_and(
-            |default_root| std::fs::canonicalize(root).is_ok_and(|root| root == default_root),
+        && staged_webview_needs_own_root(
+            root,
+            lnwjud_runtime::desktop_profile::default_root()
+                .ok()
+                .as_deref(),
         )
     {
         context.config_mut().app.app_directories_override =
@@ -841,9 +862,33 @@ mod tests {
         assert!(!trusted_renderer(LOG_WINDOW, &main));
         assert!(renderer_may_request(LOG_WINDOW, "getLogSnapshot"));
         assert!(renderer_may_request(LOG_WINDOW, "exportLogs"));
+        assert!(renderer_may_request(
+            LOG_WINDOW,
+            "resolveActivityTargetDetail"
+        ));
+        assert!(renderer_may_request(
+            LOG_WINDOW,
+            "searchActivityTargetDetails"
+        ));
         assert!(!renderer_may_request(LOG_WINDOW, "setPermissionProfile"));
         assert!(!renderer_may_request(LOG_WINDOW, "renderLogExport"));
         assert!(!renderer_may_request(MAIN_WINDOW, "renderLogExport"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn staged_update_keeps_its_webview_isolated_without_a_resolvable_default_root() {
+        let staged = tempfile::tempdir().unwrap();
+        assert!(staged_webview_needs_own_root(staged.path(), None));
+        assert!(!staged_webview_needs_own_root(
+            staged.path(),
+            Some(staged.path())
+        ));
+        let other = tempfile::tempdir().unwrap();
+        assert!(staged_webview_needs_own_root(
+            staged.path(),
+            Some(other.path())
+        ));
     }
 
     #[test]
