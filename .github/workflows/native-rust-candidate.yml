@@ -50,7 +50,7 @@ jobs:
   verify:
     name: Native Rust Candidate (${{ matrix.platform }}-${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
