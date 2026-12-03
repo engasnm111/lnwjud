@@ -259,7 +259,7 @@ fn desktop_is_administrative(elevated: bool, administrators_enabled: bool) -> bo
     elevated && administrators_enabled
 }
 
-fn token_has_administrator_privileges(token: &OwnedHandle) -> Result<bool> {
+fn token_has_administrator_privileges() -> Result<bool> {
     let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut size = sid.len() as u32;
     if unsafe {
@@ -274,7 +274,10 @@ fn token_has_administrator_privileges(token: &OwnedHandle) -> Result<bool> {
         return Err(io::Error::last_os_error().into());
     }
     let mut member: windows_sys::core::BOOL = 0;
-    if unsafe { CheckTokenMembership(token.as_raw_handle(), sid.as_mut_ptr().cast(), &mut member) }
+    // A NULL token handle makes the API use the calling thread's primary
+    // token. Passing a primary token handle directly is rejected with
+    // ERROR_NO_IMPERSONATION_TOKEN on Windows.
+    if unsafe { CheckTokenMembership(std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut member) }
         == 0
     {
         return Err(io::Error::last_os_error().into());
@@ -310,7 +313,7 @@ pub fn require_unelevated_desktop() -> Result<()> {
     // enabled; deny-only restricted tokens have no administrator privileges.
     if desktop_is_administrative(
         elevation.TokenIsElevated != 0,
-        token_has_administrator_privileges(&token)?,
+        token_has_administrator_privileges()?,
     ) {
         return Err(denied("Update restart requires a non-elevated Desktop"));
     }
@@ -739,6 +742,11 @@ mod tests {
         assert!(!desktop_is_administrative(true, false));
         assert!(!desktop_is_administrative(false, true));
         assert!(!desktop_is_administrative(false, false));
+    }
+
+    #[test]
+    fn current_process_can_query_administrator_privileges() {
+        assert!(token_has_administrator_privileges().is_ok());
     }
 
     #[test]
