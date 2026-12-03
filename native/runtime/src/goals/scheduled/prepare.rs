@@ -3,7 +3,7 @@ use std::{collections::HashSet, sync::LazyLock};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{Result, RuntimeError, store::Store};
 
 use super::super::{
-    CheckpointGoal, Evidence, StepUpdate, checked_token, json_string, require_goal, token_hash,
+    CheckpointGoal, Evidence, StepUpdate, TrackedTask, json_string, require_goal, token_hash,
 };
 use super::{
     Continuation, Selector, bounded_text, conflict, has_scheduled_continuations, invalid, select,
@@ -21,7 +21,6 @@ use super::{
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PrepareContinuation {
     goal_id: String,
-    lease_token: String,
     expected_revision: i64,
     expected_user_intent_revision: Option<i64>,
     current_phase: String,
@@ -49,33 +48,6 @@ enum ExecutionPreference {
     Cloud,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TrackedTask {
-    task_id: String,
-    provider: TaskProvider,
-    role: TaskRole,
-    cancel_with_goal: bool,
-}
-
-#[derive(Deserialize, Serialize, JsonSchema, Eq, Hash, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum TaskProvider {
-    Process,
-    Codex,
-    Shell,
-    #[serde(skip_deserializing)]
-    #[schemars(skip)]
-    LegacyAuto,
-}
-
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum TaskRole {
-    BlockingJob,
-    SupportingService,
-}
-
 impl Store {
     pub(crate) fn prepare_scheduled_continuation(
         &self,
@@ -99,19 +71,16 @@ fn prepare(
 ) -> Result<Value> {
     let requested_goal = bounded_text(&request.goal_id, 128)?;
     let goal = require_goal(db, workspace, actor, requested_goal)?;
-    let (valid_lease, policy, session): (bool, Option<String>, Option<String>) = db.query_row(
-        "SELECT coalesce(status = 'active' AND lease_owner_client_id = ?2 AND lease_token_hash = ?3
-                   AND julianday(lease_expires_at) > julianday('now'), 0),
-                native_schedule_policy, lease_owner_session_id
-           FROM goals WHERE id = ?1",
-        params![requested_goal, actor, checked_token(&request.lease_token)?],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    if !valid_lease {
+    if goal.status != "active" {
         return Err(conflict(
-            "Preparing a scheduled task requires the active Goal lease",
+            "Preparing a scheduled task requires an active Goal",
         ));
     }
+    let policy: Option<String> = db.query_row(
+        "SELECT native_schedule_policy FROM goals WHERE id=?1",
+        [requested_goal],
+        |row| row.get(0),
+    )?;
     if policy.as_deref() == Some("off") {
         return Err(conflict("Scheduled continuation is disabled for this goal"));
     }
@@ -123,12 +92,11 @@ fn prepare(
     }
     let mention = checked_mention(request.connector_mention.as_deref())?;
     let _cloud = request.execution_preference;
-    let tasks = tracking(request.active_task_ids, request.tracked_tasks)?;
-    let blocking = tasks
-        .iter()
-        .filter(|task| matches!(task.role, TaskRole::BlockingJob))
-        .map(|task| task.task_id.as_str())
-        .collect::<Vec<_>>();
+    let tasks = super::super::normalize_tracking(
+        request.active_task_ids.clone(),
+        request.tracked_tasks.clone(),
+    )?
+    .unwrap_or_default();
     let fingerprint = token_hash(&json_string(&json!({
         "goalId": &request.goal_id, "revision": request.expected_revision,
         "intent": request.expected_user_intent_revision, "phase": &request.current_phase,
@@ -160,7 +128,6 @@ fn prepare(
 
     let checkpoint = CheckpointGoal {
         goal_id: goal.goal_id.clone(),
-        lease_token: request.lease_token,
         expected_revision: request.expected_revision,
         expected_user_intent_revision: request.expected_user_intent_revision,
         current_phase: request.current_phase,
@@ -170,22 +137,10 @@ fn prepare(
         blockers: request.blockers,
         evidence: request.evidence,
         resume_context: request.resume_context,
-        release_lease: false,
+        active_task_ids: request.active_task_ids,
+        tracked_tasks: request.tracked_tasks,
     };
     let updated = Store::checkpoint_in_transaction(db, workspace, actor, checkpoint)?;
-    if !tasks.is_empty() {
-        let tracked_json = json_string(&tasks)?;
-        let active_json = json_string(&blocking)?;
-        db.execute(
-            "UPDATE goals SET tracked_tasks_json = ?2, active_task_ids_json = ?3 WHERE id = ?1",
-            params![goal.goal_id, tracked_json, active_json],
-        )?;
-        db.execute(
-            "UPDATE goal_checkpoints SET tracked_tasks_json = ?3, active_task_ids_json = ?4
-              WHERE goal_id = ?1 AND revision = ?2",
-            params![goal.goal_id, goal.revision + 1, tracked_json, active_json],
-        )?;
-    }
     let (id, create) = if let Some((id, _, _)) = existing {
         (id, None)
     } else {
@@ -198,7 +153,7 @@ fn prepare(
         let due = first_fire
             .format(&Rfc3339)
             .map_err(|_| RuntimeError::Unavailable)?;
-        let session = session.unwrap_or_else(|| format!("native-lease:{}", goal.lease_generation));
+        let session = format!("native-schedule:{}", goal.goal_id);
         db.execute(
             "INSERT INTO goal_scheduled_continuations
               (id, goal_id, source_session_id, generation, source_goal_revision, status, occurrence, interval_minutes,
@@ -213,11 +168,6 @@ fn prepare(
         (id, Some(schedule))
     };
     let record = select(db, workspace, actor, Selector::Id(&id))?;
-    let updated = if tasks.is_empty() {
-        updated
-    } else {
-        super::super::snapshot(&require_goal(db, workspace, actor, &goal.goal_id)?, db)?
-    };
     prepared_response(record, updated, create)
 }
 
@@ -264,13 +214,15 @@ fn migrate_one_time_schema(db: &Connection, columns: &HashSet<String>, schema: &
         "reschedule_count",
         "last_collision_at",
         "last_rescheduled_at",
-        "orphan_probe_started_at",
-        "orphan_probe_lease_generation",
-        "orphan_probe_activity_seq",
         "orphan_recovery_count",
         "last_detail",
         "claimed_at",
         "terminal_at",
+    ];
+    const RETIRED: &[&str] = &[
+        "orphan_probe_started_at",
+        "orphan_probe_lease_generation",
+        "orphan_probe_activity_seq",
     ];
     let existing_ledger: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'goal_scheduled_continuation_runs')",
@@ -279,9 +231,10 @@ fn migrate_one_time_schema(db: &Connection, columns: &HashSet<String>, schema: &
     )?;
     if existing_ledger
         || !REQUIRED.iter().all(|name| columns.contains(*name))
-        || !columns
-            .iter()
-            .all(|name| REQUIRED.contains(&name.as_str()) || OPTIONAL.contains(&name.as_str()))
+        || !columns.iter().all(|name| {
+            let name = name.as_str();
+            REQUIRED.contains(&name) || OPTIONAL.contains(&name) || RETIRED.contains(&name)
+        })
     {
         return Err(conflict(
             "The legacy scheduled-task records could not be migrated safely",
@@ -339,36 +292,6 @@ fn live_schedule(db: &Connection, goal_id: &str) -> Result<Option<(String, i64, 
     ).optional()?)
 }
 
-fn tracking(ids: Option<Vec<String>>, tasks: Option<Vec<TrackedTask>>) -> Result<Vec<TrackedTask>> {
-    if ids.as_ref().is_some_and(|ids| !ids.is_empty()) && tasks.is_some() {
-        return Err(invalid(
-            "Use trackedTasks or activeTaskIds for this scheduled checkpoint",
-        ));
-    }
-    let tasks = tasks.unwrap_or_else(|| {
-        ids.unwrap_or_default()
-            .into_iter()
-            .map(|task_id| TrackedTask {
-                task_id,
-                provider: TaskProvider::LegacyAuto,
-                role: TaskRole::BlockingJob,
-                cancel_with_goal: true,
-            })
-            .collect()
-    });
-    let mut seen = HashSet::new();
-    if tasks.len() > 50 {
-        return Err(invalid("Track at most 50 tasks for a Goal"));
-    }
-    for task in &tasks {
-        let id = bounded_text(&task.task_id, 256)?;
-        if id != task.task_id || !seen.insert((&task.provider, id)) {
-            return Err(invalid("Use unique, exact provider and task identifiers"));
-        }
-    }
-    Ok(tasks)
-}
-
 fn checked_mention(mention: Option<&str>) -> Result<Option<&str>> {
     static CONNECTOR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -406,9 +329,9 @@ fn schedule_request(
     let prompt = format!(
         "Use {connector}. Start with claim_scheduled_continuation for \
         continuationId={id}, goalId={goal}, workspaceId={workspace}. On recurring_acquired, \
-        use the returned lease, get the latest Goal checkpoint, and continue its authorized work. \
+        get the latest Goal checkpoint, and continue its authorized work. \
         Checkpoint durable progress with resumeContext. Preserve the same hourly Native ChatGPT task. \
-        On worker_busy_noop or already_claimed, return without workspace changes. On receipt_required, \
+        On workspace_busy_noop or already_claimed, return without workspace changes. On receipt_required, \
         reconcile the exact native task receipt. On terminal_cleanup_required, use the current \
         Native Scheduled Task surface to make the exact task non-runnable and record its receipt."
     );
@@ -499,7 +422,7 @@ mod tests {
         drop(database);
 
         let request = serde_json::from_value(json!({
-            "goalId": current["goalId"], "leaseToken": current["leaseToken"], "expectedRevision": current["revision"],
+            "goalId": current["goalId"], "expectedRevision": current["revision"],
             "currentPhase": "Prepare", "summary": "Retain earlier state", "nextAction": "Verify the fixture",
         })).unwrap();
         let prepared = store.prepare_scheduled_continuation(&workspace.id, actor, request)?;

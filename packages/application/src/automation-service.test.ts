@@ -61,9 +61,8 @@ async function fixture(
         { id: 'goal-second', title: 'Run the second milestone' },
       ],
     },
-    leaseSeconds: 600,
   });
-  if (!startedResult.ok || startedResult.value.leaseToken === undefined) throw new Error('failed to start fixture goal');
+  if (!startedResult.ok) throw new Error('failed to start fixture goal');
   const launch = vi.fn<AutomationDispatchPort['launch']>(async () => ok({
     presence: 'found',
     state: 'running',
@@ -157,7 +156,6 @@ async function createRun(f: Fixture): Promise<StoredAutomationRun> {
   const created = await f.service.createRun(actor, {
     workspaceId: 'workspace-a',
     goalId: f.started.goalId,
-    leaseToken: f.started.leaseToken!,
     plan: plan(),
   });
   expect(created.ok).toBe(true);
@@ -185,7 +183,6 @@ describe('AutomationService', () => {
       const missingStep = await f.service.createRun(actor, {
         workspaceId: 'workspace-a',
         goalId: f.started.goalId,
-        leaseToken: f.started.leaseToken!,
         plan: {
           milestones: [{ ...plan().milestones[0], goalStepId: 'missing-goal-step' }],
         },
@@ -196,7 +193,7 @@ describe('AutomationService', () => {
     }
   });
 
-  it('hides runs across clients/workspaces and requires the current session-bound lease for every mutation', async () => {
+  it('hides runs across clients and workspaces and lets the authenticated owner resume in a new session', async () => {
     const f = await fixture();
     try {
       const created = await createRun(f);
@@ -205,31 +202,20 @@ describe('AutomationService', () => {
       expect(await f.service.status(actor, { workspaceId: 'workspace-b', runId: created.run.id }))
         .toMatchObject({ ok: false, error: { code: 'PROCESS_NOT_FOUND' } });
 
-      const wrongSession = await f.service.advance(otherSession, {
+      const denied = await f.service.advance(otherClient, {
         workspaceId: 'workspace-a',
         runId: created.run.id,
         expectedRevision: created.run.revision,
-        leaseToken: f.started.leaseToken!,
       });
-      expect(wrongSession).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
-
-      const bypassWithoutLease = await f.service.advance(actor, {
-        workspaceId: 'workspace-a',
-        runId: created.run.id,
-        expectedRevision: created.run.revision,
-        leaseToken: '',
-        authorization: { mode: 'full', bypassApplicationAuthorization: true },
-      } as never);
-      expect(bypassWithoutLease).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+      expect(denied).toMatchObject({ ok: false, error: { code: 'PROCESS_NOT_FOUND' } });
 
       f.setNow('2026-09-20T10:11:00.000Z');
-      const expired = await f.service.pause(actor, {
+      const paused = await f.service.pause(otherSession, {
         workspaceId: 'workspace-a',
         runId: created.run.id,
         expectedRevision: created.run.revision,
-        leaseToken: f.started.leaseToken!,
       });
-      expect(expired).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+      expect(paused).toMatchObject({ ok: true, value: { run: { status: 'paused', revision: 1 } } });
     } finally {
       f.database.close();
     }
@@ -249,7 +235,6 @@ describe('AutomationService', () => {
         workspaceId: 'workspace-a',
         runId: created.run.id,
         expectedRevision: created.run.revision,
-        leaseToken: f.started.leaseToken!,
       };
       const first = f.service.advance(actor, request);
       const concurrent = await f.service.advance(actor, request);
@@ -304,7 +289,7 @@ describe('AutomationService', () => {
     try {
       const created = await createRun(f);
       const first = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0,
       });
       expect(first).toMatchObject({
         ok: true,
@@ -320,7 +305,7 @@ describe('AutomationService', () => {
       expect(first.value.run.milestones[0]).toMatchObject({ id: 'first', status: 'blocked' });
 
       const second = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 4, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 4,
       });
       expect(second).toMatchObject({ ok: true, value: { boundary: 'blocked' } });
       expect(launch).toHaveBeenCalledTimes(1);
@@ -345,12 +330,12 @@ describe('AutomationService', () => {
     try {
       const created = await createRun(f);
       const unresolved = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0,
       });
       expect(unresolved).toMatchObject({ ok: true, value: { boundary: 'blocked', run: { run: { revision: 4 } } } });
 
       const recovered = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 4, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 4,
       });
       expect(recovered).toMatchObject({
         ok: true,
@@ -399,7 +384,7 @@ describe('AutomationService', () => {
       if (!reserved.ok) throw new Error(reserved.error.message);
 
       const recovered = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 2, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 2,
       });
       expect(recovered).toMatchObject({
         ok: true,
@@ -427,12 +412,12 @@ describe('AutomationService', () => {
     try {
       const created = await createRun(f);
       const launched = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0,
       });
       expect(launched).toMatchObject({ ok: true, value: { boundary: 'dispatched', run: { run: { revision: 3 } } } });
 
       const terminal = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 3, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 3,
       });
       expect(terminal).toMatchObject({
         ok: true,
@@ -469,17 +454,17 @@ describe('AutomationService', () => {
     try {
       const created = await createRun(f);
       const launched = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0,
       });
       expect(launched).toMatchObject({ ok: true, value: { boundary: 'dispatched', run: { run: { revision: 3 } } } });
 
       const terminal = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 3, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 3,
       });
       expect(terminal).toMatchObject({ ok: true, value: { boundary: 'verification_pending', run: { run: { revision: 4 } } } });
 
       const verified = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 4, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 4,
       });
       expect(verified).toMatchObject({
         ok: true,
@@ -499,7 +484,6 @@ describe('AutomationService', () => {
         stored: { run: { id: 'run-a', ownerClientId: actor.clientId } },
         milestone: { id: 'first', status: 'verifying' },
         attempt: { dispatchStatus: 'terminal' },
-        goalLease: { goalId: f.started.goalId, leaseGeneration: 1 },
       });
       expect(f.repository.listEvents('run-a', actor.clientId, 'workspace-a', { limit: 10 })).toMatchObject({
         ok: true,
@@ -526,13 +510,13 @@ describe('AutomationService', () => {
     try {
       const created = await createRun(f);
       await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0,
       });
       await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 3, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 3,
       });
       const blocked = await f.service.advance(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 4, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 4,
       });
       expect(blocked).toMatchObject({
         ok: true,
@@ -557,22 +541,22 @@ describe('AutomationService', () => {
     try {
       const created = await createRun(f);
       const paused = await f.service.pause(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0,
       });
       expect(paused).toMatchObject({ ok: true, value: { run: { status: 'paused', revision: 1 } } });
 
       const staleResume = await f.service.resume(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 0,
       });
       expect(staleResume).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
 
       const resumed = await f.service.resume(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 1, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 1,
       });
       expect(resumed).toMatchObject({ ok: true, value: { run: { status: 'active', revision: 2 } } });
 
       const cancelled = await f.service.cancel(actor, {
-        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 2, leaseToken: f.started.leaseToken!,
+        workspaceId: 'workspace-a', runId: created.run.id, expectedRevision: 2,
         summary: 'Operator cancelled automation.',
       });
       expect(cancelled).toMatchObject({ ok: true, value: { run: { status: 'cancelled', revision: 3 } } });

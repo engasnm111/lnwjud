@@ -2,7 +2,17 @@ use std::time::Duration;
 
 use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
+#[cfg(any(windows, target_os = "linux"))]
+use {
+    serde::Serialize,
+    sha2::{Digest, Sha256},
+    std::path::Path,
+    tokio::io::AsyncWriteExt,
+};
 
+#[cfg(target_os = "linux")]
+#[path = "app_update_appimage.rs"]
+pub mod appimage;
 #[cfg(windows)]
 #[path = "app_update_windows.rs"]
 pub mod windows;
@@ -18,12 +28,29 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[serde(default)]
-    assets: Vec<windows::Asset>,
+    assets: Vec<Asset>,
 }
 
 async fn fetch_latest() -> Result<Release> {
+    fetch_release(LATEST).await
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+async fn fetch_tagged(version: &str) -> Result<Release> {
+    if version_tuple(version).is_none() {
+        return Err(RuntimeError::Input(
+            "Invalid lnwjud release version".to_owned(),
+        ));
+    }
+    fetch_release(&format!(
+        "https://api.github.com/repos/engasnm111/lnwjud/releases/tags/v{version}"
+    ))
+    .await
+}
+
+async fn fetch_release(url: &str) -> Result<Release> {
     let client = Client::builder()
         .https_only(true)
         .redirect(Policy::none())
@@ -32,7 +59,7 @@ async fn fetch_latest() -> Result<Release> {
         .user_agent(concat!("lnwjud/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let mut response = client
-        .get(LATEST)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await?
@@ -47,6 +74,153 @@ async fn fetch_latest() -> Result<Release> {
         bytes.extend(chunk);
     }
     serde_json::from_slice(&bytes).map_err(|_| RuntimeError::Unavailable)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Package {
+    name: String,
+    version: String,
+    size: u64,
+    digest: String,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn published_asset(
+    release: &Release,
+    version: &str,
+    name: &str,
+    max_bytes: u64,
+) -> Result<Package> {
+    if release.draft
+        || release.prerelease
+        || version_tuple(version).is_none()
+        || release.tag_name.strip_prefix('v') != Some(version)
+    {
+        return Err(invalid_asset(
+            "The update package is not bound to a published stable release",
+        ));
+    }
+    let url = format!("{REPOSITORY}/releases/download/v{version}/{name}");
+    let mut assets = release.assets.iter().filter(|asset| asset.name == name);
+    let asset = assets.next().ok_or_else(|| {
+        RuntimeError::NotFound(format!("No {name} asset is published for this release"))
+    })?;
+    if assets.next().is_some()
+        || asset.browser_download_url != url
+        || asset.size == 0
+        || asset.size > max_bytes
+    {
+        return Err(invalid_asset("Invalid Windows update asset"));
+    }
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| invalid_asset("The release has no verified GitHub asset SHA-256"))?;
+    Ok(Package {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        size: asset.size,
+        digest: digest.to_ascii_lowercase(),
+    })
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn same_package(a: &Package, b: &Package) -> bool {
+    a.name == b.name && a.version == b.version && a.size == b.size && a.digest == b.digest
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn redirect_allowed(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+            )
+        )
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+async fn download(package: &Package, path: &Path, on_progress: impl Fn(u8)) -> Result<()> {
+    let client = Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(900))
+        .user_agent(concat!("lnwjud/", env!("CARGO_PKG_VERSION")))
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && redirect_allowed(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("Untrusted update download redirect")
+            }
+        }))
+        .build()?;
+    let url = format!(
+        "{REPOSITORY}/releases/download/v{}/{}",
+        package.version, package.name
+    );
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|size| size != package.size)
+    {
+        return Err(invalid_asset(
+            "Update download length differs from release metadata",
+        ));
+    }
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
+    let mut size = 0u64;
+    let mut hash = Sha256::new();
+    let mut last_percent = 0;
+    on_progress(last_percent);
+    while let Some(chunk) = response.chunk().await? {
+        size = size.saturating_add(chunk.len() as u64);
+        if size > package.size {
+            return Err(invalid_asset("Update download exceeds verified length"));
+        }
+        hash.update(&chunk);
+        output.write_all(&chunk).await?;
+        let percent = (100 * size / package.size).min(99) as u8;
+        if percent > last_percent {
+            last_percent = percent;
+            on_progress(percent);
+        }
+    }
+    output.sync_all().await?;
+    if size != package.size || hex::encode(hash.finalize()) != package.digest {
+        return Err(invalid_asset(
+            "Update SHA-256 or length verification failed",
+        ));
+    }
+    on_progress(100);
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn invalid_asset(message: &str) -> RuntimeError {
+    RuntimeError::Denied(message.to_owned())
 }
 
 pub async fn latest() -> Result<Option<String>> {
@@ -148,7 +322,7 @@ mod tests {
             tag_name: "v6.1.0".to_owned(),
             draft: false,
             prerelease: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             assets: Vec::new(),
         };
         assert_eq!(newer_release(&release, "6.0.0"), Some("6.1.0"));

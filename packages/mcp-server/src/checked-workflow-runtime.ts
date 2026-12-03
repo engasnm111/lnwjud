@@ -74,7 +74,7 @@ export async function runRecipe(
     const overrides = stepArguments[tool];
     if (overrides !== undefined && !isRecord(overrides)) return err(appError('INVALID_INPUT', `Arguments for ${tool} must be an object`));
     const specific = overrides ?? {};
-    if (Object.keys(specific).some((key) => ['goalLease', 'engineeringTask', 'userConfirmed', 'authorization', 'metadata'].includes(key))) {
+    if (Object.keys(specific).some((key) => ['writerLease', 'engineeringTask', 'userConfirmed', 'authorization', 'metadata'].includes(key))) {
       return err(appError('INVALID_INPUT', `Arguments for ${tool} cannot contain an invocation authorization envelope`));
     }
     if (input.workspaceId !== undefined && specific.workspaceId !== undefined && specific.workspaceId !== input.workspaceId) {

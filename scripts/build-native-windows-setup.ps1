@@ -166,8 +166,15 @@ $arguments = @(
     "/DLNWJUD_LICENSE=$(Join-Path $repository 'LICENSE')",
     "/DPROMPT_LICENSE=$(Join-Path $repository 'apps/desktop/src/renderer/fonts/prompt/OFL.txt')"
 )
+$shellPlugin = $null
 if ($desktopPayload) {
     $arguments += @("/DDESKTOP_PAYLOAD=$desktopPayload", "/DDESKTOP_MANIFEST=$desktopManifest", "/DDESKTOP_BUILD_INFO=$buildInfoFile")
+    if (-not $PortableOnly) {
+        $shellPluginOutput = & node (Join-Path $repository 'apps/desktop/scripts/resolve-native-setup-plugin.mjs')
+        if ($LASTEXITCODE -ne 0 -or -not $shellPluginOutput) { throw 'Could not prepare the verified native Setup shell plugin.' }
+        $shellPlugin = $shellPluginOutput | Select-Object -Last 1
+        $arguments += "/DSHELL_PLUGIN_DIRECTORY=$shellPlugin"
+    }
 }
 if ($containment) {
     $arguments += @(
@@ -184,9 +191,16 @@ if ($Trial) {
 }
 if ($PortableOnly -and -not $containmentPin) { throw 'Portable requires the verified containment payload.' }
 $arguments += (Join-Path $repository $(if ($PortableOnly) { 'native/windows-setup/portable.nsi' } else { 'native/windows-setup/setup.nsi' }))
-& $compiler @arguments
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setup -PathType Leaf)) {
-    throw "NSIS failed with exit code $LASTEXITCODE."
+try {
+    & $compiler @arguments
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setup -PathType Leaf)) {
+        throw "NSIS failed with exit code $LASTEXITCODE."
+    }
+} finally {
+    if ($shellPlugin) {
+        Remove-Item -LiteralPath (Join-Path $shellPlugin 'StdUtils.dll') -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $shellPlugin -ErrorAction SilentlyContinue
+    }
 }
 
 $setupSha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()

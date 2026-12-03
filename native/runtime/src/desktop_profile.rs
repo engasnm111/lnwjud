@@ -16,10 +16,20 @@ use crate::{
     store::{DATABASE_NAME, Store},
 };
 
+#[cfg(any(windows, target_os = "linux", test))]
+mod update;
+#[cfg(windows)]
+pub use update::initialize_windows_portable;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use update::pending_app_update_profile;
+#[cfg(any(windows, target_os = "linux"))]
+pub use update::{AppUpdateProfile, app_update_profile_is_active, resolve_app_update_profile};
+
 const POINTER: &str = "active-profile.json";
 const POINTER_LIMIT: u64 = 32 * 1024;
+pub(crate) const PROFILE_HOST_LOCK: &str = "profile-host.lock";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActiveProfile {
     pub data_path: PathBuf,
@@ -107,15 +117,7 @@ fn initialize_profile(
     }
     fs::create_dir_all(root)?;
     let root = dunce::canonicalize(root)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .read(true)
-        .open(root.join("prepare-profile.lock"))?;
-    lock.try_lock().map_err(|_| {
-        RuntimeError::Conflict("Another process is preparing this profile".to_owned())
-    })?;
+    let _lock = lock_profile_preparation(&root)?;
     if let Some(active) = read_active(&root)? {
         if let Some(source) = legacy_profile
             && Some(dunce::canonicalize(source)?) != active.source
@@ -176,6 +178,32 @@ fn initialize_profile(
         .persist_noclobber(root.join(POINTER))
         .map_err(|error| error.error)?;
     Ok(active)
+}
+
+fn lock_profile_preparation(root: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(root.join("prepare-profile.lock"))?;
+    lock.try_lock().map_err(|_| {
+        RuntimeError::Conflict("Another process is preparing this profile".to_owned())
+    })?;
+    Ok(lock)
+}
+
+pub(crate) fn lock_profile_host(data: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(data.join(PROFILE_HOST_LOCK))?;
+    lock.try_lock().map_err(|_| {
+        RuntimeError::Conflict("A native runtime already owns this profile".to_owned())
+    })?;
+    Ok(lock)
 }
 
 fn choose_source(root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>> {

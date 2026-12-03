@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { appError, err, ok } from '@lnwjud/domain';
+import { describe, expect, it } from 'vitest';
+import { ok } from '@lnwjud/domain';
 import { ContextEconomyRuntime } from '../context-economy.js';
 import { ToolRegistry } from '../tool-registry.js';
 import { scheduledContinuationTools } from './scheduled-continuation-tools.js';
@@ -30,7 +30,7 @@ describe('scheduled continuation MCP tools', () => {
     expect(byName.get('get_scheduled_continuation')).toMatchObject({ permission: 'READ', annotations: { readOnlyHint: true, destructiveHint: false } });
 
     const validPrepare = {
-      goalId: 'goal-1', leaseToken: 'lease-secret', expectedRevision: 0, currentPhase: 'implement', summary: 'checkpoint',
+      goalId: 'goal-1', expectedRevision: 0, currentPhase: 'implement', summary: 'checkpoint',
       stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [], activeTaskIds: [],
     };
     const parsedDefaultPrepare = byName.get('prepare_scheduled_continuation')?.parse(validPrepare);
@@ -127,40 +127,17 @@ describe('scheduled continuation MCP tools', () => {
         observedAt: '2026-08-27T10:12:00.000Z',
       },
     })).toMatchObject({ ok: true });
-    expect(byName.get('expedite_scheduled_continuation')?.parse({ goalId: 'g-1', continuationId: 'c-1', leaseToken: 'lease', expectedLeaseGeneration: 2, expectedGoalRevision: 3, expectedContinuationVersion: 4, reason: 'host_budget_warning' })).toMatchObject({ ok: true });
-    expect(byName.get('claim_scheduled_continuation')?.parse({ continuationId: 'c-1' })).toMatchObject({ ok: true, value: { leaseSeconds: 600 } });
-    expect(byName.get('claim_scheduled_continuation')?.parse({ continuationId: 'c-1', leaseSeconds: 600 })).toMatchObject({ ok: true });
-    expect(byName.get('claim_scheduled_continuation')?.parse({ continuationId: 'c-1', goalId: 'g-1', workspaceId: 'w-1', leaseSeconds: 600 }))
+    expect(byName.get('expedite_scheduled_continuation')?.parse({ goalId: 'g-1', continuationId: 'c-1', expectedGoalRevision: 3, expectedContinuationVersion: 4, reason: 'host_budget_warning' })).toMatchObject({ ok: true });
+    expect(byName.get('claim_scheduled_continuation')?.parse({ continuationId: 'c-1' })).toMatchObject({ ok: true, value: { continuationId: 'c-1' } });
+    expect(byName.get('claim_scheduled_continuation')?.parse({ continuationId: 'c-1', goalId: 'g-1', workspaceId: 'w-1' }))
       .toMatchObject({ ok: true, value: { goalId: 'g-1', workspaceId: 'w-1' } });
-    expect(byName.get('claim_scheduled_continuation')?.parse({ continuationId: 'c-1', leaseSeconds: 601 })).toMatchObject({ ok: false });
-    expect(byName.get('claim_scheduled_continuation')?.parse({ continuationId: 'c-1', leaseSeconds: 3_600 })).toMatchObject({ ok: false });
+    expect(byName.get('claim_scheduled_continuation')?.parse({ continuationId: 'c-1', leaseSeconds: 600 })).toMatchObject({ ok: false });
     expect(byName.get('get_scheduled_continuation')?.parse({})).toMatchObject({ ok: false });
     expect(byName.get('get_scheduled_continuation')?.parse({ continuationId: 'c-1', goalId: 'g-1', latest: true })).toMatchObject({ ok: false });
     expect(byName.get('get_scheduled_continuation')?.parse({ goalId: 'g-1', latest: true })).toMatchObject({ ok: true });
     expect(byName.get('cancel_scheduled_continuation')?.parse({ continuationId: 'c-1', expectedVersion: 2 })).toMatchObject({ ok: true });
     expect(byName.get('cancel_scheduled_continuation')?.parse({ goalId: 'g-1', latest: true, expectedVersion: 2 })).toMatchObject({ ok: true });
     expect(byName.get('cancel_scheduled_continuation')?.parse({ continuationId: 'c-1', goalId: 'g-1', latest: true, expectedVersion: 2 })).toMatchObject({ ok: false });
-    expect(byName.get('prepare_scheduled_continuation')?.description).toContain('hourly recurring watchdog');
-    expect(byName.get('prepare_scheduled_continuation')?.description).toContain('intervalMinutes=60');
-    expect(byName.get('prepare_scheduled_continuation')?.description).toContain('legacy explicit 2–25 minute value changes only the first firing');
-    expect(byName.get('prepare_scheduled_continuation')?.description).toContain('never create a per-wake successor');
-    expect(byName.get('prepare_scheduled_continuation')?.description).toContain('reconstruction-grade resumeContext');
-    expect(byName.get('prepare_scheduled_continuation')?.description).toContain('one-time and recurring native tasks never overlap');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('host-visible WRITE scope is explicit');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('worker_busy_noop');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('already_claimed');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('existing interval runKey alone never suppresses');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('recurring_acquired');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('automationResume');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('never create a successor');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('never consume the native task');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('terminal cleanup is pending');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('Historical occurrence=once');
-    expect(byName.get('claim_scheduled_continuation')?.description).toContain('Never count prepared as confirmed');
-    expect(byName.get('expedite_scheduled_continuation')?.description).toContain('Legacy one-time compatibility only');
-    expect(byName.get('expedite_scheduled_continuation')?.description).toContain('recurring watchdogs must not use');
-    expect(byName.get('cancel_scheduled_continuation')?.description).toContain('exact recurring Native ChatGPT task non-runnable');
-    expect(byName.get('cancel_scheduled_continuation')?.description).toContain('past first due time is not cleanup proof');
   });
 
   it('passes explicit user confirmation through for user-attested manual Scheduled Task deletion', async () => {
@@ -216,58 +193,10 @@ describe('scheduled continuation MCP tools', () => {
     const prepare = scheduledContinuationTools(context(services)).find((tool) => tool.name === 'prepare_scheduled_continuation');
     if (prepare === undefined) throw new Error('prepare tool missing');
     const result = await prepare.execute({
-      goalId: 'g-1', leaseToken: 'lease-secret', expectedRevision: 0, currentPhase: 'implement', summary: 'checkpoint',
+      goalId: 'g-1', expectedRevision: 0, currentPhase: 'implement', summary: 'checkpoint',
       stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [], activeTaskIds: [], successorDelayMinutes: 25, executionPreference: 'cloud',
     }, new AbortController().signal);
     expect(result).toMatchObject({ ok: true });
     expect(calls).toEqual({ scheduled: 1, process: 0, capability: 0 });
-  });
-
-  it('admits the current goalLease generation, strips the raw proof before handler dispatch, and closes the durable fenced call', async () => {
-    const inspectWorkspaceFence = vi.fn(async () => ok({ goalId: 'goal-1', leaseGeneration: 7 }));
-    const begin = vi.fn(async (_actor, _workspaceId, _callId, proof) => {
-      expect(proof).toEqual({ goalId: 'goal-1', leaseToken: 'private-token', leaseGeneration: 7 });
-      return ok({ goalId: 'goal-1', leaseGeneration: 7 });
-    });
-    const heartbeat = vi.fn(async () => undefined);
-    const end = vi.fn(async () => undefined);
-    const writeFile = vi.fn(async (_actor, _workspaceId, request) => {
-      expect(request).not.toHaveProperty('goalLease');
-      expect(JSON.stringify(request)).not.toContain('private-token');
-      return ok({ path: 'file.txt', bytesWritten: 1 });
-    });
-    const services = {
-      goalMutationFence: { inspectWorkspaceFence, begin, heartbeat, end },
-      file: { writeFile },
-    } as unknown as McpApplicationServices;
-    const registry = new ToolRegistry(services, actor, {
-      activeWorkspaceScopeProvider: async (): Promise<{ readonly workspaceId: string; readonly rootPath: string }> => ({ workspaceId: 'workspace-1', rootPath: 'E:\\project' }),
-    });
-
-    const response = await registry.invoke('write_file', {
-      workspaceId: 'workspace-1', path: 'file.txt', content: 'x',
-      goalLease: { goalId: 'goal-1', leaseToken: 'private-token', leaseGeneration: 7 },
-    });
-    expect(response.isError).not.toBe(true);
-    expect(begin).toHaveBeenCalledTimes(1);
-    expect(writeFile).toHaveBeenCalledTimes(1);
-    expect(end).toHaveBeenCalledTimes(1);
-  });
-
-  it('blocks fenced workspace mutations before the underlying file/Git/process service runs', async () => {
-    const inspectWorkspaceFence = vi.fn(async () => err(appError('CONFLICT', 'scheduled-continuation fence', true)));
-    const writeFile = vi.fn(async () => ok({ path: 'file.txt', bytesWritten: 1 }));
-    const services = {
-      goalMutationFence: { inspectWorkspaceFence },
-      file: { writeFile },
-    } as unknown as McpApplicationServices;
-    const registry = new ToolRegistry(services, actor, {
-      activeWorkspaceScopeProvider: async (): Promise<{ readonly workspaceId: string; readonly rootPath: string }> => ({ workspaceId: 'workspace-1', rootPath: 'E:\\project' }),
-    });
-
-    const response = await registry.invoke('write_file', { workspaceId: 'workspace-1', path: 'file.txt', content: 'x' });
-    expect(response).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
-    expect(inspectWorkspaceFence).toHaveBeenCalledWith(actor, 'workspace-1');
-    expect(writeFile).not.toHaveBeenCalled();
   });
 });

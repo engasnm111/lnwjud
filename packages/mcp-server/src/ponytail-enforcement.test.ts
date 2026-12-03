@@ -74,6 +74,21 @@ function createServices(workspaceProfile?: unknown, skillMatchFailure = false): 
   return { services, writes };
 }
 
+function engineeringGoal(goalId: string, ponytailMode: 'full' | 'ultra' | 'lite'): object {
+  return {
+    goalId, ponytailMode, workspaceId: 'workspace-1', objective: 'Change code',
+    status: 'active', revision: 1, userIntentRevision: 0, engineering: { policyDigest: 'digest-ponytail' },
+  };
+}
+
+async function preparedEngineering(): Promise<ReturnType<typeof ok>> {
+  return ok({ policy: { enabled: true, policyDigest: 'digest-ponytail' } });
+}
+
+function goalBinding(goalId: string, goalRevision = 1): object {
+  return { goalId, goalRevision, policyDigest: 'digest-ponytail', userIntentRevision: 0, sessionId: actor.sessionId };
+}
+
 function fullRegistry(services: McpApplicationServices, extra: ConstructorParameters<typeof ToolRegistry>[2] = {}): ToolRegistry {
   return new ToolRegistry(services, actor, {
     ponytailModeProvider: () => 'full',
@@ -89,7 +104,6 @@ describe('Ponytail ToolRegistry enforcement', () => {
     const blocked = await registry.invoke('write_file', { workspaceId: 'workspace-1', path: 'src/app.ts', content: 'export const x = 1;\n' });
     expect(blocked).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT', recoverable: true } } });
     expect(JSON.stringify(blocked.structuredContent)).toContain(BUNDLED_PONYTAIL_SKILL_ID);
-    expect(JSON.stringify(blocked.structuredContent)).toContain('skill_load');
     expect(writes).toEqual([]);
 
     const docs = await registry.invoke('write_file', { workspaceId: 'workspace-1', path: 'README.md', content: '# docs\n' });
@@ -148,13 +162,13 @@ describe('Ponytail ToolRegistry enforcement', () => {
     const base = createServices();
     const services = {
       ...base.services,
+      engineeringPreparation: { prepare: preparedEngineering },
       goals: {
-        async getGoal() { return ok({ workspaceId: 'workspace-1', ponytailMode: 'full' }); },
-        async validateGoalLease() { return ok({workspaceId:'workspace-1', leaseGeneration: 1}); },
+        async getGoal() { return ok(engineeringGoal('goal-full', 'full')); },
       },
     } as unknown as McpApplicationServices;
     const registry = fullRegistry(services);
-    const goalLease = { goalId: 'goal-full', leaseToken: 'lease-token', leaseGeneration: 1 };
+    const engineeringTask = goalBinding('goal-full');
 
     const loaded = await registry.invoke('skills_read', {
       skillId: BUNDLED_PONYTAIL_SKILL_ID,
@@ -169,22 +183,22 @@ describe('Ponytail ToolRegistry enforcement', () => {
       workspaceId: 'workspace-1',
       path: 'src/canonical-skill-read.ts',
       content: 'export const canonicalSkillRead = true;\n',
-      goalLease,
+      engineeringTask,
     });
     expect(allowed.isError).not.toBe(true);
     expect(base.writes).toEqual(['src/canonical-skill-read.ts']);
   });
 
-  it('explains missing goalLease for goal-scoped Ponytail load without granting unbound edit_file or batch access', async () => {
+  it('keeps Goal-scoped Ponytail activation separate from workspace and batch edits', async () => {
     const base = createServices();
     const services = {
       ...base.services,
+      engineeringPreparation: { prepare: preparedEngineering },
       goals: {
-        async getGoal() { return ok({ workspaceId: 'workspace-1', ponytailMode: 'ultra' }); },
-        async validateGoalLease() { return ok({ workspaceId: 'workspace-1', leaseGeneration: 1 }); },
+        async getGoal() { return ok(engineeringGoal('goal-ultra', 'ultra')); },
       },
     } as unknown as McpApplicationServices;
-    const registry = new ToolRegistry(services, actor, { ponytailModeProvider: (): 'ultra' => 'ultra' });
+    const registry = fullRegistry(services, { ponytailModeProvider: (): 'ultra' => 'ultra', authorizationModeProvider: () => 'full_bypass' });
     const probe = {
       workspaceId: 'workspace-1', path: 'src/safe.ts',
       oldText: '__IMPOSSIBLE_PROBE__', newText: '__IMPOSSIBLE_PROBE__',
@@ -197,9 +211,8 @@ describe('Ponytail ToolRegistry enforcement', () => {
 
     const blocked = await registry.invoke('edit_file', probe);
     expect(blocked).toMatchObject({ isError: true, structuredContent: { error: {
-      code: 'CONFLICT', message: expect.stringContaining('has no goalLease'),
+      code: 'CONFLICT', message: expect.stringContaining(BUNDLED_PONYTAIL_SKILL_ID),
     } } });
-    expect(JSON.stringify(blocked.structuredContent)).toContain('Goal-scoped activation cannot authorize an unbound mutation.');
 
     const batch = await registry.invoke('tool_batch', {
       parallel: false, maxConcurrency: 1,
@@ -207,17 +220,17 @@ describe('Ponytail ToolRegistry enforcement', () => {
     });
     expect(batch.structuredContent).toMatchObject({
       summary: { failed: 1, succeeded: 0 },
-      results: [{ status: 'failed', error: { code: 'CONFLICT', message: expect.stringContaining('goalLease') } }],
+      results: [{ status: 'failed', error: { code: 'CONFLICT', message: expect.stringContaining(BUNDLED_PONYTAIL_SKILL_ID) } }],
     });
 
-    const goalLease = { goalId: 'goal-ultra', leaseToken: 'lease-token', leaseGeneration: 1 };
-    const leased = await registry.invoke('edit_file', { ...probe, goalLease });
-    expect(leased).toMatchObject({ isError: true, structuredContent: { error: {
+    const engineeringTask = goalBinding('goal-ultra');
+    const bound = await registry.invoke('edit_file', { ...probe, engineeringTask });
+    expect(bound).toMatchObject({ isError: true, structuredContent: { error: {
       message: expect.stringContaining('Exact edit conflict: expected 1 occurrence(s), found 0'),
     } } });
 
     const unrelatedWorkspace = await registry.invoke('edit_file', { ...probe, workspaceId: 'workspace-other' });
-    expect(JSON.stringify(unrelatedWorkspace.structuredContent)).not.toContain('has no goalLease');
+    expect(unrelatedWorkspace).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
 
     const workspaceLoaded = await registry.invoke('skill_load', {
       skillId: BUNDLED_PONYTAIL_SKILL_ID, workspaceId: 'workspace-1',
@@ -234,9 +247,9 @@ describe('Ponytail ToolRegistry enforcement', () => {
     const base = createServices();
     const services = {
       ...base.services,
+      engineeringPreparation: { prepare: preparedEngineering },
       goals: {
-        async getGoal() { return ok({ workspaceId: 'workspace-1', ponytailMode: 'ultra' }); },
-        async validateGoalLease() { return ok({workspaceId:'workspace-1', leaseGeneration: 1}); },
+        async getGoal() { return ok(engineeringGoal('goal-ultra', 'ultra')); },
       },
     } as unknown as McpApplicationServices;
     const ledger = new PonytailActivationLedger();
@@ -250,7 +263,7 @@ describe('Ponytail ToolRegistry enforcement', () => {
       ponytailModeProvider: (): 'off' => 'off',
       ponytailActivationLedger: ledger,
     });
-    const goalLease = { goalId: 'goal-ultra', leaseToken: 'lease-token', leaseGeneration: 1 };
+    const engineeringTask = goalBinding('goal-ultra');
 
     const loaded = await firstRequest.invoke('skills_read', {
       skillId: BUNDLED_PONYTAIL_SKILL_ID,
@@ -263,14 +276,14 @@ describe('Ponytail ToolRegistry enforcement', () => {
       workspaceId: 'workspace-1',
       path: 'src/session-rotation-a.ts',
       content: 'export const sessionRotationA = true;\n',
-      goalLease,
+      engineeringTask: { ...engineeringTask, sessionId: 'transport-session-b' },
     });
     expect(firstMutation.isError).not.toBe(true);
     const secondMutation = await firstRequest.invoke('write_file', {
       workspaceId: 'workspace-1',
       path: 'src/session-rotation-b.ts',
       content: 'export const sessionRotationB = true;\n',
-      goalLease,
+      engineeringTask: { ...engineeringTask, sessionId: 'transport-session-a' },
     });
     expect(secondMutation.isError).not.toBe(true);
     expect(base.writes).toEqual(['src/session-rotation-a.ts', 'src/session-rotation-b.ts']);
@@ -365,7 +378,7 @@ describe('Ponytail ToolRegistry enforcement', () => {
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       summary: { failed: 1, succeeded: 0 },
-      results: [{ status: 'failed', error: { code: 'CONFLICT', message: expect.stringContaining('Ponytail FULL is active') } }],
+      results: [{ status: 'failed', error: { code: 'CONFLICT', message: expect.stringContaining(BUNDLED_PONYTAIL_SKILL_ID) } }],
     });
     expect(writes).toEqual([]);
   });
@@ -373,25 +386,25 @@ describe('Ponytail ToolRegistry enforcement', () => {
   it('does not require the FULL/ULTRA review gate for a LITE goal', async () => {
     const base = createServices();
     let finishes = 0;
-    const goalSnapshot = { workspaceId: 'workspace-1', ponytailMode: 'lite' } as const;
+    const goalSnapshot = engineeringGoal('goal-lite', 'lite');
     const services = {
       ...base.services,
+      engineeringPreparation: { prepare: preparedEngineering },
       goals: {
         async getGoal() { return ok(goalSnapshot); },
-        async validateGoalLease() { return ok({workspaceId:'workspace-1', leaseGeneration: 1}); },
         async finishGoal() { finishes += 1; return ok({ status: 'completed' }); },
       },
     } as unknown as McpApplicationServices;
     const registry = new ToolRegistry(services, actor, { ponytailModeProvider: (): 'off' => 'off' });
-    const goalLease = { goalId: 'goal-lite', leaseToken: 'lease-token', leaseGeneration: 1 };
+    const engineeringTask = goalBinding('goal-lite');
     expect((await registry.invoke('skill_load', {
       skillId: BUNDLED_PONYTAIL_SKILL_ID, workspaceId: 'workspace-1', goalId: 'goal-lite',
     })).isError).not.toBe(true);
     expect((await registry.invoke('write_file', {
-      workspaceId: 'workspace-1', path: 'src/lite.ts', content: 'export const lite = true;\n', goalLease,
+      workspaceId: 'workspace-1', path: 'src/lite.ts', content: 'export const lite = true;\n', engineeringTask,
     })).isError).not.toBe(true);
     expect((await registry.invoke('finish_goal', {
-      goalId: 'goal-lite', leaseToken: 'lease-token', expectedRevision: 1, status: 'completed', summary: 'done', evidence: [],
+      goalId: 'goal-lite', expectedRevision: 1, status: 'completed', summary: 'done', evidence: [],
     })).isError).not.toBe(true);
     expect(finishes).toBe(1);
   });
@@ -406,6 +419,8 @@ describe('Ponytail ToolRegistry enforcement', () => {
       objective: 'change code',
       status: 'active',
       revision: 2,
+      userIntentRevision: 0,
+      engineering: { policyDigest: 'digest-ponytail' },
       currentPhase: 'implement',
       plan: { steps: [] },
       completedSteps: [],
@@ -416,16 +431,14 @@ describe('Ponytail ToolRegistry enforcement', () => {
       trackedTasks: [],
       ponytailMode: 'full',
       lastCheckpoint: null,
-      leaseGeneration: 1,
-      leaseActivitySeq: 0,
       createdAt: '2026-09-09T00:00:00.000Z',
       updatedAt: '2026-09-09T00:00:00.000Z',
     } as const;
     const services = {
       ...base.services,
+      engineeringPreparation: { prepare: preparedEngineering },
       goals: {
         async getGoal() { return ok(goalSnapshot); },
-        async validateGoalLease() { return ok({workspaceId:'workspace-1', leaseGeneration: 1}); },
         async finishGoal() {
           finishes += 1;
           return ok({ ...goalSnapshot, status: 'completed', completionState: 'completed', scheduledTaskCancellation: { action: 'none', reason: 'no_live_task' } });
@@ -438,17 +451,17 @@ describe('Ponytail ToolRegistry enforcement', () => {
       },
     } as unknown as McpApplicationServices;
     const registry = new ToolRegistry(services, actor, { ponytailModeProvider: (): 'off' => 'off' });
-    const goalLease = { goalId: 'goal-full', leaseToken: 'lease-token', leaseGeneration: 1 };
+    const engineeringTask = goalBinding('goal-full', 2);
 
     expect((await registry.invoke('skill_load', {
       skillId: BUNDLED_PONYTAIL_SKILL_ID, workspaceId: 'workspace-1', goalId: 'goal-full',
     })).isError).not.toBe(true);
     expect((await registry.invoke('write_file', {
-      workspaceId: 'workspace-1', path: 'src/goal.ts', content: 'export const goal = 1;\n', goalLease,
+      workspaceId: 'workspace-1', path: 'src/goal.ts', content: 'export const goal = 1;\n', engineeringTask,
     })).isError).not.toBe(true);
 
     const stale = await registry.invoke('finish_goal', {
-      goalId: 'goal-full', leaseToken: 'lease-token', expectedRevision: 2, status: 'completed', summary: 'done', evidence: [],
+      goalId: 'goal-full', expectedRevision: 2, status: 'completed', summary: 'done', evidence: [],
     });
     expect(stale).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT', recoverable: true } } });
     expect(JSON.stringify(stale.structuredContent)).toContain(BUNDLED_PONYTAIL_REVIEW_SKILL_ID);
@@ -459,15 +472,15 @@ describe('Ponytail ToolRegistry enforcement', () => {
     })).isError).not.toBe(true);
     expect((await registry.invoke('review_changes', { workspaceId: 'workspace-1', goalId: 'goal-full' })).isError).not.toBe(true);
     expect((await registry.invoke('finish_goal', {
-      goalId: 'goal-full', leaseToken: 'lease-token', expectedRevision: 2, status: 'completed', summary: 'done', evidence: [],
+      goalId: 'goal-full', expectedRevision: 2, status: 'completed', summary: 'done', evidence: [],
     })).isError).not.toBe(true);
     expect(finishes).toBe(1);
 
     expect((await registry.invoke('write_file', {
-      workspaceId: 'workspace-1', path: 'src/goal.ts', content: 'export const goal = 2;\n', goalLease,
+      workspaceId: 'workspace-1', path: 'src/goal.ts', content: 'export const goal = 2;\n', engineeringTask,
     })).isError).not.toBe(true);
     const staleAgain = await registry.invoke('finish_goal', {
-      goalId: 'goal-full', leaseToken: 'lease-token', expectedRevision: 2, status: 'completed', summary: 'done again', evidence: [],
+      goalId: 'goal-full', expectedRevision: 2, status: 'completed', summary: 'done again', evidence: [],
     });
     expect(staleAgain).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
     expect(finishes).toBe(1);

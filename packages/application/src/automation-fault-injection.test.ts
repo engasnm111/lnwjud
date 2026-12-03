@@ -175,7 +175,6 @@ describe('AutomationService fault injection', () => {
         attempts: opened.database.connection.prepare('SELECT * FROM automation_attempts').all(),
         events: opened.database.connection.prepare('SELECT * FROM automation_events').all(),
       });
-      expect(automationRows).not.toContain(harness.started.leaseToken);
       expect(automationRows).not.toContain(rawOutputMarker);
       expect(automationRows).not.toMatch(/authorization|super-secret/i);
     } finally {
@@ -216,7 +215,7 @@ describe('AutomationService fault injection', () => {
     }
   });
 
-  it('serializes duplicate wakes and rejects stale revisions, stale leases, foreign actors, and foreign workspaces', async () => {
+  it('serializes duplicate wakes and rejects stale revisions, foreign actors and foreign workspaces', async () => {
     const harness = await createHarness('duplicate-wake');
     const first = harness.reopen();
     const second = harness.reopen();
@@ -244,8 +243,8 @@ describe('AutomationService fault injection', () => {
       expect(await second.service.advance(actor, request)).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
       const current = await first.service.status(actor, { workspaceId: 'workspace-a', runId: harness.runId });
       if (!current.ok) throw new Error(current.error.message);
-      expect(await second.service.advance(actor, { ...mutation(harness, current.value.run.revision), leaseToken: 'stale-lease' }))
-        .toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+      expect(await second.service.advance(foreignActor, mutation(harness, current.value.run.revision)))
+        .toMatchObject({ ok: false, error: { code: 'PROCESS_NOT_FOUND' } });
       expect(await first.service.status(foreignActor, { workspaceId: 'workspace-a', runId: harness.runId }))
         .toMatchObject({ ok: false, error: { code: 'PROCESS_NOT_FOUND' } });
       expect(await first.service.status(actor, { workspaceId: 'workspace-b', runId: harness.runId }))
@@ -370,18 +369,18 @@ async function createHarness(label: string): Promise<Harness> {
     });
     started = await initial.goals.runGoal(actor, {
       workspaceId: 'workspace-a', goalKey: `fault-${label}`, objective: 'Exercise crash-safe native automation.',
-      plan: { steps: [{ id: 'build', title: 'Build' }] }, leaseSeconds: 600,
+      plan: { steps: [{ id: 'build', title: 'Build' }] },
     });
-    if (!started.ok || started.value.leaseToken === undefined) throw new Error('failed to acquire test goal');
+    if (!started.ok) throw new Error('failed to create test goal');
     created = await initial.service.createRun(actor, {
-      workspaceId: 'workspace-a', goalId: started.value.goalId, leaseToken: started.value.leaseToken,
+      workspaceId: 'workspace-a', goalId: started.value.goalId,
       plan: automationPlan(workspaceARoot),
     });
     if (!created.ok) throw new Error(created.error.message);
   } finally {
     initial.close();
   }
-  if (!started.ok || started.value.leaseToken === undefined || !created.ok) throw new Error('failed to create fault harness');
+  if (!started.ok || !created.ok) throw new Error('failed to create fault harness');
   return {
     root,
     databaseFilename,
@@ -447,7 +446,6 @@ function mutation(harness: Pick<Harness, 'started' | 'runId'>, expectedRevision:
     workspaceId: 'workspace-a',
     goalId: harness.started.goalId,
     runId: harness.runId,
-    leaseToken: harness.started.leaseToken!,
     expectedRevision,
     userConfirmed: true,
   };

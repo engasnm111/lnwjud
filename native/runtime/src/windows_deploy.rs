@@ -13,7 +13,7 @@ mod legacy_cache;
 pub use legacy_cache::clean_legacy_update_cache;
 mod desktop_payload;
 pub use desktop_payload::remove_desktop_payload;
-pub(crate) use desktop_payload::verify_update_slot;
+pub(crate) use desktop_payload::{UpdateSlotIdentity, verify_update_slot};
 mod service;
 pub use crate::windows_process_authority::bundled_service_pin;
 pub use service::{configure_service, verify_service_payload};
@@ -254,6 +254,7 @@ fn check_stdio_state(receipt: &StdioReceipt, current: Option<&[u8]>, portable: b
         || receipt.releases.iter().any(|release| {
             if portable {
                 current == Some(portable_stdio_launcher(release).as_bytes())
+                    || current == Some(legacy_portable_stdio_launcher(release).as_bytes())
             } else {
                 [false, true]
                     .into_iter()
@@ -296,7 +297,7 @@ fn stdio_launcher(release: &str, legacy_desktop: bool) -> String {
     )
 }
 
-fn portable_layout(root: &Path) -> Result<bool> {
+pub(crate) fn portable_layout(root: &Path) -> Result<bool> {
     match read_small_file(&root.join("portable-layout.txt"), 64)? {
         None => Ok(false),
         Some(marker) if marker == b"lnwjud-portable-v1" => Ok(true),
@@ -304,9 +305,21 @@ fn portable_layout(root: &Path) -> Result<bool> {
     }
 }
 
-fn portable_stdio_launcher(release: &str) -> String {
-    // Environment default avoids duplicate --data-path arguments from clients,
-    // while keeping an unconfigured portable launcher out of the installed profile.
+pub(crate) fn portable_stdio_launcher(release: &str) -> String {
+    // An explicit --data-path can still be supplied by an existing client.
+    // Otherwise both Desktop and STDIO follow the same portable generation.
+    stdio_launcher(release, false)
+        .replace(
+            "setlocal DisableDelayedExpansion\r\n",
+            "setlocal DisableDelayedExpansion\r\nset \"LNWJUD_DATA_PATH=\"\r\n",
+        )
+        .replace(
+            "--mcp-stdio %*",
+            "--mcp-stdio --portable-root \"%~dp0.\" %*",
+        )
+}
+
+fn legacy_portable_stdio_launcher(release: &str) -> String {
     stdio_launcher(release, false).replace(
         "setlocal DisableDelayedExpansion\r\n",
         "setlocal DisableDelayedExpansion\r\nset \"LNWJUD_DATA_PATH=%~dp0data\"\r\n",
@@ -444,10 +457,13 @@ mod tests {
         fs::remove_file(root.join("native/rollback").join(STDIO_RECEIPT))?;
         fs::write(root.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
         activate_stdio(&root, release)?;
+        fs::write(&launcher, legacy_portable_stdio_launcher(release))?;
         activate_stdio(&root, release)?;
-        let script = fs::read_to_string(&launcher)?;
-        assert!(script.contains("set \"LNWJUD_DATA_PATH=%~dp0data\"\r\n"));
-        assert!(script.contains("--mcp-stdio %*"));
+        activate_stdio(&root, release)?;
+        assert_eq!(
+            fs::read(&launcher)?,
+            portable_stdio_launcher(release).as_bytes()
+        );
         restore_stdio(&root)?;
         assert!(!launcher.exists());
         Ok(())

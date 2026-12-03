@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -129,11 +129,14 @@ pub struct ProfileHost {
     dependencies: BTreeMap<Provider, DependencyWorker>,
     tunnel: Option<TunnelService>,
     tunnel_startup_failure: Option<TunnelStatus>,
+    tunnel_startup_retry: Option<(tokio::time::Instant, u32)>,
     watcher: WatcherControl,
     logs: logs::LiveLogs,
     backup_restore_error: Option<&'static str>,
     desktop_initialized: bool,
     desktop_startup: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    pending_app_update_profile: bool,
     update_guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     update_mutation_guard: Option<File>,
     pub(crate) fixed_stdio_workspace: Option<String>,
@@ -144,19 +147,14 @@ impl ProfileHost {
     pub fn open(data_path: &Path) -> Result<Self> {
         fs::create_dir_all(data_path)?;
         let data_path = dunce::canonicalize(data_path)?;
+        let owner = crate::desktop_profile::lock_profile_host(&data_path)?;
         apply_factory_reset(&data_path)?;
-        let owner = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(data_path.join("profile-host.lock"))?;
-        owner.try_lock().map_err(|_| {
-            RuntimeError::Conflict("A native runtime already owns this profile".to_owned())
-        })?;
         let backup_restore_error = backup_restore::apply_pending(&data_path).err().map(|_| {
             "The scheduled backup restore could not be applied. The restore will be checked again the next time lnwjud starts."
         });
+        #[cfg(any(windows, target_os = "linux"))]
+        let pending_app_update_profile =
+            crate::desktop_profile::pending_app_update_profile(&data_path)?;
         let state = Arc::new(Store::open(&data_path)?);
         Ok(Self {
             data: data_path,
@@ -167,11 +165,14 @@ impl ProfileHost {
             dependencies: BTreeMap::new(),
             tunnel: None,
             tunnel_startup_failure: None,
+            tunnel_startup_retry: None,
             watcher: WatcherControl::default(),
             logs: logs::LiveLogs::default(),
             backup_restore_error,
             desktop_initialized: false,
             desktop_startup: true,
+            #[cfg(any(windows, target_os = "linux"))]
+            pending_app_update_profile,
             update_guard: None,
             update_mutation_guard: None,
             fixed_stdio_workspace: None,
@@ -492,6 +493,7 @@ impl ProfileHost {
         )?;
         let status = tunnel.status();
         self.tunnel = Some(tunnel);
+        self.tunnel_startup_retry = None;
         Ok(status)
     }
 
@@ -514,6 +516,7 @@ impl ProfileHost {
 
     fn remember_tunnel_stopped(&mut self) -> Result<()> {
         self.tunnel_startup_failure.take();
+        self.tunnel_startup_retry = None;
         self.state.connection()?.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, 'stopped')",
             [TUNNEL_DESIRED],
@@ -722,7 +725,8 @@ fn apply_factory_reset(data_path: &Path) -> Result<()> {
     }
     for entry in fs::read_dir(data_path)? {
         let entry = entry?;
-        if entry.path() == marker {
+        if entry.path() == marker || entry.file_name() == crate::desktop_profile::PROFILE_HOST_LOCK
+        {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
@@ -1619,11 +1623,26 @@ impl ProfileHost {
         result.map(|_| ())
     }
 
-    pub(crate) async fn resume_desktop_tunnel(&mut self) {
+    async fn restore_tunnel_startup(&mut self, attempt: u32) {
+        self.tunnel_startup_failure = None;
         if let Err(error) = self.resume_configured_tunnel().await {
             self.tunnel_startup_failure =
                 Some(TunnelStatus::failure(Provider::TunnelClient, error.code()));
         }
+        // Failures before the provider supervisor is created (such as a
+        // temporarily unavailable config file) need the profile owner's retry.
+        // Once created, the supervisor enforces the user's process retry limit.
+        self.tunnel_startup_retry = self.tunnel_startup_failure.as_ref().map(|_| {
+            let delay = Duration::from_secs((5u64 << attempt.min(4)).min(60));
+            (
+                tokio::time::Instant::now() + delay,
+                attempt.saturating_add(1),
+            )
+        });
+    }
+
+    pub(crate) async fn resume_desktop_tunnel(&mut self) {
+        self.restore_tunnel_startup(0).await;
         if self
             .remote_mcp
             .auto_start_enabled(&self.state)
@@ -1633,11 +1652,27 @@ impl ProfileHost {
         }
     }
 
-    pub(crate) async fn maintain_remote_mcp(&mut self) {
+    pub(crate) async fn maintain_desktop_services(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.pending_app_update_profile {
+            if !crate::desktop_profile::app_update_profile_is_active(&self.data).unwrap_or(false)
+                || self.initialize_desktop().is_err()
+            {
+                return;
+            }
+            self.pending_app_update_profile = false;
+            self.desktop_startup = false;
+            self.resume_desktop_tunnel().await;
+        }
         // Do not start services in a headless STDIO-only profile or after
         // the Desktop detached. Initial restoration belongs to snapshot.
         if !self.desktop_initialized || self.desktop_startup || self.update_guard.is_some() {
             return;
+        }
+        if let Some((deadline, attempt)) = self.tunnel_startup_retry
+            && tokio::time::Instant::now() >= deadline
+        {
+            self.restore_tunnel_startup(attempt).await;
         }
         let local = self
             .mcp
@@ -1664,6 +1699,33 @@ impl ProfileHost {
     }
 
     pub(crate) async fn desktop_request(&mut self, frame: DesktopRequest) -> (Value, bool) {
+        #[cfg(any(windows, target_os = "linux"))]
+        let update_preview = self.pending_app_update_profile
+            && !crate::desktop_profile::app_update_profile_is_active(&self.data).unwrap_or(false);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let update_preview = false;
+        if update_preview
+            && !matches!(
+                &frame,
+                DesktopRequest::Snapshot { .. }
+                    | DesktopRequest::GetActivitySummary { .. }
+                    | DesktopRequest::ListBackups { .. }
+                    | DesktopRequest::GetRecoverySummary { .. }
+                    | DesktopRequest::GetRemoteMcpStatus { .. }
+                    | DesktopRequest::ListProcesses { .. }
+                    | DesktopRequest::GetGitSummary { .. }
+            )
+        {
+            return (
+                desktop_reply(
+                    frame.id(),
+                    Err(RuntimeError::Conflict(
+                        "The updated profile has not been activated".to_owned(),
+                    )),
+                ),
+                false,
+            );
+        }
         if *self.state.update_shutdown.borrow()
             || (self.update_guard.is_some()
                 && !matches!(&frame, DesktopRequest::CancelAppUpdate { .. }))
@@ -1678,11 +1740,12 @@ impl ProfileHost {
                 false,
             );
         }
-        if let Err(error) = self.initialize_desktop() {
+        if !update_preview && let Err(error) = self.initialize_desktop() {
             return (desktop_reply(frame.id(), Err(error)), false);
         }
         // An early non-snapshot IPC request must not consume startup restoration.
-        let resume_tunnel = matches!(&frame, DesktopRequest::Snapshot { .. })
+        let resume_tunnel = !update_preview
+            && matches!(&frame, DesktopRequest::Snapshot { .. })
             && std::mem::replace(&mut self.desktop_startup, false);
         self.watcher.settle().await;
         let host = self;
@@ -2559,6 +2622,54 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn desktop_retries_tunnel_startup_when_the_saved_config_becomes_available() -> Result<()>
+    {
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        let config = data.path().join("tunnel.yaml");
+        {
+            use crate::store::write_setting;
+            let database = host.state.connection()?;
+            write_setting(
+                &database,
+                ACTIVE_WORKSPACES,
+                &json!([&workspace.id]).to_string(),
+            )?;
+            write_setting(&database, TUNNEL_RECONNECT, "true")?;
+            write_setting(&database, TUNNEL_DESIRED, "running")?;
+            write_setting(
+                &database,
+                TUNNEL_SELECTION,
+                &json!({"provider":"cloudflare","workspaceId":workspace.id,"config":config})
+                    .to_string(),
+            )?;
+            // Exercise profile, listener and supervisor startup without
+            // downloading or launching a provider executable.
+            write_setting(
+                &database,
+                Provider::Cloudflare.setting(),
+                &data.path().join("missing-cloudflared").to_string_lossy(),
+            )?;
+        }
+        host.desktop_initialized = true;
+        host.desktop_startup = false;
+        host.resume_desktop_tunnel().await;
+        assert!(host.tunnel_startup_failure.is_some());
+        assert!(host.tunnel.is_none());
+        let (_, next_attempt) = host.tunnel_startup_retry.unwrap();
+        fs::write(&config, "fixture")?;
+        host.tunnel_startup_retry = Some((tokio::time::Instant::now(), next_attempt));
+        host.maintain_desktop_services().await;
+        assert!(host.tunnel.is_some());
+        assert!(host.tunnel_startup_failure.is_none());
+        assert!(host.tunnel_startup_retry.is_none());
+        host.stop_mcp().await?;
+        Ok(())
+    }
+
     #[test]
     fn clearing_work_log_is_persistent_and_preserves_audit_evidence() -> Result<()> {
         let data = tempfile::tempdir()?;
@@ -2711,6 +2822,48 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any(windows, target_os = "linux"))]
+    async fn activated_update_profile_resumes_configured_local_mcp() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let original = crate::desktop_profile::initialize_isolated(root.path(), None, None)?;
+        let mut previous = ProfileHost::open(&original.data_path)?;
+        let workspace = previous.state.register_workspace(project.path())?;
+        crate::store::write_setting(
+            &*previous.state.connection()?,
+            ACTIVE_WORKSPACES,
+            &json!([&workspace.id]).to_string(),
+        )?;
+        previous
+            .remote_mcp
+            .set_transport(&previous.state, None, "local")
+            .await?;
+        assert_eq!(previous.start_remote_mcp().await?["state"], "running");
+        previous.prepare_app_update().await?;
+        previous.close_prepared_update().await?;
+        drop(previous);
+
+        let update = crate::desktop_profile::AppUpdateProfile::prepare(root.path())?;
+        let mut candidate = ProfileHost::open(update.candidate_path())?;
+        candidate.maintain_desktop_services().await;
+        assert!(candidate.mcp.is_none());
+        update.promote()?;
+        candidate.maintain_desktop_services().await;
+        let running = candidate.mcp.as_ref().ok_or(RuntimeError::Unavailable)?;
+        assert_eq!(running.workspace_id, workspace.id);
+        let status = candidate
+            .remote_mcp
+            .status(&candidate.state, Some(running.endpoint.url.clone()))
+            .await?;
+        assert_eq!(status["state"], "running");
+        assert_eq!(status["transport"], "local");
+        assert_eq!(status["autoStartEnabled"], true);
+        assert!(status["publicMcpUrl"].is_null());
+        candidate.close_desktop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn app_update_blocks_new_mcp_calls_until_cancelled_or_closed() -> Result<()> {
         let data = tempfile::tempdir()?;
         let mut host = ProfileHost::open(data.path())?;
@@ -2826,11 +2979,11 @@ mod tests {
         host.start_remote_mcp().await?;
         host.stop_mcp().await?;
         // No desktop has initialized: no background service should start.
-        host.maintain_remote_mcp().await;
+        host.maintain_desktop_services().await;
         assert!(host.snapshot()?.mcp_url.is_none());
         host.desktop_initialized = true;
         host.desktop_startup = false;
-        host.maintain_remote_mcp().await;
+        host.maintain_desktop_services().await;
         assert!(host.snapshot()?.mcp_url.is_some());
         let local = host.snapshot()?.mcp_url;
         assert_eq!(
@@ -2839,7 +2992,7 @@ mod tests {
         );
         host.remote_mcp.stop(&host.state, local).await?;
         host.stop_mcp().await?;
-        host.maintain_remote_mcp().await;
+        host.maintain_desktop_services().await;
         assert!(host.snapshot()?.mcp_url.is_none());
         Ok(())
     }
@@ -2924,4 +3077,67 @@ mod tests {
         assert!(output.is_empty());
         Ok(())
     }
+}
+#[test]
+fn startup_leaves_a_pending_factory_reset_alone_when_another_process_owns_the_profile() -> Result<()>
+{
+    let sandbox = tempfile::tempdir()?;
+    let path = dunce::canonicalize(sandbox.path())?;
+    let retained = path.join("user-data.json");
+    fs::write(&retained, b"unchanged while owned")?;
+    fs::write(path.join(FACTORY_RESET_MARKER), b"pending")?;
+    let owner = crate::desktop_profile::lock_profile_host(&path)?;
+    assert!(matches!(
+        ProfileHost::open(&path),
+        Err(RuntimeError::Conflict(_))
+    ));
+    assert_eq!(fs::read(&retained)?, b"unchanged while owned");
+    drop(owner);
+    let reset_host = ProfileHost::open(&path)?;
+    assert!(!retained.try_exists()?);
+    assert!(
+        path.join(crate::desktop_profile::PROFILE_HOST_LOCK)
+            .try_exists()?
+    );
+    drop(reset_host);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn update_preview_can_render_the_dashboard_without_starting_or_mutating_the_profile()
+-> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    crate::desktop_profile::initialize_isolated(&root, None, None)?;
+    let staging = crate::desktop_profile::AppUpdateProfile::prepare(&root)?;
+    let mut candidate = ProfileHost::open(staging.candidate_path())?;
+    for request in [
+        DesktopRequest::Snapshot { request_id: 1 },
+        DesktopRequest::GetActivitySummary { request_id: 2 },
+        DesktopRequest::ListBackups { request_id: 3 },
+    ] {
+        let (reply, resumes) = candidate.desktop_request(request).await;
+        assert!(reply.get("value").is_some(), "{reply:?}");
+        assert!(!resumes);
+    }
+    let (reply, _) = candidate
+        .desktop_request(DesktopRequest::SetLocale {
+            request_id: 4,
+            locale: Locale::En,
+        })
+        .await;
+    assert_eq!(reply["error"]["code"], "CONFLICT");
+    assert!(!candidate.desktop_initialized);
+    assert!(candidate.desktop_startup);
+    staging.promote()?;
+    let (reply, _) = candidate
+        .desktop_request(DesktopRequest::SetLocale {
+            request_id: 5,
+            locale: Locale::En,
+        })
+        .await;
+    assert_eq!(reply["value"], true);
+    assert_eq!(candidate.state.setting(UI_LOCALE)?.as_deref(), Some("en"));
+    Ok(())
 }

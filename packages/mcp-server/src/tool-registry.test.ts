@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { appError, err, ok, type Result, type ScheduledContinuationWorkerLiveness } from '@lnwjud/domain';
+import { appError, err, ok, type ScheduledContinuationWorkerLiveness } from '@lnwjud/domain';
 import { LocalCapabilityService, ShellCapabilityBackend, SqliteWorkspaceWriterLease } from '@lnwjud/capabilities';
 import { permissionProfiles, type PermissionProfile } from '@lnwjud/permissions';
 import { DEFAULT_DESTRUCTIVE_AUTO_APPROVAL_POLICY, DEFAULT_ENGINEERING_HARNESS_SETTINGS, type DestructiveAutoApprovalPolicy, type EngineeringHarnessSettings, type ToolAvailabilitySnapshot } from '@lnwjud/shared';
@@ -171,9 +171,6 @@ describe('MCP tool registry', () => {
         outcome: 'recurring_acquired' as const,
         continuation: { continuationId: 'cont-1', goalId: 'goal-1', status: 'scheduled' } as never,
         goal: { goalId: 'goal-1', status: 'active', revision: 1 } as never,
-        leaseToken: 'token-123',
-        leaseGeneration: 1,
-        acquisition: 'normal' as const,
         runKey: 'run-key-1',
         nextRequiredAction: 'continue_work_with_existing_recurring_watchdog' as const,
         currentWakeMayReturn: false as const,
@@ -184,9 +181,6 @@ describe('MCP tool registry', () => {
         revision: 1,
         status: 'active' as const,
         acquired: true,
-        leaseToken: 'lease-token-1',
-        leaseGeneration: 1,
-        leaseExpiresAt: new Date(Date.now() + 600_000).toISOString(),
         plan: { steps: [] },
       }));
 
@@ -289,40 +283,34 @@ describe('MCP tool registry', () => {
     expect(serialized.includes('git_clone_safe')).toBe(true);
   });
 
-  it('attaches Goal audit attribution only after verifying a current lease and never executes with a stale proof', async () => {
+  it('attributes a mutation only to a verified Engineering task in the workspace', async () => {
     const captured: ActivitySinkEvent[] = [];
     const tracker = new ActivityTracker(undefined, undefined, { async record(event): Promise<void> { captured.push(event); } });
     const editFile = vi.fn(async (): Promise<ReturnType<typeof ok>> => ok({ path: 'src/app.ts', replacements: 1, bytesWritten: 2, checkpointId: 'cp-1' }));
-    let valid = true;
-    const validateGoalLease = vi.fn(async (): Promise<ReturnType<typeof ok> | ReturnType<typeof err>> => valid
-      ? ok({ goalId: 'goal-verified', workspaceId: 'workspace-a', status:'active', revision:3, leaseGeneration:8 } as never)
-      : err(appError('CONFLICT', 'Lease is stale', true)));
+    const getGoal = vi.fn(async (): Promise<ReturnType<typeof ok>> => ok({
+      goalId: 'goal-verified', workspaceId: 'workspace-a', status: 'active', revision: 3, userIntentRevision: 0,
+      objective: 'Fix source behavior', engineering: { policyDigest: 'digest-1' },
+    } as never));
     const registry = new ToolRegistry({
       file: { editFile } as never,
-      goals: { validateGoalLease } as never,
+      goals: { getGoal } as never,
+      engineeringPreparation: { prepare: async (): Promise<ReturnType<typeof ok<never>>> => ok({ policy: { enabled: true, policyDigest: 'digest-1' } } as never) },
     }, actor, {
       activityTracker: tracker,
       profileProvider: (): typeof permissionProfiles.full => permissionProfiles.full,
       authorizationModeProvider: (): 'full_bypass' => 'full_bypass',
     });
-    const input = { workspaceId:'workspace-a', path:'src/app.ts', oldText:'old', newText:'new',
-      goalLease: { goalId:'goal-verified', leaseToken:'current', leaseGeneration:8 } };
+    const engineeringTask = { goalId: 'goal-verified', policyDigest: 'digest-1', goalRevision: 3, userIntentRevision: 0 };
+    const input = { workspaceId: 'workspace-a', path: 'src/app.ts', oldText: 'old', newText: 'new', engineeringTask };
     await expect(registry.invoke('edit_file', input)).resolves.not.toMatchObject({ isError: true });
-    expect(editFile).toHaveBeenCalledTimes(1);
-    const successes = captured.filter((entry) => entry.phase === 'completed' && entry.resultCode === 'SUCCESS');
-    expect(successes).toHaveLength(1);
-    expect(successes[0]?.goalId).toBe('goal-verified');
+    expect(captured.filter((entry) => entry.phase === 'completed' && entry.resultCode === 'SUCCESS'))
+      .toEqual([expect.objectContaining({ goalId: 'goal-verified' })]);
     expect(captured.find((entry) => entry.phase === 'started')?.goalId).toBeUndefined();
-    const staleGeneration = await registry.invoke('edit_file', { ...input, goalLease: { ...input.goalLease, leaseGeneration: 7 } });
-    expect(staleGeneration).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
-    expect(editFile).toHaveBeenCalledTimes(1);
-    valid = false;
-    const denied = await registry.invoke('edit_file', input);
-    expect(denied).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
+    await expect(registry.invoke('edit_file', { ...input, engineeringTask: { ...engineeringTask, goalRevision: 2 } }))
+      .resolves.toMatchObject({ isError: true, structuredContent: { error: { code: 'ENGINEERING_PREFLIGHT_REQUIRED' } } });
     expect(editFile).toHaveBeenCalledTimes(1);
     expect(captured.filter((entry) => entry.phase === 'completed').at(-1)?.goalId).toBeUndefined();
   });
-
 
   it('fails closed before dispatch when a runtime invocation guard reports stale security policy', async () => {
     let executed = false;
@@ -1317,13 +1305,17 @@ describe('MCP tool registry', () => {
     expect(calls).toEqual(['git', 'process_start', 'shell']);
   });
 
-  it('registers fenced MCP requests and aborts them when their goal is cancelled', async () => {
+  it('aborts an Engineering mutation when its Goal is cancelled', async () => {
     const cancellation = new GoalRequestCancellationService({ waitMs: 100 });
     let started = false;
     let aborted = false;
     const services: McpApplicationServices = {
       goalRequestCancellation: cancellation,
-      goals: { async validateGoalLease() { return ok({workspaceId:'workspace-1', leaseGeneration: 1}); } } as unknown as NonNullable<McpApplicationServices['goals']>,
+      goals: { getGoal: async () => ok({
+        goalId: 'goal-cancel', workspaceId: 'workspace-1', status: 'active', revision: 1, userIntentRevision: 0,
+        objective: 'Fix source behavior', engineering: { policyDigest: 'digest-1' },
+      }) } as unknown as NonNullable<McpApplicationServices['goals']>,
+      engineeringPreparation: { prepare: async () => ok({ policy: { enabled: true, policyDigest: 'digest-1' } } as never) },
       file: {
         async writeFile(_actor, _workspaceId, _request, signal) {
           started = true;
@@ -1341,19 +1333,19 @@ describe('MCP tool registry', () => {
       workspaceId: 'workspace-1',
       path: 'src/file.ts',
       content: 'cancel me',
-      goalLease: { goalId: 'goal-cancel', leaseToken: 'lease-token', leaseGeneration: 1 },
+      engineeringTask: { goalId: 'goal-cancel', policyDigest: 'digest-1', goalRevision: 1, userIntentRevision: 0 },
     });
 
     for (let attempt = 0; attempt < 20 && !started; attempt += 1) await Promise.resolve();
     expect(started).toBe(true);
-    await expect(cancellation.cancelForGoal('goal-cancel', 1)).resolves.toMatchObject({
+    await expect(cancellation.cancelForGoal('goal-cancel')).resolves.toMatchObject({
       goalId: 'goal-cancel', requested: 1, stopped: 1, remaining: 0, timedOut: false,
     });
     expect(aborted).toBe(true);
     await expect(pending).resolves.toMatchObject({ structuredContent: { path: 'src/file.ts' } });
   });
 
-  it.each(['validated lease', 'mutation fence', 'validated read'])('admits a recovered goal after real lease reacquisition through %s', async (validation) => {
+  it('admits a recovered Engineering task by its new revision and rejects a terminal binding', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'lnwjud-mcp-recovered-goal-'));
     const database = new SqliteDatabase(path.join(root, 'state.sqlite'));
     try {
@@ -1374,62 +1366,40 @@ describe('MCP tool registry', () => {
         engineeringPreparation: preparation,
         now: (): Date => now,
         workerLiveness: { async observe(goalId): Promise<ScheduledContinuationWorkerLiveness> {
-          const goal = await repository.getById(goalId);
-          if (goal === null) throw new Error('Missing fixture goal');
-          return { trustworthy: true, observedAt: now.toISOString(), leaseGeneration: goal.leaseGeneration, leaseActivitySeq: goal.leaseActivitySeq, liveFencedCallCount: 0, blockingTaskStates: [] };
+          if (await repository.getById(goalId) === null) throw new Error('Missing fixture goal');
+          return { trustworthy: true, observedAt: now.toISOString(), liveFencedCallCount: 0, blockingTaskStates: [] };
         } },
       });
       const prepared = await preparation.prepare('workspace', 'Fix source behavior');
       if (!prepared.ok) throw new Error(prepared.error.message);
       const started = await goals.runGoal(actor, { workspaceId: 'workspace', goalKey: 'recovered', objective: 'Fix source behavior', plan: { steps: [] }, engineering: engineeringGoalMetadata(prepared.value.policy.policyDigest, prepared.value.workflow) });
-      if (!started.ok || started.value.leaseToken === undefined) throw new Error('Goal fixture did not acquire a lease');
-      const blocked = await goals.finishGoal(actor, { goalId: started.value.goalId, leaseToken: started.value.leaseToken, expectedRevision: started.value.revision, status: 'blocked', summary: 'Await trusted recovery', evidence: [] });
+      if (!started.ok) throw new Error(started.error.message);
+      const blocked = await goals.finishGoal(actor, {
+        goalId: started.value.goalId, expectedRevision: started.value.revision, status: 'blocked',
+        summary: 'Await trusted recovery', evidence: [],
+      });
       if (!blocked.ok) throw new Error(blocked.error.message);
-      const recovered = await goals.recoverBlockedGoal(actor, { goalId: started.value.goalId, expectedRevision: blocked.value.revision, reason: 'Resume authorized work', userConfirmed: true });
-      if (!recovered.ok || recovered.value.leaseToken === undefined) throw new Error('Recovery failed');
-      const released = await goals.checkpointGoal(actor, { goalId: recovered.value.goalId, leaseToken: recovered.value.leaseToken, expectedRevision: recovered.value.revision, currentPhase: 'handoff', summary: 'Release current lease', stepUpdates: [], nextAction: 'Reacquire', blockers: [], evidence: [], trackedTasks: [], releaseLease: true });
-      if (!released.ok) throw new Error(released.error.message);
-      const reacquired = await goals.runGoal(actor, { workspaceId: 'workspace', goalKey: 'recovered' });
-      if (!reacquired.ok || reacquired.value.leaseToken === undefined) throw new Error('Reacquisition failed');
-      expect(reacquired.value.leaseGeneration).toBeGreaterThan(recovered.value.leaseGeneration);
+      const recovered = await goals.recoverBlockedGoal(actor, {
+        goalId: started.value.goalId, expectedRevision: blocked.value.revision, reason: 'Resume authorized work', userConfirmed: true,
+      });
+      if (!recovered.ok) throw new Error(recovered.error.message);
       const editFile = vi.fn(async () => ok({ path: 'file.ts', replacements: 1, bytesWritten: 1 }));
-      const execute = vi.fn(async () => ok({ tasks: [] }));
       const registry = new ToolRegistry({
-        goals,
-        goalRequestCancellation: cancellation,
-        file: { editFile } as never,
-        capabilities: { execute } as never,
-        ...(validation === 'mutation fence' ? { goalMutationFence: {
-          async inspectWorkspaceFence(): Promise<Result<{ goalId: string; leaseGeneration: number }>> { return ok({ goalId: reacquired.value.goalId, leaseGeneration: reacquired.value.leaseGeneration }); },
-          async begin(_actor, _workspaceId, _callId, proof): Promise<Result<{ goalId: string; leaseGeneration: number }>> {
-            const validated = await goals.validateGoalLease(actor, { goalId: proof.goalId, leaseToken: proof.leaseToken });
-            return validated.ok && validated.value.leaseGeneration === proof.leaseGeneration
-              ? ok({ goalId: proof.goalId, leaseGeneration: proof.leaseGeneration })
-              : err(appError('CONFLICT', 'Stale goal lease'));
-          },
-          async heartbeat(): Promise<void> {},
-          async end(): Promise<void> {},
-        } satisfies NonNullable<McpApplicationServices['goalMutationFence']> } : {}),
+        goals, goalRequestCancellation: cancellation, engineeringPreparation: preparation, file: { editFile } as never,
       }, actor, { profileProvider: (): typeof permissionProfiles.full => permissionProfiles.full, authorizationModeProvider: (): 'full_bypass' => 'full_bypass' });
-      const input = { workspaceId: 'workspace', path: 'file.ts', oldText: 'a', newText: 'b', goalLease: { goalId: reacquired.value.goalId, leaseToken: reacquired.value.leaseToken, leaseGeneration: reacquired.value.leaseGeneration } };
-      if (validation === 'validated read') {
-        const read = { workspaceId: 'workspace', operation: 'list', goalLease: input.goalLease };
-        await expect(registry.invoke('shell', read)).resolves.toMatchObject({ structuredContent: { tasks: [] } });
-        expect(execute).toHaveBeenCalledTimes(1);
-        await expect(registry.invoke('shell', { ...read, goalLease: { goalId: recovered.value.goalId, leaseToken: recovered.value.leaseToken, leaseGeneration: recovered.value.leaseGeneration } })).resolves.toMatchObject({ isError: true });
-        expect(execute).toHaveBeenCalledTimes(1);
-      }
-      const stale = await registry.invoke('edit_file', { ...input, goalLease: { goalId: recovered.value.goalId, leaseToken: recovered.value.leaseToken, leaseGeneration: recovered.value.leaseGeneration } });
+      const target = { workspaceId: 'workspace', path: 'file.ts', oldText: 'a', newText: 'b' };
+      const binding = { goalId: started.value.goalId, policyDigest: prepared.value.policy.policyDigest, userIntentRevision: 0 };
+      const stale = await registry.invoke('edit_file', { ...target, engineeringTask: { ...binding, goalRevision: started.value.revision } });
       expect(stale).toMatchObject({ isError: true });
       expect(editFile).not.toHaveBeenCalled();
+      const input = { ...target, engineeringTask: { ...binding, goalRevision: recovered.value.revision } };
       await expect(registry.invoke('edit_file', input)).resolves.toMatchObject({ structuredContent: { path: 'file.ts', replacements: 1, bytesWritten: 1 } });
-      await cancellation.cancelForGoal(reacquired.value.goalId, recovered.value.leaseGeneration);
-      await expect(registry.invoke('edit_file', input)).resolves.not.toMatchObject({ isError: true });
-      expect(editFile).toHaveBeenCalledTimes(2);
-      const cancelled = await goals.cancelGoal(actor, { goalId: reacquired.value.goalId, expectedRevision: reacquired.value.revision, summary: 'Stop authorized work', evidence: [] });
+      const cancelled = await goals.cancelGoal(actor, {
+        goalId: recovered.value.goalId, expectedRevision: recovered.value.revision, summary: 'Stop authorized work', evidence: [],
+      });
       expect(cancelled.ok).toBe(true);
       await expect(registry.invoke('edit_file', input)).resolves.toMatchObject({ isError: true });
-      expect(editFile).toHaveBeenCalledTimes(2);
+      expect(editFile).toHaveBeenCalledTimes(1);
     } finally {
       database.close();
       await rm(root, { recursive: true, force: true });
@@ -1438,51 +1408,6 @@ describe('MCP tool registry', () => {
     // runner; keep bounded headroom over Vitest's 5s default without weakening any
     // assertion or verification boundary.
   }, 20_000);
-
-  it('does not reopen request admission when cancellation races validated dispatch', async () => {
-    const cancellation = new GoalRequestCancellationService({ waitMs: 1 });
-    await cancellation.cancelForGoal('goal-race', 7);
-    expect(cancellation.admitRecoveredGeneration('goal-race', 8)).toBe(true);
-    const editFile = vi.fn(async () => ok({ path: 'file.ts', replacements: 1, bytesWritten: 1 }));
-    const registry = new ToolRegistry({
-      goalRequestCancellation: cancellation,
-      goals: { async validateGoalLease(): Promise<ReturnType<typeof ok>> {
-        await cancellation.cancelForGoal('goal-race', 9);
-        return ok({ workspaceId: 'workspace', leaseGeneration: 9 });
-      } } as never,
-      file: { editFile } as never,
-    }, actor, { profileProvider: (): typeof permissionProfiles.full => permissionProfiles.full, authorizationModeProvider: (): 'full_bypass' => 'full_bypass' });
-    const input = { workspaceId: 'workspace', path: 'file.ts', oldText: 'a', newText: 'b', goalLease: { goalId: 'goal-race', leaseToken: 'current', leaseGeneration: 9 } };
-    await expect(registry.invoke('edit_file', input)).resolves.toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
-    await expect(registry.invoke('edit_file', input)).resolves.toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
-    expect(editFile).not.toHaveBeenCalled();
-  });
-
-  it('propagates task_create goalLease identity and rejects a terminal goal before shell launch', async () => {
-    let capabilityCalls = 0;
-    const registry = new ToolRegistry({
-      goals: {
-        async getGoal() {
-          return ok({ status: 'completed', workspaceId: 'workspace-1' });
-        },
-      },
-      capabilities: {
-        async execute() {
-          capabilityCalls += 1;
-          return ok({ started: true });
-        },
-      },
-    } as unknown as McpApplicationServices, actor);
-
-    const response = await registry.invoke('task_create', {
-      workspaceId: 'workspace-1',
-      executable: 'node.exe',
-      goalLease: { goalId: 'terminal-goal', leaseToken: 'lease-token', leaseGeneration: 1 },
-    });
-
-    expect(response).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT', recoverable: true } } });
-    expect(capabilityCalls).toBe(0);
-  });
 
   it('honors Custom ALLOW for ordinary replacement and opaque operations instead of silently converting it to ASK', async () => {
     const customAllow: PermissionProfile = {
@@ -1734,14 +1659,14 @@ describe('MCP tool registry', () => {
     const editFile = vi.fn(async () => ok({ path: 'src/app.ts', replacements: 1, bytesWritten: 1, checkpointId: 'checkpoint-1' }));
     let digest = 'digest-1';
     const prepare = vi.fn(async () => ok({ policy: { enabled: true, policyDigest: digest } } as never));
-    const validateGoalLease = vi.fn(async () => ok({
-      goalId: 'engineering-goal-1', workspaceId: 'workspace-a', objective: 'Fix auth bug', status: 'active', revision: 3, userIntentRevision: 1, leaseGeneration: 7,
+    const getGoal = vi.fn(async () => ok({
+      goalId: 'engineering-goal-1', workspaceId: 'workspace-a', objective: 'Fix auth bug', status: 'active', revision: 3, userIntentRevision: 1,
       engineering: { schemaVersion: 1, policyDigest: 'digest-1' },
     } as never));
     const registry = new ToolRegistry({
       file: { editFile } as never,
       engineeringPreparation: { prepare } as never,
-      goals: { validateGoalLease } as never,
+      goals: { getGoal } as never,
     }, actor, {
       profileProvider: (): PermissionProfile => permissionProfiles.full,
       authorizationModeProvider: (): 'full_bypass' => 'full_bypass',
@@ -1749,15 +1674,8 @@ describe('MCP tool registry', () => {
     const input = {
       workspaceId: 'workspace-a', path: 'src/app.ts', oldText: 'old', newText: 'new',
       engineeringTask: { goalId: 'engineering-goal-1', policyDigest: 'digest-1', goalRevision: 3, userIntentRevision: 1 },
-      goalLease: { goalId: 'engineering-goal-1', leaseToken: 'lease-token-1', leaseGeneration: 7 },
     };
 
-    await expect(registry.invoke('edit_file', {
-      workspaceId: input.workspaceId, path: input.path, oldText: input.oldText, newText: input.newText, engineeringTask: input.engineeringTask,
-    })).resolves.toMatchObject({
-      isError: true,
-      structuredContent: { error: { code: 'ENGINEERING_PREFLIGHT_REQUIRED', recoverable: true } },
-    });
     await expect(registry.invoke('edit_file', input)).resolves.not.toMatchObject({ isError: true });
     expect(editFile).toHaveBeenCalledTimes(1);
     digest = 'digest-2';
@@ -1772,21 +1690,20 @@ describe('MCP tool registry', () => {
     const sessionActor = { ...actor, sessionId: 'session-current' };
     const editFile = vi.fn(async () => ok({ path: 'src/app.ts', replacements: 1, bytesWritten: 1, checkpointId: 'checkpoint-1' }));
     const prepare = vi.fn(async () => ok({ policy: { enabled: true, policyDigest: 'digest-1' } } as never));
-    const validateGoalLease = vi.fn(async () => ok({
-      goalId: 'engineering-goal-1', workspaceId: 'workspace-a', objective: 'Fix auth bug', status: 'active', revision: 4, userIntentRevision: 2, leaseGeneration: 9,
+    const getGoal = vi.fn(async () => ok({
+      goalId: 'engineering-goal-1', workspaceId: 'workspace-a', objective: 'Fix auth bug', status: 'active', revision: 4, userIntentRevision: 2,
       engineering: { schemaVersion: 1, policyDigest: 'digest-1', scopedPath: 'src/auth/session.ts' },
     } as never));
     const registry = new ToolRegistry({
       file: { editFile } as never,
       engineeringPreparation: { prepare } as never,
-      goals: { validateGoalLease } as never,
+      goals: { getGoal } as never,
     }, sessionActor, {
       profileProvider: (): PermissionProfile => permissionProfiles.full,
       authorizationModeProvider: (): 'full_bypass' => 'full_bypass',
     });
     const base = {
       workspaceId: 'workspace-a', path: 'src/app.ts', oldText: 'old', newText: 'new',
-      goalLease: { goalId: 'engineering-goal-1', leaseToken: 'lease-token-1', leaseGeneration: 9 },
     };
 
     await expect(registry.invoke('edit_file', {
@@ -1807,20 +1724,19 @@ describe('MCP tool registry', () => {
   it('does not use a narrowly scoped Engineering task to edit another subtree', async () => {
     const editFile = vi.fn(async () => ok({ path: 'src/app.ts', replacements: 1, bytesWritten: 1, checkpointId: 'checkpoint-1' }));
     const prepare = vi.fn(async () => ok({ policy: { enabled: true, policyDigest: 'digest-1' } } as never));
-    const validateGoalLease = vi.fn(async () => ok({
-      goalId: 'engineering-goal-1', workspaceId: 'workspace-a', objective: 'Fix auth bug', status: 'active', revision: 4, userIntentRevision: 2, leaseGeneration: 9,
+    const getGoal = vi.fn(async () => ok({
+      goalId: 'engineering-goal-1', workspaceId: 'workspace-a', objective: 'Fix auth bug', status: 'active', revision: 4, userIntentRevision: 2,
       engineering: { schemaVersion: 1, policyDigest: 'digest-1', scopedPath: 'src/auth' },
     } as never));
-    const registry = new ToolRegistry({ file: { editFile } as never, engineeringPreparation: { prepare } as never, goals: { validateGoalLease } as never }, actor, {
+    const registry = new ToolRegistry({ file: { editFile } as never, engineeringPreparation: { prepare } as never, goals: { getGoal } as never }, actor, {
       profileProvider: (): PermissionProfile => permissionProfiles.full,
       authorizationModeProvider: (): 'full_bypass' => 'full_bypass',
     });
     const binding = { goalId: 'engineering-goal-1', policyDigest: 'digest-1', goalRevision: 4, userIntentRevision: 2, scopedPath: 'src/auth' };
-    const goalLease = { goalId: 'engineering-goal-1', leaseToken: 'lease-token-1', leaseGeneration: 9 };
 
-    await expect(registry.invoke('edit_file', { workspaceId: 'workspace-a', path: 'src/app.ts', oldText: 'old', newText: 'new', engineeringTask: binding, goalLease }))
+    await expect(registry.invoke('edit_file', { workspaceId: 'workspace-a', path: 'src/app.ts', oldText: 'old', newText: 'new', engineeringTask: binding }))
       .resolves.toMatchObject({ isError: true, structuredContent: { error: { code: 'ENGINEERING_PREFLIGHT_REQUIRED' } } });
-    await expect(registry.invoke('edit_file', { workspaceId: 'workspace-a', path: 'src/auth/session.ts', oldText: 'old', newText: 'new', engineeringTask: binding, goalLease }))
+    await expect(registry.invoke('edit_file', { workspaceId: 'workspace-a', path: 'src/auth/session.ts', oldText: 'old', newText: 'new', engineeringTask: binding }))
       .resolves.not.toMatchObject({ isError: true });
     expect(editFile).toHaveBeenCalledTimes(1);
   });
@@ -1828,15 +1744,15 @@ describe('MCP tool registry', () => {
   it('guards opaque first-party shell execution while leaving external MCP calls advisory', async () => {
     const calls: string[] = [];
     const prepare = vi.fn(async () => ok({ policy: { enabled: true, policyDigest: 'digest-1' } } as never));
-    const validateGoalLease = vi.fn(async () => ok({
-      goalId: 'engineering-goal-1', workspaceId: 'workspace-a', objective: 'Run Node diagnostics', status: 'active', revision: 2, userIntentRevision: 0, leaseGeneration: 4,
+    const getGoal = vi.fn(async () => ok({
+      goalId: 'engineering-goal-1', workspaceId: 'workspace-a', objective: 'Run Node diagnostics', status: 'active', revision: 2, userIntentRevision: 0,
       engineering: { schemaVersion: 1, policyDigest: 'digest-1' },
     } as never));
     const registry = new ToolRegistry({
       capabilities: { async execute(tool): Promise<ReturnType<typeof ok>> { calls.push(tool); return ok({ ok: true }); } },
       extensions: { async callMcpTool(): Promise<ReturnType<typeof ok>> { calls.push('mcp_call'); return ok({ ok: true }); } } as McpApplicationServices['extensions'],
       engineeringPreparation: { prepare } as never,
-      goals: { validateGoalLease } as never,
+      goals: { getGoal } as never,
     }, actor, {
       profileProvider: (): PermissionProfile => permissionProfiles.full,
       authorizationModeProvider: (): 'standard' => 'standard',
@@ -1849,7 +1765,6 @@ describe('MCP tool registry', () => {
     await expect(registry.invoke('shell', {
       workspaceId: 'workspace-a', operation: 'run', executable: 'node', arguments: ['script.js'],
       engineeringTask: { goalId: 'engineering-goal-1', policyDigest: 'digest-1', goalRevision: 2, userIntentRevision: 0 },
-      goalLease: { goalId: 'engineering-goal-1', leaseToken: 'lease-token-1', leaseGeneration: 4 },
     })).resolves.not.toMatchObject({ isError: true });
     await expect(registry.invoke('mcp_call', { server: 'child', tool: 'write_file', arguments: { path: 'x' }, userConfirmed: true })).resolves.not.toMatchObject({ isError: true });
     expect(calls).toEqual(['shell', 'mcp_call']);
@@ -1877,14 +1792,14 @@ describe('MCP tool registry', () => {
     const editFile = vi.fn(async () => ok({ path: 'src/app.ts', replacements: 1, bytesWritten: 1, checkpointId: 'checkpoint-1' }));
     const prepare = vi.fn(async () => ok({ policy: { enabled: true, policyDigest: 'digest-1' } } as never));
     const goals = [
-      { goalId: 'engineering-goal-a1', workspaceId: 'workspace-a', objective: 'Task A1', status: 'active', revision: 2, userIntentRevision: 0, leaseGeneration: 2, engineering: { schemaVersion: 1, policyDigest: 'digest-1' } },
-      { goalId: 'engineering-goal-a2', workspaceId: 'workspace-a', objective: 'Task A2', status: 'active', revision: 2, userIntentRevision: 0, leaseGeneration: 2, engineering: { schemaVersion: 1, policyDigest: 'digest-1' } },
+      { goalId: 'engineering-goal-a1', workspaceId: 'workspace-a', objective: 'Task A1', status: 'active', revision: 2, userIntentRevision: 0, engineering: { schemaVersion: 1, policyDigest: 'digest-1' } },
+      { goalId: 'engineering-goal-a2', workspaceId: 'workspace-a', objective: 'Task A2', status: 'active', revision: 2, userIntentRevision: 0, engineering: { schemaVersion: 1, policyDigest: 'digest-1' } },
     ];
-    const validateGoalLease = vi.fn(async (_actor, request: { goalId: string }) => ok(goals.find((goal) => goal.goalId === request.goalId) as never));
+    const getGoal = vi.fn(async (_actor, request: { goalId: string }) => ok(goals.find((goal) => goal.goalId === request.goalId) as never));
     const registry = new ToolRegistry({
       file: { editFile } as never,
       engineeringPreparation: { prepare } as never,
-      goals: { validateGoalLease } as never,
+      goals: { getGoal } as never,
     }, actor, {
       profileProvider: (): PermissionProfile => permissionProfiles.full,
       authorizationModeProvider: (): 'standard' => 'standard',
@@ -1898,22 +1813,16 @@ describe('MCP tool registry', () => {
     await expect(registry.invoke('edit_file', {
       ...base,
       engineeringTask: { goalId: 'engineering-goal-a2', policyDigest: 'digest-1', goalRevision: 2, userIntentRevision: 0 },
-      goalLease: { goalId: 'engineering-goal-a2', leaseToken: 'lease-token-a2', leaseGeneration: 2 },
-    })).resolves.not.toMatchObject({ isError: true });
-    await expect(registry.invoke('edit_file', {
-      ...base,
-      goalLease: { goalId: 'engineering-goal-a2', leaseToken: 'lease-token-a2', leaseGeneration: 2 },
     })).resolves.not.toMatchObject({ isError: true });
     await expect(registry.invoke('edit_file', {
       ...base,
       workspaceId: 'workspace-b',
       engineeringTask: { goalId: 'engineering-goal-a1', policyDigest: 'digest-1', goalRevision: 2, userIntentRevision: 0 },
-      goalLease: { goalId: 'engineering-goal-a1', leaseToken: 'lease-token-a1', leaseGeneration: 2 },
     })).resolves.toMatchObject({
       isError: true,
       structuredContent: { error: { code: 'ENGINEERING_PREFLIGHT_REQUIRED' } },
     });
-    expect(editFile).toHaveBeenCalledTimes(2);
+    expect(editFile).toHaveBeenCalledTimes(1);
   });
 
   it('propagates Full Bypass through the real local capability dispatcher and shell backend', async () => {

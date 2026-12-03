@@ -59,24 +59,49 @@ const snapshot: NativeDesktopSnapshot = {
 };
 
 describe('the original renderer on the Rust desktop host', () => {
-  it('installs an available Windows update on the first explicit version click and deduplicates concurrent clicks', async () => {
+  it.each(['windows', 'linux'] as const)('installs an available %s update on the first explicit version click and deduplicates concurrent clicks', async (platform) => {
+    let progress: (event: { payload: { version: string; percent: number } }) => void = () => {
+      throw new Error('The progress listener must be registered before the download begins');
+    };
+    const unlisten = vi.fn();
+    const listen = vi.fn(async (_event: string, callback: typeof progress) => {
+      progress = callback;
+      return unlisten;
+    });
     const invoke = vi.fn(async (command: string, fields?: Readonly<Record<string, unknown>>) => {
-      if (command === 'snapshot') return snapshot;
+      if (command === 'snapshot') return { ...snapshot, platform };
       if (command === 'checkAppUpdate') return '6.0.1';
       if (command === 'appUpdateCapability') return true;
       if (command === 'installAppUpdate') {
         expect(fields).toEqual({ version: '6.0.1' });
+        for (const [version, percent] of [
+          ['6.0.1', 0], ['6.0.1', 50], ['6.0.2', 70],
+          ['6.0.1', 40], ['6.0.1', 101], ['6.0.1', 100],
+        ] as const) progress({ payload: { version, percent } });
         return { accepted: true };
       }
       throw new Error('Unexpected native operation: ' + command);
     });
     const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) =>
       invoke(command, fields).then((value) => value as T));
-    const [first, second] = await Promise.all([api.checkForUpdates(), api.checkForUpdates()]);
-    expect(first).toMatchObject({ phase: 'installing', mode: 'platform', availableVersion: '6.0.1', canInstall: false });
-    expect(second).toEqual(first);
-    expect(invoke.mock.calls.filter(([command]) => command === 'installAppUpdate')).toHaveLength(1);
-    expect(invoke.mock.calls.some(([command]) => command === 'openAppRelease')).toBe(false);
+    vi.stubGlobal('window', { __TAURI__: { event: { listen } } });
+    const percentages: (number | null)[] = [];
+    const unsubscribe = api.onUpdateStatus((status) => {
+      if (status.phase === 'downloading') percentages.push(status.progressPercent);
+    });
+    try {
+      const [first, second] = await Promise.all([api.checkForUpdates(), api.checkForUpdates()]);
+      expect(first).toMatchObject({ phase: 'installing', mode: 'platform', availableVersion: '6.0.1', canInstall: false });
+      expect(second).toEqual(first);
+      expect(invoke.mock.calls.filter(([command]) => command === 'installAppUpdate')).toHaveLength(1);
+      expect(invoke.mock.calls.some(([command]) => command === 'openAppRelease')).toBe(false);
+      expect(listen).toHaveBeenCalledWith('desktop-update-progress', expect.any(Function));
+      expect(percentages).toEqual([null, 0, 50, 100]);
+      expect(unlisten).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each([true, false])('binds the explicit operator decision (%s) to the displayed native approval ID', async (allow) => {
@@ -113,9 +138,9 @@ describe('the original renderer on the Rust desktop host', () => {
     }
   });
 
-  it('keeps browser download fallback for unsupported installations', async () => {
+  it.each(['windows', 'linux', 'macos'] as const)('keeps browser download fallback for unsupported %s installations', async (platform) => {
     const invoke = vi.fn(async (command: string) => {
-      if (command === 'snapshot') return snapshot;
+      if (command === 'snapshot') return { ...snapshot, platform };
       if (command === 'checkAppUpdate') return '6.0.1';
       if (command === 'appUpdateCapability') return false;
       if (command === 'openAppRelease') return null;

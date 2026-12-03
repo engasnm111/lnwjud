@@ -54,7 +54,7 @@ export function workflowTools(context: McpToolContext): McpToolDefinition[] {
     }),
     defineTool({
       name: 'goal_result',
-      description: 'Read evidence-limited Durable Goal results. Never attributes legacy operations without a server-verified Goal lease.',
+      description: 'Read evidence-limited Durable Goal results. Attributes activity only after verifying its Goal association.',
       permission: 'READ', annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: z.object({ workspaceId: z.string().min(1).max(128), goalId: z.string().min(1).max(128) }).strict(),
       handler: (input) => context.services.taskResults?.get(context.actor, input.workspaceId, input.goalId) ?? Promise.resolve(missingService()),
@@ -75,7 +75,7 @@ export function workflowTools(context: McpToolContext): McpToolDefinition[] {
     }),
     defineTool({
       name: 'workflow_start',
-      description: 'Start or attach the selected validated workflow to an existing Durable Goal contract with hashed idempotency key. Never creates any scheduled task; caller must hold returned Goal lease to execute.',
+      description: 'Start or attach the selected validated workflow to an existing Durable Goal contract with hashed idempotency key. Returns the stored Goal identity and leaves scheduling to the host.',
       permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       inputSchema: z.object({ draft, idempotencyKey: z.string().min(1).max(256) }).strict(),
       handler: (input) => context.services.workflowStart?.start(context.actor, input) ?? Promise.resolve(missingService()),

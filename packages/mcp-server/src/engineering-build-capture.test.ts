@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, rm, writeFile, utimes, readFile } from 'node:fs/promises';
+import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
@@ -68,9 +69,9 @@ async function fixture(): Promise<CaptureFixture> {
   if (!prepared.ok) throw new Error(JSON.stringify(prepared.error));
   const started = await goals.runGoal(actor, { workspaceId: 'workspace', goalKey: 'capture', objective: 'Build and deploy Worker', plan: { steps: [] }, engineering: engineeringGoalMetadata(prepared.value.policy.policyDigest, prepared.value.workflow) });
   if (!started.ok) throw new Error(`Goal fixture failed: ${JSON.stringify(started.error)}`);
-  if (started.value.leaseToken === undefined || started.value.engineering?.contract === undefined) throw new Error('Goal fixture lacks lease or contract');
+  if (started.value.engineering?.contract === undefined) throw new Error('Goal fixture lacks a delivery contract');
   const goal = started.value;
-  const handle = { workspaceId: 'workspace', observationId: 'build-1', goalLease: { goalId: goal.goalId, leaseToken: started.value.leaseToken, leaseGeneration: goal.leaseGeneration }, expectedRevision: goal.revision, expectedUserIntentRevision: goal.userIntentRevision };
+  const handle = { workspaceId: 'workspace', observationId: 'build-1', goalId: goal.goalId, expectedRevision: goal.revision, expectedUserIntentRevision: goal.userIntentRevision };
   let state: ManagedProcess = { processId: 'process-1', executable: 'node', args: ['build.js'], cwd: source, state: 'running', startedAt: new Date().toISOString() };
   const process = { start: vi.fn<EngineeringBuildCaptureOptions['process']['start']>(async () => ok(state)), status: vi.fn<EngineeringBuildCaptureOptions['process']['status']>(async () => ok(state)) };
   const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(JSON.stringify({ success: true, result: version })));
@@ -127,12 +128,27 @@ describe('host build capture authority', () => {
     expect((await restarted.complete(actor, f.handle)).ok).toBe(false);
   });
 
-  it('keeps required lease proof under Full Bypass and rejects paths outside the workspace', async () => {
+  it('can verify a historical signed build receipt after worker ownership is retired', async () => {
+    const f = await fixture();
+    const current = await f.built();
+    const row = await f.receipts.getDeliveryReceipt(current.id);
+    if (!row?.detail) throw new Error('missing persisted build receipt');
+    const envelope = JSON.parse(row.detail) as { payload: string };
+    const payload = JSON.stringify({ ...JSON.parse(envelope.payload), leaseGeneration: 7 });
+    const signature = createHmac('sha256', await f.options.signingKey()).update(payload).digest('hex');
+    await f.receipts.recordDeliveryReceipt({ id: row.id, goalId: row.goalId, channel: row.channel,
+      state: 'host_confirmed', basedOnUserIntentRevision: row.basedOnUserIntentRevision, now: new Date().toISOString(),
+      detail: JSON.stringify({ payload, signature }),
+    });
+    expect(await new EngineeringBuildCaptureService(f.options).resolveReceipt('workspace', current.id)).toEqual(current);
+  });
+
+  it('checks Goal ownership under Full Bypass and rejects paths outside the workspace', async () => {
     const f = await fixture();
     const registry = new ToolRegistry({ goals: f.goals, engineeringCapture: f.capture }, actor, { profileProvider: (): PermissionProfile => permissionProfiles.full, authorizationModeProvider: (): AuthorizationMode => 'full_bypass' });
-    const unbound = Object.fromEntries(Object.entries(f.request).filter(([key]) => key !== 'goalLease'));
+    const unbound = Object.fromEntries(Object.entries(f.request).filter(([key]) => key !== 'goalId'));
     expect((await registry.invoke('engineering_build_artifact', unbound)).isError).toBe(true);
-    expect((await registry.invoke('engineering_build_artifact', { ...f.request, goalLease: { ...f.handle.goalLease, leaseToken: 'stale' } })).isError).toBe(true);
+    expect((await registry.invoke('engineering_build_artifact', { ...f.request, goalId: 'another-goal' })).isError).toBe(true);
     for (const artifactPath of ['../outside.json', 'C:\\outside.json', '/outside.json']) expect((await f.capture.start(actor, { ...f.request, artifactPath })).ok).toBe(false);
     expect((await f.capture.start(actor, { ...f.request, cwd: '..' })).ok).toBe(false);
     expect(f.process.start).not.toHaveBeenCalled();
@@ -151,7 +167,7 @@ describe('host build capture authority', () => {
     expect(f.process.start).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects changed source, stale intent and stale generation after a successful command', async () => {
+  it('rejects changed source, stale intent and stale Goal revision after a successful command', async () => {
     const f = await fixture();
     expect((await f.capture.start(actor, f.request)).ok).toBe(true);
     expect((await f.capture.complete(actor, f.handle)).ok).toBe(false);
@@ -159,7 +175,7 @@ describe('host build capture authority', () => {
     await writeFile(path.join(f.source, 'worker.js'), 'source changed');
     expect(await f.capture.complete(actor, f.handle)).toMatchObject({ ok: false, error: { code: 'ENGINEERING_SOURCE_CHANGED' } });
     expect((await f.capture.start(actor, { ...f.request, observationId: 'new', expectedUserIntentRevision: 999 })).ok).toBe(false);
-    expect((await f.capture.start(actor, { ...f.request, observationId: 'new', goalLease: { ...f.handle.goalLease, leaseGeneration: 999 } })).ok).toBe(false);
+    expect((await f.capture.start(actor, { ...f.request, observationId: 'new', expectedRevision: 999 })).ok).toBe(false);
     expect(f.process.start).toHaveBeenCalledTimes(1);
   });
 
@@ -167,7 +183,7 @@ describe('host build capture authority', () => {
     const f = await fixture();
     const write = f.receipts.recordDeliveryReceipt.bind(f.receipts);
     vi.spyOn(f.receipts, 'recordDeliveryReceipt').mockImplementationOnce(async (request) => {
-      const revised = await f.goals.reviseGoalIntent(actor, { goalId: f.goal.goalId, leaseToken: f.handle.goalLease.leaseToken, expectedRevision: f.goal.revision, expectedUserIntentRevision: f.goal.userIntentRevision, steering: 'Stop the pending build and review the requirements' });
+      const revised = await f.goals.reviseGoalIntent(actor, { goalId: f.goal.goalId, expectedRevision: f.goal.revision, expectedUserIntentRevision: f.goal.userIntentRevision, steering: 'Stop the pending build and review the requirements' });
       expect(revised.ok).toBe(true);
       return write(request);
     });
@@ -178,7 +194,7 @@ describe('host build capture authority', () => {
 
   it('invalidates completed receipt authority when accepted user intent changes', async () => {
     const f = await fixture(); await f.built();
-    const revised = await f.goals.reviseGoalIntent(actor, { goalId: f.goal.goalId, leaseToken: f.handle.goalLease.leaseToken, expectedRevision: f.goal.revision, expectedUserIntentRevision: f.goal.userIntentRevision, steering: 'Change the deployment target before further delivery' });
+    const revised = await f.goals.reviseGoalIntent(actor, { goalId: f.goal.goalId, expectedRevision: f.goal.revision, expectedUserIntentRevision: f.goal.userIntentRevision, steering: 'Change the deployment target before further delivery' });
     expect(revised.ok).toBe(true);
     expect(await f.capture.resolveReceipt('workspace', 'build-1')).toBeUndefined();
     expect((await f.capture.complete(actor, f.handle)).ok).toBe(false);

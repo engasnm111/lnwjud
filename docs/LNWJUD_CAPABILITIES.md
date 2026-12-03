@@ -27,7 +27,7 @@ lnwjud ไม่ใช่ AI model และไม่ใช่ provider API aggr
 - มี **LNWJUD Watcher API v1** แบบ read-only แยกจาก MCP command surface: authenticated snapshot + WebSocket activity, dedicated protected token, loopback-only pairing, Desktop auto-start และ sanitized state ของทุก Active Project/ทุก active Durable Goal พร้อม Agent/activity/Git แยก workspace สำหรับ Watcher Web/PWA/Android/iOS โดยยังคง top-level goal/git ของ Primary Project เพื่อ backward compatibility
 - หน้า Git Desktop รองรับ native X/Y scrolling ในรายการไฟล์และ Split/Unified Diff เพื่ออ่าน source line ยาว ๆ โดยไม่บีบ layout
 - ปิด Native ChatGPT recurring watchdog ก่อน terminal completion เป็นเส้นทางหลัก และกู้ exact pending cleanup locator จาก durable state ได้หาก host surface/turn หลุดระหว่างปิดงาน; terminal cleanup-only wake ไม่มีสิทธิ์กลับไปแก้ workspace
-- รัน Native Goal automation แบบ milestone ที่ตรวจหลักฐานได้ โดยใช้ durable shell เดิม, current Goal lease และ recurring watchdog เดิมหนึ่งรายการ โดยไม่สร้าง scheduler ใหม่หรือ replay งานที่ผลลัพธ์ยังไม่ทราบ
+- รัน Native Goal automation แบบ milestone ที่ตรวจหลักฐานได้ โดยใช้ durable shell, Goal ที่อยู่ใน Workspace เดียวกัน และ Schedule รายชั่วโมงที่ผู้ใช้อนุญาต โดยไม่สร้าง scheduler ใหม่หรือ replay งานที่ผลลัพธ์ยังไม่ทราบ
 - เปิด/ปิด first-party tool รายตัวได้แบบ persisted โดยแยก `userPreference`, `systemEligible`, `effectiveExposed` ออกจาก readiness/permission; state เดียวกันบังคับทั้ง `tools/list`, `tools/call`, batch และ discovery/ranking โดย per-tool override ไม่สามารถข้าม Settings/runtime prerequisite ได้ เช่น `codex_*` และ `agent_swarm_run` จะยังไม่ถูก expose จนกว่า Codex Delegation จะเปิดและ runtime ที่จำเป็นพร้อม
 - MCP connection ที่ค้างอยู่รับการเปลี่ยน tool list ผ่าน SDK `notifications/tools/list_changed`; stdio process เห็น state จาก SQLite ร่วมด้วย bounded watcher โดยไม่ต้อง restart
 
@@ -170,7 +170,7 @@ Bridge นี้ทำให้ lnwjud เป็น MCP gateway ได้ แต
 
 ## Native Goal automation
 
-> **ข้อกำหนดก่อนใช้:** ต้องมี Durable Goal ที่ active, อยู่ใน workspace เดียวกัน และถือ `goalLease` ปัจจุบันของ Goal นั้น การอยู่ใน MCP session เดียวกันหรือเปิด Full Bypass ไม่ถือเป็นหลักฐาน ownership แทน lease
+> **ข้อกำหนดก่อนใช้:** ใช้ Durable Goal ที่ยัง active ใน Workspace เดียวกันและใช้ revision ปัจจุบันของ automation run
 
 Native Goal automation เป็น execution layer ใต้ Goal ไม่ใช่ scheduler แยกต่างหาก:
 
@@ -325,7 +325,7 @@ Audit ถูกเก็บแบบ NDJSON ที่ redacted และไม�
 | Permission class | แยก filesystem.read/write/delete, shell, Git, process, browser, network และ system operation |
 | Profile | safe, balanced, full หรือ custom กำหนดค่าเริ่มต้นของ READ/WRITE/EXECUTE/DANGEROUS |
 | Standard-mode hard block | เมื่อ Full Bypass ปิด ปฏิเสธ action ที่ policy ของ lnwjud ห้ามแม้ full profile จะอนุญาต เช่น disk format หรือ shutdown/reboot |
-| Full Bypass | toggle แยก Desktop/STDIO ที่ใช้ได้เฉพาะ profile full; ข้าม approval, host prompt, profile/command policy และ Active Project/roots/protected path แต่ไม่ข้าม live rolling Goal ownership fence |
+| Full Bypass | toggle แยก Desktop/STDIO ที่ใช้ได้เฉพาะ profile full; ข้าม approval, host prompt, profile/command policy และ Active Project/roots/protected path การตรวจ process ownership และ managed writer ยังทำงานตามปกติ |
 | Audit | บันทึก operation metadata ที่ผ่าน redaction และเชื่อมกับ Live Logs |
 
 ค่า profile โดยสรุป:
@@ -339,7 +339,7 @@ Audit ถูกเก็บแบบ NDJSON ที่ redacted และไม�
 
 Desktop HTTP MCP และ Secure Tunnel ใช้ Desktop profile/Full Bypass เดียวกัน ส่วน packaged direct STDIO ใช้ STDIO profile/Full Bypass แยกต่างหาก โดย default profile ยังคงเป็น `full` เพื่อ backward compatibility และสามารถเลือก `safe`, `balanced`, `full`, `custom` พร้อม Strict Roots ได้. Full Bypass ทั้งสองตัวเริ่ม OFF และไม่เปิดเองจากการเลือก Full.
 
-เมื่อ Full Bypass ปิด การลบไฟล์และคำสั่ง destructive ต้องผ่าน confirmation/operation policy. เมื่อเปิด lnwjud จะข้าม application approval, always-confirm families, host approval และ command/scope/protected-path checks พร้อมยอมรับ explicit absolute outside path โดยไม่ปลอม `userConfirmed`. แต่ถ้ามี rolling scheduled Goal ที่ live งาน workspace mutation และ Native Goal automation ยังต้องส่ง exact current `goalLease` goal/token/generation เพื่อกัน worker เก่าทำงานหลัง handoff. Schema/input, relative traversal, process/task/worktree ownership, Windows ACL/UAC, provider/runtime, remote service และ child MCP policy ยังมีผล; งานนอก workspace อาจไม่มี Recovery Trash.
+เมื่อ Full Bypass ปิด การลบไฟล์และคำสั่ง destructive ต้องผ่าน confirmation/operation policy. เมื่อเปิด lnwjud จะข้าม application approval, always-confirm families, host approval และ command/scope/protected-path checks พร้อมยอมรับ explicit absolute outside path โดยไม่ปลอม `userConfirmed`. Schema/input, relative traversal, process/task/worktree ownership, Windows ACL/UAC, provider/runtime, remote service และ child MCP policy ยังมีผล; งานนอก workspace อาจไม่มี Recovery Trash.
 
 ## Capability discovery และ extensibility
 

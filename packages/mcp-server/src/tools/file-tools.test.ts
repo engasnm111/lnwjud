@@ -2,9 +2,20 @@ import { describe, expect, it } from 'vitest';
 import { ok } from '@lnwjud/domain';
 import { ContextEconomyRuntime } from '../context-economy.js';
 import { fileTools } from './file-tools.js';
+import { readFilesSchema, readManyFilesSchema } from './schemas.js';
 import type { McpToolContext } from './tool-types.js';
 
 describe('fileTools cancellation', () => {
+  it('validates the line range and workspace scope of every batched read', () => {
+    const file = { path: 'a.txt', startLine: 4, endLine: 6 };
+    const request = { workspaceId: 'workspace-1', files: [file] };
+    for (const schema of [readFilesSchema, readManyFilesSchema]) {
+      expect(schema.safeParse(request).success).toBe(true);
+      expect(schema.safeParse({ ...request, files: [{ ...file, endLine: 3 }] }).success).toBe(false);
+      expect(schema.safeParse({ ...request, files: [{ ...file, workspaceId: 'another-workspace' }] }).success).toBe(false);
+    }
+  });
+
   it('exposes read-only operation reconciliation without invoking a second write', async () => {
     const calls: string[] = [];
     const context = {

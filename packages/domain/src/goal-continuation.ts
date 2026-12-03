@@ -142,12 +142,6 @@ export interface GoalDeliveryReceipt {
   readonly updatedAt: string;
 }
 
-export interface GoalLeaseProof {
-  readonly goalId: string;
-  readonly leaseToken: string;
-  readonly leaseGeneration: number;
-}
-
 export interface GoalCheckpointRecord {
   readonly id: string;
   readonly goalId: string;
@@ -164,7 +158,6 @@ export interface GoalCheckpointRecord {
   readonly createdAt: string;
 }
 
-/** Authoritative durable aggregate. Raw lease tokens are never stored here. */
 export interface GoalRecord {
   readonly id: string;
   readonly goalKey: string;
@@ -186,14 +179,6 @@ export interface GoalRecord {
   readonly activeTaskIds: readonly string[];
   readonly trackedTasks?: readonly GoalTrackedTask[];
   readonly ponytailMode?: GoalPonytailMode;
-  readonly leaseOwnerClientId?: string;
-  readonly leaseOwnerSessionId?: string;
-  readonly leaseTokenHash?: string;
-  readonly leaseDurationSeconds?: number;
-  readonly leaseGeneration: number;
-  readonly leaseActivitySeq: number;
-  readonly leaseHeartbeatAt?: string;
-  readonly leaseExpiresAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly terminalSummary?: string;
@@ -207,7 +192,6 @@ export type GoalStateFailureCode =
   | 'owner_mismatch'
   | 'conflict'
   | 'precondition'
-  | 'lease_invalid'
   | 'terminal'
   | 'corrupt';
 
@@ -218,11 +202,9 @@ export class GoalStateError extends Error {
   }
 }
 
-export interface GoalLeaseRecoveryEvidence {
+export interface GoalRecoveryEvidence {
   readonly trustworthy: boolean;
   readonly observedAt: string;
-  readonly leaseGeneration: number;
-  readonly leaseActivitySeq: number;
   readonly liveFencedCallCount: number;
   readonly blockingTaskStates: readonly {
     readonly taskId: string;
@@ -236,7 +218,6 @@ export interface AcquireGoalRecordRequest {
   readonly workspaceId: string;
   readonly goalKey: string;
   readonly ownerClientId: string;
-  readonly ownerSessionId: string;
   readonly objective?: string;
   readonly plan?: GoalPlan;
   readonly acceptanceCriteria?: readonly GoalAcceptanceCriterion[];
@@ -244,25 +225,18 @@ export interface AcquireGoalRecordRequest {
   readonly engineering?: EngineeringGoalMetadata;
   readonly workflow?: StoredWorkflowMetadata;
   readonly ponytailMode?: GoalPonytailMode;
-  readonly leaseTokenHash: string;
-  readonly leaseSeconds: number;
-  readonly recoveryEvidence?: GoalLeaseRecoveryEvidence;
   readonly now: string;
 }
 
 export interface AcquireGoalRecordResult {
   readonly goal: GoalRecord;
   readonly acquired: boolean;
-  readonly retryAfterSeconds?: number;
-  readonly leaseRecovery?: 'stale_worker_recovered';
 }
 
 export interface CheckpointGoalRecordRequest {
   readonly checkpointId: string;
   readonly goalId: string;
   readonly ownerClientId: string;
-  readonly ownerSessionId: string;
-  readonly leaseTokenHash: string;
   readonly expectedRevision: number;
   readonly expectedUserIntentRevision?: number;
   readonly plan: GoalPlan;
@@ -281,7 +255,6 @@ export interface CheckpointGoalRecordRequest {
   readonly trackedTasks?: readonly GoalTrackedTask[];
   readonly resumeContext?: GoalCheckpointResumeContext;
   readonly ponytailMode: GoalPonytailMode | null;
-  readonly releaseLease: boolean;
   readonly now: string;
 }
 
@@ -289,8 +262,6 @@ export interface FinishGoalRecordRequest {
   readonly checkpointId: string;
   readonly goalId: string;
   readonly ownerClientId: string;
-  readonly ownerSessionId: string;
-  readonly leaseTokenHash: string;
   readonly expectedRevision: number;
   readonly status: GoalTerminalStatus;
   readonly summary: string;
@@ -321,8 +292,6 @@ export interface ReconcileGoalRecordRequest {
   readonly goalId: string;
   readonly ownerClientId: string;
   readonly expectedRevision: number;
-  readonly expectedLeaseGeneration: number;
-  readonly expectedLeaseActivitySeq: number;
   readonly reason: GoalReconciliationReason;
   readonly summary: string;
   readonly evidence: readonly GoalEvidence[];
@@ -360,11 +329,8 @@ export interface CreateGoalContextCapsuleRecordRequest {
 
 export interface RecordGoalDeliveryReceiptRequest {
   readonly createOnly?: boolean;
-  readonly mutationFence?: {
+  readonly goalRevision?: {
     readonly ownerClientId: string;
-    readonly ownerSessionId: string;
-    readonly leaseTokenHash: string;
-    readonly leaseGeneration: number;
     readonly expectedRevision: number;
   };
   readonly id: string;
@@ -381,13 +347,10 @@ export interface RecoverBlockedGoalRecordRequest {
   readonly goalId: string;
   readonly checkpointId: string;
   readonly ownerClientId: string;
-  readonly ownerSessionId: string;
   readonly expectedRevision: number;
   readonly reason: string;
   readonly engineering: EngineeringGoalMetadata;
-  readonly recoveryEvidence: GoalLeaseRecoveryEvidence;
-  readonly leaseTokenHash: string;
-  readonly leaseSeconds: number;
+  readonly recoveryEvidence: GoalRecoveryEvidence;
   readonly now: string;
 }
 

@@ -56,6 +56,9 @@ struct Args {
     workspace: Option<PathBuf>,
     #[arg(long)]
     mcp_stdio: bool,
+    #[cfg(windows)]
+    #[arg(long, hide = true, requires = "mcp_stdio", conflicts_with_all = ["native_profile_root", "legacy_profile_source", "legacy_tunnel_profile"])]
+    portable_root: Option<PathBuf>,
     #[arg(long)]
     desktop_ipc: bool,
     #[arg(long, requires_all = ["http_token_file", "workspace"])]
@@ -317,6 +320,13 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         return Err("Select profile migration before specifying a legacy tunnel folder".into());
     }
     if args.mcp_stdio {
+        #[cfg(windows)]
+        if let Some(root) = &args.portable_root
+            && args.data_path.is_none()
+        {
+            let data = desktop_profile::initialize_windows_portable(root)?.data_path;
+            return profile_ipc::serve_stdio(&data, args.workspace.as_deref()).await;
+        }
         let data = desktop_profile::stdio_data_path(
             args.data_path,
             args.native_profile_root,

@@ -1027,7 +1027,7 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
     let mut connection = store.connection()?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    crate::goals::verify_file_mutation_lease(&transaction, &args.workspace_id, "desktop", None)?;
+    crate::migration::verify_migrated_writes_settled(&transaction, &args.workspace_id)?;
     if crate::jobs::active_in_workspace(&transaction, &args.workspace_id)? {
         return Err(RuntimeError::Conflict(
             "A contained Engineering process is still active in this workspace".to_owned(),
@@ -1593,7 +1593,7 @@ pub(crate) fn restore_task_checkpoint(store: &Store, args: RestoreTaskArgs) -> R
         .find(|workspace| workspace.id == args.workspace_id)
         .ok_or_else(|| RuntimeError::NotFound("Workspace was not found".to_owned()))?;
     let connection = store.connection()?;
-    crate::goals::verify_file_mutation_lease(&connection, &args.workspace_id, "desktop", None)?;
+    crate::migration::verify_migrated_writes_settled(&connection, &args.workspace_id)?;
     if crate::jobs::active_in_workspace(&connection, &args.workspace_id)? {
         return Err(RuntimeError::Conflict(
             "A contained Engineering process is still active in this workspace".to_owned(),
@@ -1922,8 +1922,8 @@ mod task_restore_tests {
             "goalKey":"restore-fixture","objective":"Restore checkpoint safely","scheduledContinuation":"off"
         })).unwrap())?;
         let updated = store.checkpoint_goal(&workspace.id, "fixture", serde_json::from_value(json!({
-            "goalId":goal["goalId"],"leaseToken":goal["leaseToken"],"expectedRevision":goal["revision"],
-            "currentPhase":"fixture","summary":"fixture","nextAction":"restore","evidence":evidence,"releaseLease":true
+            "goalId":goal["goalId"],"expectedRevision":goal["revision"],
+            "currentPhase":"fixture","summary":"fixture","nextAction":"restore","evidence":evidence
         })).unwrap())?;
         let goal_id = goal["goalId"].as_str().unwrap().to_owned();
         let checkpoint_id: String = store.connection()?.query_row(

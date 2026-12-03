@@ -7,7 +7,7 @@ use super::{ACTIVE_WORKSPACES, ProfileHost, SELECTED_WORKSPACE, backup};
 use crate::{
     Result, RuntimeError,
     files::WorkspaceFiles,
-    goals, jobs,
+    jobs,
     store::{
         Workspace, WorkspaceRegistration, is_project_path, register_workspace_from, setting_from,
         workspace_registration, workspace_registrations, write_setting,
@@ -246,7 +246,7 @@ impl ProfileHost {
                 "Wait for this project's running work before changing its registration".to_owned(),
             ));
         }
-        goals::verify_file_mutation_lease(database, id, "desktop-project-management", None)
+        crate::migration::verify_migrated_writes_settled(database, id)
     }
 }
 

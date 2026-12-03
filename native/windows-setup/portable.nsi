@@ -133,7 +133,7 @@ Section
     StrCpy $FailureStep "start portable Desktop"
     SetOutPath "$Root\${RELEASE_SUBDIR}\desktop"
     ClearErrors
-    Exec '"$Root\${RELEASE_SUBDIR}\desktop\lnwjud.exe" --data-path "$Data"'
+    Exec '"$Root\${RELEASE_SUBDIR}\desktop\lnwjud.exe" --portable-root "$Root" --portable-executable "$EXEPATH"'
     IfErrors failed
   success:
     SetErrorLevel 0

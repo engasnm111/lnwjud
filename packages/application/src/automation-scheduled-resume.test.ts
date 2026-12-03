@@ -21,7 +21,6 @@ interface ScheduledAutomationFixture {
   readonly database: SqliteDatabase;
   readonly clock: { readonly now: () => Date; readonly set: (value: string) => void };
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly goalRevision: number;
   readonly scheduled: ScheduledContinuationService;
 }
@@ -31,7 +30,7 @@ afterEach(async () => {
 });
 
 describe('scheduled automation resume hint', () => {
-  it('adds one read-only hint only after a recurring wake acquires the goal lease', async () => {
+  it('adds one read-only hint only after a recurring wake delivers the wake', async () => {
     const findActiveForGoal = vi.fn<AutomationResumeLookupPort['findActiveForGoal']>((goalId) => ok(activeRun(goalId)));
     const f = await fixture(findActiveForGoal);
     try {
@@ -46,8 +45,6 @@ describe('scheduled automation resume hint', () => {
         runsOn: 'cloud',
       });
       expect(receipt.ok).toBe(true);
-      f.database.connection.prepare('UPDATE goals SET lease_expires_at = ? WHERE id = ?')
-        .run('2026-09-20T10:24:00.000Z', f.goalId);
       f.clock.set('2026-09-20T10:25:00.000Z');
 
       const claimed = await f.scheduled.claimScheduledContinuation({ ...actor, sessionId: 'wake-a' }, {
@@ -80,8 +77,6 @@ describe('scheduled automation resume hint', () => {
         dueAt: prepared.value.continuation.dueAt,
         runsOn: 'cloud',
       });
-      f.database.connection.prepare('UPDATE goals SET lease_expires_at = ? WHERE id = ?')
-        .run('2026-09-20T10:24:00.000Z', f.goalId);
       f.clock.set('2026-09-20T10:25:00.000Z');
 
       const claimed = await f.scheduled.claimScheduledContinuation({ ...actor, sessionId: 'wake-paused' }, {
@@ -113,14 +108,12 @@ describe('scheduled automation resume hint', () => {
         dueAt: prepared.value.continuation.dueAt,
         runsOn: 'cloud',
       });
-      f.database.connection.prepare('UPDATE goals SET lease_expires_at = ? WHERE id = ?')
-        .run('2026-09-20T10:30:00.000Z', f.goalId);
       f.clock.set('2026-09-20T10:25:00.000Z');
 
       const claimed = await f.scheduled.claimScheduledContinuation({ ...actor, sessionId: 'wake-busy' }, {
         continuationId: prepared.value.continuation.continuationId,
       });
-      expect(claimed).toMatchObject({ ok: true, value: { outcome: 'worker_busy_noop' } });
+      expect(claimed).toMatchObject({ ok: true, value: { outcome: 'workspace_busy_noop' } });
       if (!claimed.ok) throw new Error(claimed.error.message);
       expect('automationResume' in claimed.value).toBe(false);
       expect(findActiveForGoal).not.toHaveBeenCalled();
@@ -147,14 +140,13 @@ async function fixture(findActiveForGoal: AutomationResumeLookupPort['findActive
   });
   const started = await goals.runGoal(actor, {
     workspaceId: 'workspace-a', goalKey: 'scheduled-automation', objective: 'Resume automation safely.',
-    plan: { steps: [{ id: 'build', title: 'Build' }] }, leaseSeconds: 600,
+    plan: { steps: [{ id: 'build', title: 'Build' }] },
   });
-  if (!started.ok || started.value.leaseToken === undefined) throw new Error('failed to start goal');
+  if (!started.ok) throw new Error('failed to start goal');
   return {
     database,
     clock,
     goalId: started.value.goalId,
-    leaseToken: started.value.leaseToken,
     goalRevision: started.value.revision,
     scheduled: new ScheduledContinuationService(repository, {
       now: clock.now,
@@ -167,7 +159,6 @@ async function fixture(findActiveForGoal: AutomationResumeLookupPort['findActive
 function prepareRequest(f: ScheduledAutomationFixture): PrepareScheduledContinuationRequest {
   return {
     goalId: f.goalId,
-    leaseToken: f.leaseToken,
     expectedRevision: f.goalRevision,
     currentPhase: 'automation',
     summary: 'Automation can continue on the next recurring wake.',

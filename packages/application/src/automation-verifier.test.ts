@@ -175,7 +175,7 @@ function verificationRequest(fixture: VerificationFixture): Parameters<Automatio
     stored: fixture.stored,
     milestone: fixture.milestone,
     attempt: fixture.attempt,
-    goalLease: { goalId: fixture.stored.run.goalId, leaseToken: 'lease-a', leaseGeneration: 1 },
+    goalId: fixture.stored.run.goalId,
     userConfirmed: true,
   } as const;
 }

@@ -33,7 +33,6 @@ const MAX_OUTPUT_BYTES: usize = 1_048_576;
 struct ProcessStart {
     #[schemars(length(min = 1, max = 128))]
     workspace_id: Option<String>,
-    goal_lease: Option<crate::goals::GoalLeaseProof>,
     #[schemars(length(min = 1, max = 4096))]
     executable: String,
     #[serde(default)]
@@ -55,7 +54,6 @@ struct ProcessList {
 struct ProcessId {
     #[schemars(length(min = 1, max = 128))]
     workspace_id: Option<String>,
-    goal_lease: Option<crate::goals::GoalLeaseProof>,
     #[schemars(length(min = 1, max = 128))]
     process_id: String,
     #[schemars(range(min = 1, max = 500))]
@@ -67,7 +65,6 @@ struct ProcessId {
 struct GitRequest {
     #[schemars(length(min = 1, max = 128))]
     workspace_id: Option<String>,
-    goal_lease: Option<crate::goals::GoalLeaseProof>,
     #[schemars(length(min = 1, max = 32))]
     operation: String,
     #[serde(default)]
@@ -84,7 +81,6 @@ struct GitRequest {
 struct ProjectTask {
     #[schemars(length(min = 1, max = 128))]
     workspace_id: Option<String>,
-    goal_lease: Option<crate::goals::GoalLeaseProof>,
     #[schemars(range(min = 1, max = 1800000))]
     timeout_ms: Option<u64>,
     #[schemars(range(min = 1024, max = 1048576))]
@@ -182,7 +178,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
                 .store
                 .enter_unleased_mutation(&host.files.workspace().id)?;
             host.verify_idle_workspace()?;
-            host.verify_development_mutation(input.goal_lease.as_ref())?;
+            host.verify_development_mutation()?;
             host.processes.start(
                 mutation,
                 &host.files.workspace().id,
@@ -225,7 +221,6 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             host.check_workspace(input.workspace_id.as_deref())?;
             // Stopping an owned native process must remain possible while a
             // legacy writer is being reconciled; it does not start new work.
-            host.verify_goal_mutation(input.goal_lease.as_ref())?;
             host.processes.stop(
                 &host.files.workspace().id,
                 host.session_id(),
@@ -493,7 +488,7 @@ fn git(host: &McpHost, request: GitRequest) -> Result<Value> {
     let root = host.files.workspace().real_root_path.clone();
     let operation = request.operation.trim().to_ascii_lowercase();
     if operation != "status" {
-        host.verify_development_mutation(request.goal_lease.as_ref())?;
+        host.verify_development_mutation()?;
     }
     let mut args: Vec<String> = Vec::new();
     match operation.as_str() {
@@ -574,12 +569,11 @@ fn project_task(host: &McpHost, name: &str, request: ProjectTask) -> Result<Valu
     host.check_workspace(request.workspace_id.as_deref())?;
     let root = &host.files.workspace().real_root_path;
     let command = project_command(root, name)?;
-    host.verify_development_mutation(request.goal_lease.as_ref())?;
+    host.verify_development_mutation()?;
     let mut response = shell::invoke(
         &host.files,
         ShellRequest {
             workspace_id: request.workspace_id,
-            goal_lease: request.goal_lease,
             command: command.clone(),
             cwd: None,
             timeout_ms: Some(request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),

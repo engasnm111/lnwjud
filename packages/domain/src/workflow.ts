@@ -52,7 +52,5 @@ export interface WorkflowStartRequest {
 export interface WorkflowStartResult {
   readonly goalId: string;
   readonly reused: boolean;
-  readonly workerState: 'attached' | 'awaiting_worker';
   readonly scheduledContinuation: 'off';
-  readonly goalLease?: import('./goal-continuation.js').GoalLeaseProof;
 }

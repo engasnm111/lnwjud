@@ -166,12 +166,12 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
       const call = await connectMcp(endpoint);
       expect(await call('read_file', { workspaceId: project.id, path: 'tracked.txt' })).toMatchObject({ content: 'modified\n' });
       await api.setPermissionProfile({ profile: 'balanced' });
-      const goal = await call<{ goalId: string; leaseToken: string; revision: number }>('run_goal', {
+      const goal = await call<{ goalId: string; revision: number }>('run_goal', {
         workspaceId: project.id, goalKey: 'renderer-fixture', objective: 'Verify desktop goal projection',
         scheduledContinuation: 'off', plan: { steps: [{ id: 'verify', title: 'Verify renderer' }] },
       });
       await call('checkpoint_goal', {
-        goalId: goal.goalId, leaseToken: goal.leaseToken, expectedRevision: goal.revision,
+        goalId: goal.goalId, expectedRevision: goal.revision,
         currentPhase: 'Observed', summary: 'Native fixture checkpoint', nextAction: 'Inspect desktop result',
         blockers: [], evidence: [], stepUpdates: [{ stepId: 'verify', status: 'completed' }],
       });
@@ -191,7 +191,7 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
       expect(await api.clearWorkLog({ workspaceId: project.id, sessionId: row!.sessionId! })).toEqual({ cleared: true });
       expect((await api.getDashboard()).workLog.some(item => item.sessionId === row!.sessionId)).toBe(false);
       expect((await api.getCallHistory({ workspaceId: project.id, toolName: 'read_file' })).items).not.toHaveLength(0);
-      await call('finish_goal', { goalId: goal.goalId, leaseToken: goal.leaseToken, expectedRevision: goal.revision + 1, status: 'completed', summary: 'Fixture complete' });
+      await call('finish_goal', { goalId: goal.goalId, expectedRevision: goal.revision + 1, status: 'completed', summary: 'Fixture complete' });
       await api.setPermissionProfile({ profile: 'safe' });
       expect(await api.stopMcp()).toMatchObject({ running: false, url: null });
       const catalog = await api.getToolCatalog({ locale: 'th' });

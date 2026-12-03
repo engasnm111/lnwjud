@@ -1,4 +1,4 @@
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -518,7 +518,9 @@ pub(super) fn require_cleanup_before_completion(db: &Connection, goal_id: &str) 
     if has_scheduled_continuations(db)?
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM goal_scheduled_continuations WHERE goal_id = ?1
-           AND status IN ('cancel_required','cancel_failed','cancel_uncertain'))",
+           AND status IN ('prepared','scheduled','create_uncertain',
+             'reschedule_required','reschedule_failed','reschedule_uncertain',
+             'cancel_required','cancel_failed','cancel_uncertain'))",
             [goal_id],
             |row| row.get(0),
         )?
@@ -530,38 +532,26 @@ pub(super) fn require_cleanup_before_completion(db: &Connection, goal_id: &str) 
     Ok(())
 }
 
-pub(super) fn verify_write_owner(db: &Connection, workspace: &str, owner: &str) -> Result<()> {
-    let foreign: bool = has_scheduled_continuations(db)? && db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM goals g JOIN goal_scheduled_continuations s ON s.goal_id = g.id
-          WHERE g.workspace_id = ?1 AND g.id <> ?2 AND g.status = 'active' AND s.status IN (
-            'prepared','scheduled','create_uncertain','reschedule_required','reschedule_failed','reschedule_uncertain'))",
-        [workspace, owner],
-        |row| row.get(0),
-    )?;
-    if foreign {
-        return Err(conflict(
-            "A different rolling Goal owns mutation in this workspace",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn verify_no_legacy_writes(db: &Connection, workspace: &str) -> Result<()> {
-    let legacy_table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'goal_fenced_mutation_calls')",
+pub(super) fn migrate_run_history(db: &Connection) -> Result<()> {
+    let schema: Option<String> = db.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='goal_scheduled_continuation_runs'",
         [],
         |row| row.get(0),
-    )?;
-    let unfinished: bool = legacy_table && db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM goal_fenced_mutation_calls c JOIN goals g ON g.id = c.goal_id
-            WHERE g.workspace_id = ?1 AND c.completed_at IS NULL)",
-        [workspace],
-        |row| row.get(0),
-    )?;
-    if unfinished {
-        return Err(conflict(
-            "A migrated workspace writer still requires verified reconciliation",
-        ));
+    ).optional()?;
+    if schema.is_some_and(|sql| !sql.contains("'workspace_busy_noop'")) {
+        db.execute_batch(
+            "ALTER TABLE goal_scheduled_continuation_runs RENAME TO legacy_scheduled_runs;",
+        )?;
+        db.execute_batch(include_str!("scheduled/schema.sql"))?;
+        db.execute_batch(
+            "INSERT INTO goal_scheduled_continuation_runs
+                (id,continuation_id,run_key,native_task_id,observed_at,outcome,lease_generation,detail,created_at,updated_at)
+             SELECT id,continuation_id,run_key,native_task_id,observed_at,outcome,lease_generation,detail,created_at,updated_at
+             FROM legacy_scheduled_runs;
+             DROP TABLE legacy_scheduled_runs;
+             CREATE INDEX IF NOT EXISTS idx_goal_scheduled_continuation_runs_continuation
+               ON goal_scheduled_continuation_runs(continuation_id, observed_at DESC);"
+        )?;
     }
     Ok(())
 }

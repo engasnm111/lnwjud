@@ -140,51 +140,19 @@ impl Gateway {
             .origin
             .set(origin.clone())
             .map_err(|_| RuntimeError::Conflict("Gateway origin is already fixed".to_owned()))?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|_| RuntimeError::Unavailable)?;
-        let response = client
-            .get(format!("{origin}/.well-known/oauth-authorization-server"))
-            .header("ngrok-skip-browser-warning", "1")
-            .send()
-            .await
-            .map_err(|_| RuntimeError::Unavailable)?;
-        if !response.status().is_success()
-            || response
-                .headers()
-                .get(PROOF_HEADER)
-                .and_then(|v| v.to_str().ok())
-                != Some(self.state.proof.as_str())
-        {
-            return Err(RuntimeError::Denied(
-                "The configured public origin is not forwarding to this OAuth gateway".to_owned(),
-            ));
-        }
-        let response = client
-            .post(format!("{origin}/mcp"))
-            .header("ngrok-skip-browser-warning", "1")
-            .send()
-            .await
-            .map_err(|_| RuntimeError::Unavailable)?;
-        let expected = format!(
-            "Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\""
-        );
-        if response.status().as_u16() != 401
-            || response
-                .headers()
-                .get("www-authenticate")
-                .and_then(|v| v.to_str().ok())
-                != Some(expected.as_str())
-        {
-            return Err(RuntimeError::Denied(
-                "The public MCP endpoint did not enforce OAuth authorization".to_owned(),
-            ));
-        }
+        verify_public_route(&origin, &self.state.proof).await?;
         self.state.active.store(true, Ordering::Release);
         Ok(())
     }
+
+    pub(super) fn check_public_route(&self) -> Option<JoinHandle<Result<()>>> {
+        let origin = self.origin()?.to_owned();
+        let state = self.state.clone();
+        Some(tokio::spawn(async move {
+            verify_public_route(&origin, &state.proof).await
+        }))
+    }
+
     pub(super) fn running(&self) -> bool {
         self.state.active_origin().is_some()
             && !self.public.is_finished()
@@ -223,6 +191,51 @@ impl Gateway {
     pub(super) fn reset(&self) -> Result<()> {
         self.state.reset()
     }
+}
+
+async fn verify_public_route(origin: &str, proof: &str) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| RuntimeError::Unavailable)?;
+    let response = client
+        .get(format!("{origin}/.well-known/oauth-authorization-server"))
+        .header("ngrok-skip-browser-warning", "1")
+        .send()
+        .await
+        .map_err(|_| RuntimeError::Unavailable)?;
+    if !response.status().is_success()
+        || response
+            .headers()
+            .get(PROOF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            != Some(proof)
+    {
+        return Err(RuntimeError::Denied(
+            "The configured public origin is not forwarding to this OAuth gateway".to_owned(),
+        ));
+    }
+    let response = client
+        .post(format!("{origin}/mcp"))
+        .header("ngrok-skip-browser-warning", "1")
+        .send()
+        .await
+        .map_err(|_| RuntimeError::Unavailable)?;
+    let expected =
+        format!("Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\"");
+    if response.status().as_u16() != 401
+        || response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            != Some(expected.as_str())
+    {
+        return Err(RuntimeError::Denied(
+            "The public MCP endpoint did not enforce OAuth authorization".to_owned(),
+        ));
+    }
+    Ok(())
 }
 impl Drop for Gateway {
     fn drop(&mut self) {

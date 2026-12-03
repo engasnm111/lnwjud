@@ -154,6 +154,30 @@ fn stage_exists() -> RuntimeError {
     RuntimeError::Conflict("The destination already contains a profile database".to_owned())
 }
 
+// Historical records can describe real writes that still lack verified termination.
+pub(crate) fn verify_migrated_writes_settled(db: &Connection, workspace: &str) -> Result<()> {
+    if migrated_writes_pending(db, workspace)? {
+        return Err(RuntimeError::Conflict(
+            "A migrated workspace writer still requires verified reconciliation".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn migrated_writes_pending(db: &Connection, workspace: &str) -> Result<bool> {
+    let legacy_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'goal_fenced_mutation_calls')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(legacy_table && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_fenced_mutation_calls c JOIN goals g ON g.id = c.goal_id
+            WHERE g.workspace_id = ?1 AND c.completed_at IS NULL)",
+        [workspace],
+        |row| row.get(0),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,7 +4,6 @@ import {
   err,
   ok,
   type CommandSpec,
-  type GoalLeaseProof,
   type InvocationAuthorization,
   type InvocationAuthorizationMode,
   type InvocationAuthorizationSource,
@@ -87,7 +86,6 @@ import { workspaceWriterLeaseProofSchema } from './tools/schemas.js';
 import type { WorkspaceWriterLeaseProof } from '@lnwjud/capabilities';
 import {
   engineeringTaskBindingSchema,
-  goalLeaseProofSchema,
   type CheckedInvocationEnvelope,
   type EngineeringTaskBinding,
   type RegistryPermissionPreview,
@@ -433,7 +431,6 @@ export class ToolRegistry {
       max_output_bytes: request.dispatch.maxOutputBytes,
       include_stdout: request.dispatch.includeStdout,
       include_stderr: request.dispatch.includeStderr,
-      goalLease: request.goalLease,
       ...(request.userConfirmed === undefined ? {} : { userConfirmed: request.userConfirmed }),
     }, traceContext, parentSignal, { automationDispatch: request.context });
   }
@@ -462,7 +459,7 @@ export class ToolRegistry {
     const authorizationMode: AuthorizationMode = fullBypass ? 'full_bypass' : 'standard';
     const activityWorkspaceId = await this.resolveActivityWorkspaceId(name, input);
     const workspaceActivityInput = withActivityWorkspaceId(
-      stripEngineeringTaskEnvelope(stripGoalLeaseEnvelope(stripWorkspaceWriterLeaseEnvelope(input))),
+      stripEngineeringTaskEnvelope(stripWorkspaceWriterLeaseEnvelope(input)),
       activityWorkspaceId,
     );
     const activityInput = this.withRememberedActivityTarget(name, workspaceActivityInput);
@@ -473,7 +470,6 @@ export class ToolRegistry {
       authorizationMode,
     );
     const started = Date.now();
-    let fencedMutationEnd: (() => Promise<void>) | undefined;
     let workspaceWriterLeaseEnd: (() => Promise<void>) | undefined;
     try {
       if (invocationGuardMessage !== null) {
@@ -493,16 +489,10 @@ export class ToolRegistry {
         await this.activity.end(callId, parsed.error.code, Date.now() - started, parsed.error.message);
         return response;
       }
-      const goalLease = readGoalLeaseProof(parsed.value);
       const writerLease = readWorkspaceWriterLeaseProof(parsed.value);
       const engineeringTask = readEngineeringTaskBinding(parsed.value);
-      const parsedInput = stripEngineeringTaskEnvelope(stripGoalLeaseEnvelope(stripWorkspaceWriterLeaseEnvelope(parsed.value)));
-      const goalBound = bindInvocationToGoal(tool.name, parsedInput, goalLease);
-      if (!goalBound.ok) {
-        await this.activity.end(callId, goalBound.error.code, Date.now() - started, goalBound.error.message);
-        return mapError(goalBound.error);
-      }
-      const assessed = await this.assessInvocationPolicy(tool, goalBound.value, profile, fullBypass);
+      const parsedInput = stripEngineeringTaskEnvelope(stripWorkspaceWriterLeaseEnvelope(parsed.value));
+      const assessed = await this.assessInvocationPolicy(tool, parsedInput, profile, fullBypass);
       if (!assessed.ok) {
         await this.activity.end(callId, assessed.error.code, Date.now() - started, assessed.error.message);
         return mapError(assessed.error);
@@ -523,36 +513,12 @@ export class ToolRegistry {
           tool.name,
           activeRoutedInput,
           engineeringTask,
-          goalLease,
           fullBypass,
         );
         if (!admission.ok) {
           const response = mapError(admission.error);
           await this.activity.end(callId, admission.error.code, Date.now() - started, admission.error.message);
           return response;
-        }
-      }
-      let mutationFenceProof: GoalLeaseProof | undefined;
-      if (
-        mutationDecision.kind !== 'read'
-        && mutationFenceWorkspaceId !== undefined
-        && SCHEDULED_CONTINUATION_FENCED_TOOLS.has(tool.name)
-        && this.services.goalMutationFence !== undefined
-      ) {
-        const fence = await this.services.goalMutationFence.inspectWorkspaceFence(this.actor, mutationFenceWorkspaceId);
-        if (!fence.ok) {
-          const response = mapError(fence.error);
-          await this.activity.end(callId, fence.error.code, Date.now() - started, fence.error.message);
-          return response;
-        }
-        if (fence.value !== null) {
-          if (goalLease === undefined || goalLease.goalId !== fence.value.goalId || goalLease.leaseGeneration !== fence.value.leaseGeneration) {
-            const message = 'This rolling scheduled goal requires the current goalLease proof before workspace mutation';
-            const response = mapError(appError('CONFLICT', message, true));
-            await this.activity.end(callId, 'CONFLICT', Date.now() - started, message);
-            return response;
-          }
-          mutationFenceProof = goalLease;
         }
       }
       const chatConfirmationRequired = permissionDecision !== 'DENY'
@@ -592,17 +558,19 @@ export class ToolRegistry {
           }
         }
       }
+      const associatedGoalId = engineeringGuardedMutation && mutationFenceWorkspaceId !== undefined
+        && this.services.goals !== undefined && this.services.engineeringPreparation !== undefined
+        && engineeringTask !== undefined && 'goalId' in engineeringTask
+        ? engineeringTask.goalId
+        : undefined;
+      if (associatedGoalId !== undefined) this.activity.bindVerifiedGoal(callId, associatedGoalId);
       const ponytailInvocation = codingMutation
-        ? await this.resolvePonytailInvocation(mutationFenceWorkspaceId ?? activeWorkspaceScope?.workspaceId, goalLease?.goalId)
+        ? await this.resolvePonytailInvocation(mutationFenceWorkspaceId ?? activeWorkspaceScope?.workspaceId, associatedGoalId)
         : undefined;
       if (ponytailInvocation !== undefined && ponytailInvocation.policy.mode !== 'off') {
         const activation = this.ponytailActivation.state(ponytailInvocation.context, ponytailInvocation.policy);
         if (!activation.primarySkillLoaded && !activation.sessionSuppressed) {
-          const goalScopedLoadWithoutLease = goalLease === undefined
-            && this.ponytailActivation.hasGoalScopedPrimaryLoad(this.actor.clientId, ponytailInvocation.context.workspaceId);
-          const message = goalScopedLoadWithoutLease
-            ? `Ponytail ${ponytailInvocation.policy.mode.toUpperCase()} was loaded for a goal, but this code mutation has no goalLease. Supply the active goalLease (goalId, leaseToken, leaseGeneration) with this mutation to use that goal-scoped skill_load, or call skill_load with skillId=${BUNDLED_PONYTAIL_SKILL_ID} and workspaceId only for an unbound edit. Goal-scoped activation cannot authorize an unbound mutation.`
-            : `Ponytail ${ponytailInvocation.policy.mode.toUpperCase()} is active. Call skill_load with skillId=${BUNDLED_PONYTAIL_SKILL_ID} and workspaceId for an unbound mutation, or load the same goalId and supply goalLease on each goal-bound mutation.`;
+          const message = `Ponytail is active for this workspace. Load ${BUNDLED_PONYTAIL_SKILL_ID} for the current workspace before editing.`;
           const response = mapError(appError('CONFLICT', message, true));
           await this.activity.end(callId, 'CONFLICT', Date.now() - started, message);
           return response;
@@ -649,47 +617,6 @@ export class ToolRegistry {
           return response;
         }
       }
-      if (
-        mutationFenceProof !== undefined
-        && mutationFenceWorkspaceId !== undefined
-        && this.services.goalMutationFence !== undefined
-      ) {
-        const admitted = await this.services.goalMutationFence.begin(
-          this.actor,
-          mutationFenceWorkspaceId,
-          callId,
-          mutationFenceProof,
-        );
-        if (!admitted.ok) {
-          const response = mapError(admitted.error);
-          await this.activity.end(callId, admitted.error.code, Date.now() - started, admitted.error.message);
-          return response;
-        }
-        fencedMutationEnd = startGoalMutationFenceHeartbeat(
-          this.services.goalMutationFence,
-          callId,
-          admitted.value.leaseGeneration,
-        );
-      }
-      if (goalLease !== undefined) {
-        // An admitted Goal mutation fence has already verified this exact proof and
-        // workspace; do not require a second validator from hosts that expose only
-        // the fenced mutation contract. Without a fence, validate independently.
-        if (fencedMutationEnd === undefined) {
-          const validated = this.services.goals?.validateGoalLease
-            ? await this.services.goals.validateGoalLease(this.actor, { goalId: goalLease.goalId, leaseToken: goalLease.leaseToken })
-            : err(appError('CONFLICT', 'Goal lease validation service is unavailable'));
-          if (!validated.ok || (mutationFenceWorkspaceId !== undefined && validated.value.workspaceId !== mutationFenceWorkspaceId)
-            || validated.value.leaseGeneration !== goalLease.leaseGeneration) {
-            const message = validated.ok ? 'Goal lease workspace or generation mismatch' : validated.error.message;
-            const response = mapError(appError('CONFLICT', message, true));
-            await this.activity.end(callId, 'CONFLICT', Date.now() - started, message);
-            return response;
-          }
-        }
-        this.services.goalRequestCancellation?.admitRecoveredGeneration?.(goalLease.goalId, goalLease.leaseGeneration);
-        this.activity.bindVerifiedGoal(callId, goalLease.goalId);
-      }
       if (mutationDecision.kind !== 'read'
         && mutationFenceWorkspaceId !== undefined
         && !WORKSPACE_WRITER_LEASE_CONTROL_TOOLS.has(tool.name)
@@ -732,11 +659,9 @@ export class ToolRegistry {
           : approvalExecutionInput,
         invocationAuthorization,
         parentSignal,
-        goalLease === undefined ? undefined : goalLease.goalId,
+        associatedGoalId,
         callId,
-        goalLease?.leaseGeneration,
         { ...internal, checkedInvocation: {
-          ...(goalLease === undefined ? {} : { goalLease }),
           ...(engineeringTask === undefined ? {} : { engineeringTask }),
         } },
       );
@@ -753,28 +678,21 @@ export class ToolRegistry {
       const resultMessage = readErrorMessage(response);
       const resultDetail = describeStructuredResultDetail(response.structuredContent ?? response.content);
       if (execution.deferredSettlement !== undefined) {
-        const endFence = fencedMutationEnd;
         const endWriterLease = workspaceWriterLeaseEnd;
-        fencedMutationEnd = undefined;
         workspaceWriterLeaseEnd = undefined;
         void execution.deferredSettlement.then(async () => {
           await endWriterLease?.();
-          await endFence?.();
           await this.activity.end(callId, resultCode, Date.now() - started, resultMessage, resultDetail, observedMutationReceipt(name, response));
         });
       } else {
         await workspaceWriterLeaseEnd?.();
         workspaceWriterLeaseEnd = undefined;
-        await fencedMutationEnd?.();
-        fencedMutationEnd = undefined;
         await this.activity.end(callId, resultCode, Date.now() - started, resultMessage, resultDetail, observedMutationReceipt(name, response));
       }
       return response;
     } catch (error: unknown) {
       await workspaceWriterLeaseEnd?.().catch(() => undefined);
       workspaceWriterLeaseEnd = undefined;
-      await fencedMutationEnd?.().catch(() => undefined);
-      fencedMutationEnd = undefined;
       let sanitizedDiagnostic: unknown;
       const response = mapError(sanitizeException(error, (event) => {
         sanitizedDiagnostic = event;
@@ -790,7 +708,6 @@ export class ToolRegistry {
       return response;
     } finally {
       await workspaceWriterLeaseEnd?.().catch(() => undefined);
-      await fencedMutationEnd?.().catch(() => undefined);
     }
   }
 
@@ -806,17 +723,14 @@ export class ToolRegistry {
     if (modeProvider === undefined) return undefined;
     let resolvedWorkspaceId = workspaceId;
     let goalMode = parsePonytailModeOverride(undefined);
-    if (goalId !== undefined && this.services.goals !== undefined) {
+    if (goalId !== undefined) {
       try {
-        const goal = await this.services.goals.getGoal(this.actor, { goalId });
-        if (goal.ok) {
-          goalMode = parsePonytailModeOverride(goal.value.ponytailMode);
-          if (resolvedWorkspaceId === undefined && typeof goal.value.workspaceId === 'string' && goal.value.workspaceId.length > 0) {
-            resolvedWorkspaceId = goal.value.workspaceId;
-          }
-        }
+        const goal = await this.services.goals?.getGoal(this.actor, { goalId });
+        if (!goal?.ok || (resolvedWorkspaceId !== undefined && resolvedWorkspaceId !== goal.value.workspaceId)) return undefined;
+        goalMode = parsePonytailModeOverride(goal.value.ponytailMode);
+        resolvedWorkspaceId = goal.value.workspaceId;
       } catch {
-        goalMode = parsePonytailModeOverride(undefined);
+        return undefined;
       }
     }
     if (resolvedWorkspaceId === undefined) {
@@ -1010,7 +924,6 @@ export class ToolRegistry {
       bypassApplicationAuthorization: policy.fullBypass,
       invocationGuard: policy.invocationGuardMessage === null ? 'ready' : 'blocked',
       operatingSystemAndRemotePolicyRemain: true,
-      goalLeaseFenceRemains: true,
     };
   }
 
@@ -1018,7 +931,6 @@ export class ToolRegistry {
     if (envelope === undefined || !isRecord(input)) return input;
     return {
       ...input,
-      ...(envelope.goalLease !== undefined && SCHEDULED_CONTINUATION_FENCED_TOOLS.has(name) ? { goalLease: envelope.goalLease } : {}),
       ...(envelope.engineeringTask !== undefined && ENGINEERING_GUARDED_MUTATION_TOOLS.has(name) ? { engineeringTask: envelope.engineeringTask } : {}),
     };
   }
@@ -1104,7 +1016,7 @@ export class ToolRegistry {
     const { invocationGuardMessage, profile, fullBypass } = this.currentPolicy();
     const base = {
       tool: name, profile: profile.name, authorizationMode: fullBypass ? 'full_bypass' : 'standard',
-      hostApprovalRequired: false, goalLeaseRequired: false, sideEffectsStarted: false, advisory: true,
+      hostApprovalRequired: false, sideEffectsStarted: false, advisory: true,
     } satisfies Omit<RegistryPermissionPreview, 'decision' | 'reason'>;
     const denied = (reason: string): RegistryPermissionPreview => ({ ...base, decision: 'deny', reason });
     if (invocationGuardMessage !== null) return denied(invocationGuardMessage);
@@ -1112,53 +1024,30 @@ export class ToolRegistry {
     if (tool === undefined || !this.isEffectivelyExposed(name)) return denied('Unknown or disabled MCP tool');
     const parsed = tool.parse(input);
     if (!parsed.ok) return denied(parsed.error.message);
-    const goalLease = readGoalLeaseProof(parsed.value);
     const engineeringTask = readEngineeringTaskBinding(parsed.value);
-    const parsedInput = stripEngineeringTaskEnvelope(stripGoalLeaseEnvelope(parsed.value));
-    const goalBound = bindInvocationToGoal(name, parsedInput, goalLease);
-    if (!goalBound.ok) return denied(goalBound.error.message);
+    const parsedInput = stripEngineeringTaskEnvelope(parsed.value);
     try {
-      const assessed = await this.assessInvocationPolicy(tool, goalBound.value, profile, fullBypass);
+      const assessed = await this.assessInvocationPolicy(tool, parsedInput, profile, fullBypass);
       if (!assessed.ok) return denied(assessed.error.message);
       const assessment = assessed.value;
       const resultBase = { ...base, mutationKind: assessment.mutationDecision.kind, hostApprovalRequired: assessment.hostApprovalRequired };
       const mutationWorkspaceId = assessment.mutationWorkspaceId ?? assessment.activeWorkspaceScope?.workspaceId
         ?? await this.resolveActivityWorkspaceId(name, parsedInput);
-      let goalLeaseRequired = false;
-      if (assessment.mutationDecision.kind !== 'read' && mutationWorkspaceId !== undefined
-        && SCHEDULED_CONTINUATION_FENCED_TOOLS.has(name) && this.services.goalMutationFence !== undefined) {
-        const fence = await this.services.goalMutationFence.inspectWorkspaceFence(this.actor, mutationWorkspaceId);
-        if (!fence.ok) return { ...resultBase, decision: 'deny', reason: fence.error.message };
-        goalLeaseRequired = fence.value !== null;
-        if (fence.value !== null && (goalLease === undefined || fence.value.goalId !== goalLease.goalId || fence.value.leaseGeneration !== goalLease.leaseGeneration)) {
-          return { ...resultBase, goalLeaseRequired, decision: 'deny', reason: 'This rolling scheduled goal requires the current goalLease proof before workspace mutation' };
-        }
-      }
-      if (assessment.permissionDecision === 'DENY') return { ...resultBase, goalLeaseRequired, decision: 'deny', reason: 'Denied by the active permission profile' };
-      if (goalLease !== undefined && assessment.mutationDecision.kind !== 'read') {
-        if (this.services.goals?.validateGoalLease === undefined) {
-          return { ...resultBase, goalLeaseRequired, decision: 'unknown', reason: 'Lease token validation is available only at mutation dispatch' };
-        }
-        const lease = await this.services.goals.validateGoalLease(this.actor, { goalId: goalLease.goalId, leaseToken: goalLease.leaseToken });
-        if (!lease.ok || (mutationWorkspaceId !== undefined && lease.value.workspaceId !== mutationWorkspaceId)
-          || lease.value.leaseGeneration !== goalLease.leaseGeneration) {
-          return { ...resultBase, goalLeaseRequired, decision: 'deny', reason: lease.ok ? 'Goal lease workspace or generation mismatch' : lease.error.message };
-        }
-      }
+      if (assessment.permissionDecision === 'DENY') return { ...resultBase, decision: 'deny', reason: 'Denied by the active permission profile' };
       if (assessment.mutationDecision.kind !== 'read' && mutationWorkspaceId !== undefined
         && ENGINEERING_GUARDED_MUTATION_TOOLS.has(name) && !isInformationalCommandInvocation(name, assessment.activeRoutedInput)) {
         const admission = await resolveEngineeringAdmission(this.services, this.actor, mutationWorkspaceId, name,
-          assessment.activeRoutedInput, engineeringTask, goalLease, fullBypass);
-        if (!admission.ok) return { ...resultBase, goalLeaseRequired, decision: 'deny', reason: admission.error.message };
+          assessment.activeRoutedInput, engineeringTask, fullBypass);
+        if (!admission.ok) return { ...resultBase, decision: 'deny', reason: admission.error.message };
       }
       const scoped = fullBypass ? { ok: true } : bindCommandExecutionToActiveWorkspace(name, assessment.activeRoutedInput, assessment.activeWorkspaceScope);
-      if (!scoped.ok) return { ...resultBase, goalLeaseRequired, decision: 'deny', reason: 'message' in scoped ? scoped.message : 'Invalid command scope' };
+      if (!scoped.ok) return { ...resultBase, decision: 'deny', reason: 'message' in scoped ? scoped.message : 'Invalid command scope' };
       if (!assessment.policyAllowsScopedDestructive && assessment.hostApprovalRequired && this.hostMutationApprovalProvider === undefined) {
-        return { ...resultBase, goalLeaseRequired, decision: 'deny', reason: 'Host exact-action approval is unavailable for this mutation' };
+        return { ...resultBase, decision: 'deny', reason: 'Host exact-action approval is unavailable for this mutation' };
       }
       const needsApproval = !assessment.policyAllowsScopedDestructive
         && (assessment.permissionDecision === 'ASK' || assessment.hostApprovalRequired);
-      return { ...resultBase, goalLeaseRequired, decision: needsApproval ? 'ask' : 'allow', reason: assessment.mutationDecision.reason };
+      return { ...resultBase, decision: needsApproval ? 'ask' : 'allow', reason: assessment.mutationDecision.reason };
     } catch {
       return { ...base, decision: 'unknown', reason: 'The host could not observe all required admission policy' };
     }
@@ -1197,13 +1086,12 @@ export class ToolRegistry {
     parentSignal?: AbortSignal,
     goalId?: string,
     callId?: string,
-    leaseGeneration?: number,
     internal?: McpInternalInvocationContext,
   ): Promise<BudgetedToolExecution> {
     const controller = new AbortController();
     const registration = goalId === undefined || callId === undefined || this.services.goalRequestCancellation === undefined
       ? undefined
-      : this.services.goalRequestCancellation.register(goalId, callId, controller, leaseGeneration);
+      : this.services.goalRequestCancellation.register(goalId, callId, controller);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
     let deadlineExceeded = false;
@@ -1447,10 +1335,9 @@ const ENGINEERING_LIGHTWEIGHT_MUTATION_TOOLS = new Set([
   'write_file', 'apply_patch', 'edit_file', 'move_file', 'copy_file',
 ]);
 const approvalEnvelopeSchema = z.boolean();
-const GOAL_MUTATION_HEARTBEAT_MS = 10_000;
 
 function withToolEnvelopes(tool: McpToolDefinition): McpToolDefinition {
-  return withApprovalEnvelope(withEngineeringTaskEnvelope(withGoalLeaseEnvelope(withWorkspaceWriterLeaseEnvelope(tool))));
+  return withApprovalEnvelope(withEngineeringTaskEnvelope(withWorkspaceWriterLeaseEnvelope(tool)));
 }
 
 function withApprovalEnvelope(tool: McpToolDefinition): McpToolDefinition {
@@ -1551,60 +1438,6 @@ function readWorkspaceWriterLeaseProof(input: unknown): WorkspaceWriterLeaseProo
   return proof.success ? proof.data : undefined;
 }
 
-function withGoalLeaseEnvelope(tool: McpToolDefinition): McpToolDefinition {
-  if (['engineering_build_artifact', 'engineering_complete_build', 'engineering_upload_worker'].includes(tool.name)) return tool;
-  if (!SCHEDULED_CONTINUATION_FENCED_TOOLS.has(tool.name)) return tool;
-  const extendObjectSchema = (schema: z.ZodObject): z.ZodObject =>
-    schema.safeExtend({ goalLease: goalLeaseProofSchema.optional() });
-  const inputSchema = tool.inputSchema instanceof z.ZodObject
-    ? extendObjectSchema(tool.inputSchema)
-    : tool.inputSchema instanceof z.ZodUnion
-      ? z.union(tool.inputSchema.options.map((option) => {
-        if (!(option instanceof z.ZodObject)) {
-          throw new Error(`Fenced tool ${tool.name} union input branches must use object schemas`);
-        }
-        return extendObjectSchema(option);
-      }) as [z.ZodObject, z.ZodObject, ...z.ZodObject[]])
-      : undefined;
-  if (inputSchema === undefined) throw new Error(`Fenced tool ${tool.name} must use an object or object-union input schema`);
-  return {
-    ...tool,
-    inputSchema,
-    parse(input: unknown): ReturnType<McpToolDefinition['parse']> {
-      const rawGoalLease = isRecord(input) ? input.goalLease : undefined;
-      const parsedGoalLease = rawGoalLease === undefined ? undefined : goalLeaseProofSchema.safeParse(rawGoalLease);
-      if (parsedGoalLease !== undefined && !parsedGoalLease.success) {
-        return err(appError('INVALID_INPUT', 'goalLease is invalid'));
-      }
-      const parsed = tool.parse(stripGoalLeaseEnvelope(input));
-      if (!parsed.ok || parsedGoalLease === undefined) return parsed;
-      if (!isRecord(parsed.value)) return err(appError('INVALID_INPUT', 'Fenced tool input must be an object'));
-      return ok({ ...parsed.value, goalLease: parsedGoalLease.data });
-    },
-  };
-}
-
-function readGoalLeaseProof(input: unknown): GoalLeaseProof | undefined {
-  if (!isRecord(input) || input.goalLease === undefined) return undefined;
-  const parsed = goalLeaseProofSchema.safeParse(input.goalLease);
-  return parsed.success ? parsed.data : undefined;
-}
-
-function bindInvocationToGoal(name: string, input: unknown, goalLease: GoalLeaseProof | undefined): Result<unknown> {
-  if (goalLease === undefined) return ok(input);
-  if (AUTOMATION_MUTATION_TOOL_NAMES.has(name)
-    && (!isRecord(input) || input.goalId !== goalLease.goalId || input.leaseToken !== goalLease.leaseToken)) {
-    return err(appError('CONFLICT', `${name} goalId and leaseToken must match goalLease`, true));
-  }
-  if (name === 'task_create' && isRecord(input)) {
-    if (input.goalId !== undefined && input.goalId !== goalLease.goalId) {
-      return err(appError('CONFLICT', 'task_create goalId must match goalLease.goalId', true));
-    }
-    return ok(input.goalId === undefined ? { ...input, goalId: goalLease.goalId } : input);
-  }
-  return ok(input);
-}
-
 function readEngineeringTaskBinding(input: unknown): EngineeringTaskBinding | undefined {
   if (!isRecord(input) || input.engineeringTask === undefined) return undefined;
   const parsed = engineeringTaskBindingSchema.safeParse(input.engineeringTask);
@@ -1621,11 +1454,6 @@ function stripWorkspaceWriterLeaseEnvelope(input: unknown): unknown {
   return Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'writerLease'));
 }
 
-function stripGoalLeaseEnvelope(input: unknown): unknown {
-  if (!isRecord(input) || !Object.prototype.hasOwnProperty.call(input, 'goalLease')) return input;
-  return Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'goalLease'));
-}
-
 function stripUserConfirmationEnvelope(input: unknown): unknown {
   if (!isRecord(input) || !Object.prototype.hasOwnProperty.call(input, 'userConfirmed')) return input;
   return Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'userConfirmed'));
@@ -1638,8 +1466,7 @@ async function resolveEngineeringAdmission(
   toolName: string,
   toolInput: unknown,
   engineeringTask: EngineeringTaskBinding | undefined,
-  goalLease: GoalLeaseProof | undefined,
-  fullBypass = false,
+  fullBypass: boolean,
 ): Promise<Result<void>> {
   if (services.engineeringPreparation === undefined || services.goals === undefined) return ok(undefined);
   if (fullBypass && engineeringTask === undefined) return ok(undefined);
@@ -1676,22 +1503,9 @@ async function resolveEngineeringAdmission(
       && (preparedTask.value.workflow.primaryTaskKind === 'docs' || preparedTask.value.workflow.primaryTaskKind === 'maintenance');
     const lightweightRoute = ENGINEERING_LIGHTWEIGHT_MUTATION_TOOLS.has(toolName) && !isCodingMutation(toolName, toolInput);
     if (!lightweight || !lightweightRoute) {
-      return err(appError('ENGINEERING_PREFLIGHT_REQUIRED', 'This Engineering task or mutation target requires a durable Engineering task. Call engineering_start_task and retry with its durable engineeringTask binding.', true));
+      return err(appError('ENGINEERING_PREFLIGHT_REQUIRED', 'This Engineering task or mutation target needs a durable Engineering task binding. Call engineering_start_task and retry with its engineeringTask binding.', true));
     }
     return ok(undefined);
-  }
-  if (engineeringTask === undefined && goalLease !== undefined) {
-    const validated = await services.goals.validateGoalLease(actor, { goalId: goalLease.goalId, leaseToken: goalLease.leaseToken });
-    if (validated.ok && validated.value.engineering !== undefined) {
-      engineeringTask = {
-        goalId: validated.value.goalId,
-        policyDigest: validated.value.engineering.policyDigest,
-        goalRevision: validated.value.revision,
-        userIntentRevision: validated.value.userIntentRevision,
-        ...(validated.value.engineering.scopedPath === undefined ? {} : { scopedPath: validated.value.engineering.scopedPath }),
-        ...(actor.sessionId === undefined ? {} : { sessionId: actor.sessionId }),
-      };
-    }
   }
   if (engineeringTask === undefined) {
     const prepared = await services.engineeringPreparation.prepare(workspaceId, `Modify software code through ${toolName}`);
@@ -1699,24 +1513,18 @@ async function resolveEngineeringAdmission(
     if (!prepared.value.policy.enabled) return ok(undefined);
     return err(appError(
       'ENGINEERING_PREFLIGHT_REQUIRED',
-      'Engineering Harness is active for this coding workspace. Call engineering_prepare_task first; lightweight work may use its prepared binding, while substantive work must call engineering_start_task.',
+      'Prepare the software task using engineering_prepare_task before proceeding in this workspace.',
       true,
     ));
   }
   if (!('goalId' in engineeringTask)) {
     return err(appError('ENGINEERING_PREFLIGHT_REQUIRED', 'This prepared task cannot be used as a durable Engineering task binding. Call engineering_start_task.', true));
   }
-  if (goalLease === undefined || goalLease.goalId !== engineeringTask.goalId) {
-    return err(appError('ENGINEERING_PREFLIGHT_REQUIRED', 'A durable Engineering mutation requires the current goalLease returned by engineering_start_task.', true));
-  }
-  const validated = await services.goals.validateGoalLease(actor, { goalId: engineeringTask.goalId, leaseToken: goalLease.leaseToken });
+  const validated = await services.goals.getGoal(actor, { goalId: engineeringTask.goalId });
   if (!validated.ok) return err(validated.error);
   const selected = validated.value;
   if (selected.workspaceId !== workspaceId || selected.status !== 'active') {
     return err(appError('ENGINEERING_PREFLIGHT_REQUIRED', 'The supplied Engineering task does not match an active goal in this workspace.', true));
-  }
-  if (selected.leaseGeneration !== goalLease.leaseGeneration) {
-    return err(appError('ENGINEERING_PREFLIGHT_REQUIRED', 'The supplied Engineering goalLease generation is stale. Reacquire the goal before mutation.', true));
   }
   if (selected.engineering === undefined) {
     return err(appError('ENGINEERING_PREFLIGHT_REQUIRED', 'The selected goal is not an Engineering Harness task.', true));
@@ -1739,11 +1547,6 @@ async function resolveEngineeringAdmission(
   const prepared = await services.engineeringPreparation.prepare(workspaceId, selected.objective, selected.engineering.scopedPath);
   if (!prepared.ok) return err(prepared.error);
   if (!prepared.value.policy.enabled) {
-    // A repository engineering.mode=off applies to new preparation only. An
-    // already-active durable Engineering task keeps its stored policy/gates
-    // until it reaches a terminal state. User-controlled opt-out disables the
-    // Harness admission layer immediately; rolling goalLease fencing remains
-    // independently authoritative later in the registry pipeline.
     return ok(undefined);
   }
   if (selected.engineering.policyDigest !== prepared.value.policy.policyDigest) {
@@ -1800,29 +1603,6 @@ function startWorkspaceWriterLeaseHeartbeat(
     closed = true;
     clearInterval(timer);
     await service.end(workspaceId, callId, generation);
-  };
-}
-
-function startGoalMutationFenceHeartbeat(
-  service: NonNullable<McpApplicationServices['goalMutationFence']>,
-  callId: string,
-  leaseGeneration: number,
-): () => Promise<void> {
-  let closed = false;
-  let heartbeatInFlight = false;
-  const timer = setInterval(() => {
-    if (closed || heartbeatInFlight) return;
-    heartbeatInFlight = true;
-    void service.heartbeat(callId, leaseGeneration)
-      .catch(() => undefined)
-      .finally(() => { heartbeatInFlight = false; });
-  }, GOAL_MUTATION_HEARTBEAT_MS);
-  timer.unref?.();
-  return async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    clearInterval(timer);
-    await service.end(callId);
   };
 }
 

@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{Result, RuntimeError, activity::ActivityTracker};
 
 pub(crate) const APPLICATION_ID: i64 = 0x4c4e_574a;
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 pub(crate) const DATABASE_NAME: &str = "lnwjud.sqlite";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -337,7 +337,7 @@ fn initialize(connection: &mut Connection) -> Result<()> {
         crate::goals::prepare_schema(&transaction)?;
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    } else if application_id == APPLICATION_ID && version == 1 {
+    } else if application_id == APPLICATION_ID && matches!(version, 1 | 2) {
         crate::goals::prepare_schema(&transaction)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else if application_id != APPLICATION_ID || version != SCHEMA_VERSION {

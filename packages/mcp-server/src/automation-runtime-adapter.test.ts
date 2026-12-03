@@ -13,7 +13,7 @@ import { nativeFixture } from '../../process/test/native-fixture.js';
 
 const roots: string[] = [];
 const actor: FileActor = { clientId: 'client-a', clientName: 'Client A', sessionId: 'session-a' };
-const goals = { validateGoalLease: async () => ok({ workspaceId: 'workspace-a', leaseGeneration: 1 }) } as unknown as NonNullable<McpApplicationServices['goals']>;
+const goals = {} as NonNullable<McpApplicationServices['goals']>;
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -52,7 +52,6 @@ function dispatchRequest(
     dispatch,
     role: 'blocking_job',
     cancelWithGoal: true,
-    goalLease: { goalId: 'goal-a', leaseToken: 'lease-token-a', leaseGeneration: 1 },
     userConfirmed: true,
   };
 }

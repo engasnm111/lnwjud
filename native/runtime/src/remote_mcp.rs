@@ -51,9 +51,17 @@ struct Inner {
     ngrok: Option<Child>,
     retry_after: Option<Instant>,
     retry_attempts: u32,
+    public_route_check: Option<tokio::task::JoinHandle<Result<()>>>,
+    next_public_route_check: Option<Instant>,
+    public_route_failures: u8,
 }
 impl Inner {
     async fn close(&mut self) {
+        if let Some(check) = self.public_route_check.take() {
+            check.abort();
+        }
+        self.next_public_route_check = None;
+        self.public_route_failures = 0;
         if let Some(gateway) = self.gateway.take() {
             gateway.close().await;
         }
@@ -456,7 +464,11 @@ impl RemoteMcp {
                 origin.ok_or(RuntimeError::Unavailable)?
             };
             gateway.activate(public_origin).await?;
-            desired(store, true)?;
+            persist_ready_gateway(
+                store,
+                &transport,
+                gateway.origin().ok_or(RuntimeError::Unavailable)?,
+            )?;
             inner.ngrok = child;
             inner.gateway = Some(gateway);
             Ok(())
@@ -467,6 +479,7 @@ impl RemoteMcp {
                 inner.state = Some("running");
                 inner.retry_after = None;
                 inner.retry_attempts = 0;
+                inner.next_public_route_check = Some(Instant::now() + Duration::from_secs(60));
                 inner.message = Some(
                     if transport == "local" {
                         "Local MCP is available on the loopback listener only."
@@ -491,6 +504,42 @@ impl RemoteMcp {
         Ok(persisted(store)?.2)
     }
 
+    async fn poll_public_route(&self) {
+        let mut inner = self.inner.lock().await;
+        if inner.state != Some("running") || inner.gateway.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(check) = inner.public_route_check.take() {
+            if !check.is_finished() {
+                inner.public_route_check = Some(check);
+                return;
+            }
+            if matches!(check.await, Ok(Ok(()))) {
+                inner.public_route_failures = 0;
+                inner.next_public_route_check = Some(now + Duration::from_secs(60));
+            } else if inner.public_route_failures == 0 {
+                // Keep the existing connections on the first failure so a
+                // brief network interruption cannot force a provider restart.
+                inner.public_route_failures = 1;
+                inner.next_public_route_check = Some(now + Duration::from_secs(10));
+            } else {
+                inner.close().await;
+                inner.state = Some("error");
+                inner.message = Some(
+                    "The public MCP gateway is unreachable. Reconnecting automatically.".to_owned(),
+                );
+            }
+            return;
+        }
+        if inner
+            .next_public_route_check
+            .is_none_or(|deadline| now >= deadline)
+        {
+            inner.public_route_check = inner.gateway.as_ref().and_then(Gateway::check_public_route);
+        }
+    }
+
     // The profile owner invokes this periodically. Reserving the retry before
     // attempting it also backs off failures in the local MCP host startup.
     pub(crate) async fn reserve_reconnect(
@@ -501,6 +550,7 @@ impl RemoteMcp {
         if !self.auto_start_enabled(store)? {
             return Ok(false);
         }
+        self.poll_public_route().await;
         let status = self.status(store, local).await?;
         if !matches!(status["state"].as_str(), Some("error" | "stopped")) {
             return Ok(false);
@@ -600,6 +650,20 @@ fn persisted(store: &Store) -> Result<(String, Option<String>, bool, Option<u16>
 fn desired(store: &Store, value: bool) -> Result<()> {
     let connection = store.connection()?;
     write_setting(&connection, DESIRED, if value { "true" } else { "false" })?;
+    Ok(())
+}
+
+fn persist_ready_gateway(store: &Store, transport: &str, public_origin: &str) -> Result<()> {
+    let mut connection = store.connection()?;
+    let transaction = connection.transaction()?;
+    if transport == "ngrok" {
+        // Save the verified development domain even when the user did not
+        // enter one. Every restart must request the same public MCP URL.
+        write_setting(&transaction, NGROK_ORIGIN, public_origin)?;
+        write_setting(&transaction, ORIGIN, public_origin)?;
+    }
+    write_setting(&transaction, DESIRED, "true")?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -846,6 +910,132 @@ mod tests {
             "https://proxy.example.invalid"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_ngrok_origin_remains_selected_after_reopening_the_profile() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let learned = "https://account.ngrok.example";
+        {
+            let store = Store::open(profile.path())?;
+            let remote = RemoteMcp::default();
+            remote.set_transport(&store, None, "ngrok").await?;
+            assert!(remote.status(&store, None).await?["configuredPublicOrigin"].is_null());
+            persist_ready_gateway(&store, "ngrok", learned)?;
+        }
+        let store = Store::open(profile.path())?;
+        let remote = RemoteMcp::default();
+        let status = remote.status(&store, None).await?;
+        assert_eq!(status["configuredPublicOrigin"], learned);
+        assert_eq!(status["autoStartEnabled"], true);
+        assert!(remote.reserve_reconnect(&store, None).await?);
+        remote.set_origin(&store, None, "").await?;
+        assert!(remote.status(&store, None).await?["configuredPublicOrigin"].is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_route_outage_retries_without_disrupting_a_single_failed_probe() -> Result<()> {
+        use axum::{Router, extract::Request, http::StatusCode, response::IntoResponse};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let workspace = store.register_workspace(project.path())?;
+        let host = McpHost::new(
+            crate::files::WorkspaceFiles::open(workspace)?,
+            store.clone(),
+            "route-outage",
+        );
+        let gateway = Gateway::bind(profile.path(), host, 0).await?;
+        let local = gateway.local_url.clone();
+        let front = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let origin = format!("http://{}", front.local_addr()?);
+        let forwarding = Arc::new(AtomicBool::new(true));
+        let active = forwarding.clone();
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let route = Router::new().fallback(move |request: Request| {
+            let (client, local, active) = (client.clone(), local.clone(), active.clone());
+            async move {
+                if !active.load(Ordering::Acquire) {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                let reply = client
+                    .request(
+                        request.method().clone(),
+                        format!("{local}{}", request.uri().path()),
+                    )
+                    .send()
+                    .await;
+                let Ok(upstream) = reply else {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                };
+                let mut response = upstream.status().into_response();
+                for name in ["x-lnwj-gateway-proof", "www-authenticate"] {
+                    if let Some(value) = upstream.headers().get(name) {
+                        response.headers_mut().insert(name, value.clone());
+                    }
+                }
+                response
+            }
+        });
+        let relay = tokio::spawn(async move {
+            let _ = axum::serve(front, route).await;
+        });
+        let result: Result<()> = async {
+            gateway.activate(origin.clone()).await?;
+            let remote = RemoteMcp::default();
+            {
+                let mut inner = remote.inner.lock().await;
+                inner.state = Some("running");
+                inner.gateway = Some(gateway);
+            }
+            desired(&store, true)?;
+            forwarding.store(false, Ordering::Release);
+            let endpoint = Some("http://127.0.0.1:12345/mcp".to_owned());
+            for should_reconnect in [false, true] {
+                remote.inner.lock().await.next_public_route_check = Some(Instant::now());
+                assert!(!remote.reserve_reconnect(&store, endpoint.clone()).await?);
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    loop {
+                        if remote
+                            .inner
+                            .lock()
+                            .await
+                            .public_route_check
+                            .as_ref()
+                            .is_some_and(tokio::task::JoinHandle::is_finished)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .map_err(|_| RuntimeError::Unavailable)?;
+                assert_eq!(
+                    remote.reserve_reconnect(&store, endpoint.clone()).await?,
+                    should_reconnect
+                );
+                let state = remote.status(&store, endpoint.clone()).await?;
+                if should_reconnect {
+                    assert_eq!(state["state"], "error");
+                    assert!(state["publicMcpUrl"].is_null());
+                } else {
+                    assert_eq!(state["state"], "running");
+                    assert_eq!(state["publicMcpUrl"], format!("{origin}/mcp"));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        relay.abort();
+        let _ = relay.await;
+        result
     }
 
     #[tokio::test]

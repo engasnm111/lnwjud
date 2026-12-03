@@ -53,7 +53,6 @@ pub(crate) struct RestoreCheckpoint {
     pub checkpoint_id: String,
     #[schemars(length(min = 36, max = 36))]
     pub approval_id: Option<String>,
-    pub(crate) goal_lease: Option<crate::goals::GoalLeaseProof>,
     #[serde(default, rename = "userConfirmed")]
     _user_confirmed: bool,
 }

@@ -237,7 +237,6 @@ const ENGINEERING_PRIMITIVE_SCHEMAS: Readonly<Record<string, Record<string, unkn
       goalKey: { type: 'string', description: 'Durable goal key' },
       objective: { type: 'string', description: 'User objective or coding change description' },
       scopedPath: { type: 'string', description: 'Optional relative path to scope task' },
-      leaseSeconds: { type: 'integer', minimum: 30, maximum: 600, description: 'Lease duration in seconds' },
     },
     required: ['workspaceId', 'goalKey', 'objective'],
     additionalProperties: false,

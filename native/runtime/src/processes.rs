@@ -356,7 +356,7 @@ where
 
 fn workspace_root(store: &Store, workspace_id: &str) -> Result<PathBuf> {
     let connection = store.connection()?;
-    crate::goals::verify_file_mutation_lease(&connection, workspace_id, "desktop", None)?;
+    crate::migration::verify_migrated_writes_settled(&connection, workspace_id)?;
     if crate::jobs::active_in_workspace(&connection, workspace_id)? {
         return Err(RuntimeError::Conflict(
             "An engineering job is still active in this workspace".to_owned(),

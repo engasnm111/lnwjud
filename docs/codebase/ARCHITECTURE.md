@@ -4,9 +4,13 @@
 
 Tauri embeds the original React Agent Control Center. The typed desktop bridge sends requests to the Rust profile host. Desktop and direct STDIO share a local profile and broker. The host also controls local HTTP MCP, tunnel dependencies, and the relevant provider state. The release process tracks parity of the retained interfaces. [Native desktop](../../native/desktop) · [Rust runtime](../../native/runtime) · [Release process](../development/RELEASE_PROCESS.md)
 
+Durable Goals store plans, progress, tracked tasks, checkpoint history, resume context, and terminal evidence. Goal records are scoped to the workspace and authenticated owner. Updates use revision compare-and-swap. Scheduled Continuation records delivery for the exact existing native task and interval. It also carries instructions for verified cleanup of that task. File, Git, shell, and process tools enforce their own workspace permissions and protect actual running writers.
+
+Native profile schema 3 removes the retired Goal worker credential columns in a transaction. The migration preserves Goal, checkpoint, schedule, and run-history rows and leaves the source 5.x profile and its backup intact. A pending historical write still requires verified reconciliation before the workspace accepts a conflicting write.
+
 ## TypeScript architecture audit
 
-Audit date: 2026-09-19. The following sections describe the 5.x reference architecture.
+Original audit: 2026-09-19. These sections describe the retained TypeScript architecture.
 
 ## Architectural model
 
@@ -61,7 +65,7 @@ This is correct as a composition boundary, but the function has accumulated poli
 
 ## Durable goals
 
-Durable goal state is persisted in SQLite and guarded by lease/revision fences. `run_goal`, checkpoint/plan/acceptance tools and finish/cancel operations are public MCP projections over that state.
+Durable goal state is persisted in SQLite and updated through authenticated ownership and revision compare-and-swap. `run_goal`, checkpoint/plan/acceptance tools and finish/cancel operations are public MCP projections over that state.
 
 This audit added an automatic skill preflight to `run_goal`: the goal objective is the only generic orchestration seam that still has enough user intent to rank a relevant skill before later work begins. Low-level file/shell tools do not have the original user request and should not independently guess a skill.
 
@@ -79,11 +83,11 @@ External-trust skills are not auto-injected unless explicitly named by the user.
 Engineering Harness is an opt-in projection over existing lnwjud authorities rather than a second orchestration engine.
 
 - `EngineeringPreparationService` performs bounded project assessment and resolves effective global/workspace/project policy. Default-off work returns before expensive project assessment on the Desktop dashboard.
-- `engineering_start_task` creates/resumes the existing durable Goal and stores optional schema-versioned `EngineeringGoalMetadata` on the same goal row. There is no separate EngineeringRun database or competing lease model.
+- `engineering_start_task` creates/resumes the existing durable Goal and stores optional schema-versioned `EngineeringGoalMetadata` on the same goal row. The same Goal stores the task’s gate evidence and user intent.
 - Goal metadata records task kind, risk tier, delivery boundary, policy digest, gates and review findings. User steering advances `userIntentRevision`; only explicitly affected gates are marked `stale` and lose obsolete evidence.
 - `checkpoint_goal` remains the mutation seam for gate/review evidence. Host-observed command evidence must correspond to a passed command in the same reconstruction-grade checkpoint context; mechanical gates cannot be satisfied by user/model attestation alone.
 - `finish_goal(completed)` uses the existing repository completion gate and rejects unresolved required Engineering gates or blocking review findings.
-- `ToolRegistry` applies Engineering admission **after** normal routing/mutation classification and **in addition to** existing permission, Active Project, Recovery, Full Bypass, and rolling `goalLease` rules. The `engineeringTask` envelope binds goal ID, policy digest, goal revision, user-intent revision and (when present) MCP session, and is stripped before the target handler executes.
+- `ToolRegistry` applies Engineering admission **after** normal routing/mutation classification and **in addition to** the configured permission, Active Project, Recovery, and Full Bypass rules. The `engineeringTask` envelope binds goal ID, policy digest, goal revision, user-intent revision and (when present) MCP session, and is stripped before the target handler executes.
 - Mechanically guarded v5.7.0 routes are first-party development mutations: guarded file writes/patches/renames, Git, shell/WSL/process/project commands, verification, Codex/Agent Swarm, worktree/self-heal and durable task creation. External `mcp_call`, general Office/web/native-UI routes remain advisory for Engineering policy and keep their existing security controls.
 - Desktop status is read-only and uses the host workspace-goal projection so MCP-owned goals are visible without changing mutation ownership. Settings can preview project-profile content but never write it automatically.
 

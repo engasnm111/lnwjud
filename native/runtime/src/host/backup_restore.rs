@@ -76,14 +76,9 @@ pub(super) fn schedule(
         let mut database = open_database(staged.path(), false)?;
         verify_source(&database, &profile_id)?;
         let changed = database.transaction()?;
+        crate::goals::prepare_schema(&changed)?;
+        changed.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         changed.execute("DELETE FROM native_approvals", [])?;
-        changed.execute(
-            "UPDATE goals SET lease_owner_client_id = NULL, lease_owner_session_id = NULL,
-                lease_token_hash = NULL, lease_duration_seconds = NULL,
-                lease_heartbeat_at = NULL, lease_expires_at = NULL
-             WHERE lease_token_hash IS NOT NULL",
-            [],
-        )?;
         if has_native_writer_tables(&changed)? {
             // Expired ownership is not authority to revive a historical token.
             // Keep the generation history but revoke snapshot credentials.
@@ -267,8 +262,10 @@ fn open_database(path: &Path, read_only: bool) -> Result<Connection> {
     database.pragma_update(None, "trusted_schema", "OFF")?;
     if database.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?
         != APPLICATION_ID
-        || database.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?
-            != SCHEMA_VERSION
+        || !matches!(
+            database.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            2 | SCHEMA_VERSION
+        )
     {
         return Err(RuntimeError::Conflict(
             "The backup belongs to another database format".to_owned(),

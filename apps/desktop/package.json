@@ -43,10 +43,10 @@
     "react": "19.1.1",
     "react-dom": "19.1.1",
     "unzipper": "0.12.5",
-    "ws": "^8.21.3"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.0.0",
+    "@modelcontextprotocol/client": "2.3.0",
     "@playwright/test": "1.55.0",
     "@types/react": "19.1.10",
     "@types/react-dom": "19.1.7",

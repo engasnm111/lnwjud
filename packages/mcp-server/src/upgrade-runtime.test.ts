@@ -410,7 +410,6 @@ describe('upgrade runtime', () => {
     expect(taskTool?.parse({
       goalId: 'terminal-goal',
       executable: 'node.exe',
-      goalLease: { goalId: 'terminal-goal', leaseToken: 'lease-token', leaseGeneration: 1 },
     })).toMatchObject({ ok: true });
 
     await expect(runtime.execute('task_create', { goalId: 'terminal-goal', executable: 'node.exe' }))

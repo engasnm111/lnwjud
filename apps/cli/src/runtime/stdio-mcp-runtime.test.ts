@@ -135,7 +135,6 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
         goalKey: 'direct-engineering-checkpoint',
         objective: 'Verify direct Engineering checkpoint persistence.',
         plan: { steps: [] },
-        leaseSeconds: 600,
         engineering: {
           schemaVersion: 1,
           primaryTaskKind: 'bugfix',
@@ -149,7 +148,7 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
           }],
         },
       });
-      if (!started.ok || started.value.leaseToken === undefined) throw new Error('durable goal could not be acquired');
+      if (!started.ok) throw new Error('durable goal could not be created');
 
       const server = createMcpServer({
         services: runtime.services,
@@ -171,7 +170,6 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
 
         const checkpointInput = {
           goalId: started.value.goalId,
-          leaseToken: started.value.leaseToken,
           expectedRevision: started.value.revision,
           expectedUserIntentRevision: started.value.userIntentRevision,
           currentPhase: 'verify',
@@ -293,18 +291,12 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
       goalKey: 'stdio-automation-restart',
       objective: 'Complete one verified durable automation milestone.',
       plan: { steps: [{ id: 'build', title: 'Build' }] },
-      leaseSeconds: 600,
     });
-    expect(started).toMatchObject({ ok: true, value: { acquired: true, leaseToken: expect.any(String) } });
-    if (started === undefined || !started.ok || started.value.leaseToken === undefined) {
+    expect(started).toMatchObject({ ok: true, value: { acquired: true, goalId: expect.any(String) } });
+    if (started === undefined || !started.ok) {
       await first.close();
       return;
     }
-    const proof = {
-      goalId: started.value.goalId,
-      leaseToken: started.value.leaseToken,
-      leaseGeneration: started.value.leaseGeneration,
-    };
     const options = {
       authorizationModeProvider: () => 'full_bypass' as const,
       activeWorkspaceScopeProvider: async (): Promise<{ workspaceId: string; rootPath: string }> => ({ workspaceId: durableWorkspace.id, rootPath: workspaceRoot }),
@@ -313,8 +305,6 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
     const created = await firstRegistry.invoke('automation_create', {
       workspaceId: durableWorkspace.id,
       goalId: started.value.goalId,
-      leaseToken: started.value.leaseToken,
-      goalLease: proof,
       plan: {
         milestones: [{
           id: 'build', title: 'Build', goalStepId: 'build', dependsOn: [], provider: 'shell', role: 'blocking_job', cancelWithGoal: true,
@@ -357,9 +347,7 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
           workspaceId: durableWorkspace.id,
           goalId: started.value.goalId,
           runId,
-          leaseToken: started.value.leaseToken,
           expectedRevision: snapshot.run.revision,
-          goalLease: proof,
           userConfirmed: true,
         });
         if (advanced.isError === true) throw new Error(JSON.stringify(advanced.structuredContent));
@@ -368,9 +356,7 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
             workspaceId: durableWorkspace.id,
             goalId: started.value.goalId,
             runId,
-            leaseToken: started.value.leaseToken,
             expectedRevision: snapshot.run.revision,
-            goalLease: proof,
             userConfirmed: true,
           });
           expect(stale).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
@@ -389,12 +375,11 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
               operation: 'wait',
               task_id: taskId,
               timeout_seconds: Math.min(5, remainingSeconds),
-              goalLease: proof,
               userConfirmed: true,
             });
             expect(task.isError).not.toBe(true);
             const taskState = (task.structuredContent as { state?: unknown } | undefined)?.state;
-            if (taskState !== 'running') break;
+            if (taskState !== 'starting' && taskState !== 'running') break;
           }
           expect(task?.structuredContent, JSON.stringify(task?.structuredContent)).toMatchObject({ task_id: taskId, state: 'completed', exit_code: 0 });
         }
@@ -409,9 +394,7 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
         workspaceId: durableWorkspace.id,
         goalId: started.value.goalId,
         runId,
-        leaseToken: started.value.leaseToken,
         expectedRevision: revision,
-        goalLease: proof,
         userConfirmed: true,
       });
       expect(finalized.isError).not.toBe(true);
@@ -656,16 +639,14 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
       goalKey: 'runtime-task-state-reader',
       objective: 'Verify task liveness survives a transport replacement.',
       plan: { steps: [] },
-      leaseSeconds: 600,
     });
-    expect(runGoal).toMatchObject({ ok: true, value: { acquired: true, leaseToken: expect.any(String) } });
-    if (runGoal === undefined || !runGoal.ok || runGoal.value.leaseToken === undefined) {
+    expect(runGoal).toMatchObject({ ok: true, value: { acquired: true, goalId: expect.any(String) } });
+    if (runGoal === undefined || !runGoal.ok) {
       await firstRuntime.close();
       return;
     }
     const checkpointed = await firstRuntime.services.goals?.checkpointGoal(firstRuntime.actor, {
       goalId: runGoal.value.goalId,
-      leaseToken: runGoal.value.leaseToken,
       expectedRevision: runGoal.value.revision,
       currentPhase: 'worker-running',
       summary: 'A durable task is still running.',
@@ -680,11 +661,11 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
 
     const replacementRuntime = createStdioMcpRuntime(dataPath, durableWorkspace, true);
     try {
-      const liveness = await replacementRuntime.services.goalMutationFence?.observe(runGoal.value.goalId, [taskId]);
-      expect(liveness).toMatchObject({
-        trustworthy: true,
-        activeTaskStates: [{ taskId, state: 'running' }],
+      const result = await replacementRuntime.services.goals?.reconcileGoals(replacementRuntime.actor, {
+        workspaceId: durableWorkspace.id, goalIds: [runGoal.value.goalId], reason: 'abandoned',
+        summary: 'Check whether the Goal can be reconciled while its task is running.',
       });
+      expect(result).toMatchObject({ ok: true, value: { results: [{ goalId: runGoal.value.goalId, disposition: 'live_worker' }] } });
     } finally {
       await replacementRuntime.services.capabilities?.execute('shell', {
         operation: 'cancel',

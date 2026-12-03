@@ -11,7 +11,6 @@ import {
   type AutomationVerificationEvidence,
   type AutomationVerificationRequirement,
   type AutomationVerificationStatus,
-  type GoalLeaseProof,
   type Result,
   type WorkspaceId,
   type StoredAutomationRun,
@@ -48,7 +47,7 @@ export interface VerifyAutomationMilestoneRequest {
   readonly stored: StoredAutomationRun;
   readonly milestone: AutomationMilestoneRecord;
   readonly attempt: AutomationAttemptRecord;
-  readonly goalLease: GoalLeaseProof;
+  readonly goalId: string;
   readonly userConfirmed?: boolean;
 }
 
@@ -108,8 +107,8 @@ export class AutomationVerifier implements AutomationVerificationPort {
     if (actor.clientId.trim() !== run.ownerClientId) {
       return err(appError('PERMISSION_DENIED', 'Automation verifier actor does not own the run'));
     }
-    if (request.goalLease.goalId !== run.goalId) {
-      return err(appError('CONFLICT', 'Automation verifier goal lease does not match the run', true));
+    if (request.goalId !== run.goalId) {
+      return err(appError('CONFLICT', 'Automation verifier Goal does not match the run', true));
     }
     if (request.milestone.runId !== run.id
       || request.attempt.runId !== run.id
@@ -210,7 +209,7 @@ export class AutomationVerifier implements AutomationVerificationPort {
       dispatch,
       role: request.milestone.role,
       cancelWithGoal: request.milestone.cancelWithGoal,
-      goalLease: request.goalLease,
+      goalId: request.goalId,
       ...(request.userConfirmed === undefined ? {} : { userConfirmed: request.userConfirmed }),
     };
     const snapshot = await safelyReadTask(() => this.runtime.ensureTask(actor, dispatchRequest));
@@ -232,7 +231,7 @@ function originalDispatchRequest(request: VerifyAutomationMilestoneRequest): Aut
     dispatch: request.milestone.dispatch,
     role: request.milestone.role,
     cancelWithGoal: request.milestone.cancelWithGoal,
-    goalLease: request.goalLease,
+    goalId: request.goalId,
     ...(request.userConfirmed === undefined ? {} : { userConfirmed: request.userConfirmed }),
   };
 }

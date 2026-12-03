@@ -19,12 +19,13 @@ use uuid::Uuid;
 use crate::{Result, RuntimeError, store::Store};
 use crate::{engineering::InspectDiff, git::SourceState};
 
-const GOAL_COLUMNS: &str = "id, workspace_id, goal_key, owner_client_id, objective, plan_json, status, revision,
-    current_phase, next_action, blockers_json, active_task_ids_json, lease_generation, lease_expires_at,
+const GOAL_COLUMNS: &str =
+    "id, workspace_id, goal_key, owner_client_id, objective, plan_json, status, revision,
+    current_phase, next_action, blockers_json, active_task_ids_json,
     created_at, updated_at, acceptance_criteria_json, user_intent_revision, iteration_policy_json,
     tracked_tasks_json, engineering_metadata_json, current_context_capsule_id, workflow_json";
 const MAX_CHECKPOINT_BYTES: usize = 128 * 1024;
-const GOAL_CONTRACT_READER_VERSION: i64 = 3;
+const GOAL_CONTRACT_READER_VERSION: i64 = 4;
 
 pub(crate) struct ObservationContext {
     pub objective: String,
@@ -35,7 +36,6 @@ pub(crate) struct ObservationContext {
 pub(crate) struct LegacyEngineeringAdoption<'a> {
     pub goal_id: &'a str,
     pub expected_revision: i64,
-    pub lease_seconds: i64,
     pub metadata: &'a Value,
 }
 
@@ -47,25 +47,13 @@ pub struct RunGoal {
     pub objective: Option<String>,
     pub plan: Option<NewPlan>,
     pub acceptance_criteria: Option<Vec<NewCriterion>>,
-    pub lease_seconds: Option<i64>,
     pub scheduled_continuation: Option<Scheduling>,
-    /// Explicit, user-directed transfer from an abandoned chat to this request.
-    pub resume_lease: Option<ResumeLease>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ResumeLease {
-    expected_revision: i64,
-    expected_lease_generation: i64,
-    user_confirmed: bool,
 }
 
 impl RunGoal {
     pub(crate) fn from_engineering(
         goal_key: String,
         objective: String,
-        lease_seconds: Option<i64>,
         steps: Value,
     ) -> Result<Self> {
         let steps = serde_json::from_value(steps).map_err(|_| RuntimeError::Unavailable)?;
@@ -75,9 +63,7 @@ impl RunGoal {
             objective: Some(objective),
             plan: Some(NewPlan { steps }),
             acceptance_criteria: None,
-            lease_seconds,
             scheduled_continuation: None,
-            resume_lease: None,
         })
     }
 }
@@ -149,14 +135,6 @@ pub(crate) struct GetScheduledContinuation {
     latest: Option<bool>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct GoalLeaseProof {
-    pub(crate) goal_id: String,
-    lease_token: String,
-    pub(crate) lease_generation: i64,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListGoals {
@@ -188,11 +166,37 @@ impl GoalStatus {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrackedTask {
+    task_id: String,
+    provider: TaskProvider,
+    role: TaskRole,
+    cancel_with_goal: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Eq, Hash, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum TaskProvider {
+    Process,
+    Codex,
+    Shell,
+    #[serde(skip_deserializing)]
+    #[schemars(skip)]
+    LegacyAuto,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum TaskRole {
+    BlockingJob,
+    SupportingService,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CheckpointGoal {
     pub goal_id: String,
-    pub lease_token: String,
     pub expected_revision: i64,
     pub expected_user_intent_revision: Option<i64>,
     pub current_phase: String,
@@ -205,15 +209,14 @@ pub struct CheckpointGoal {
     #[serde(default)]
     pub evidence: Vec<Evidence>,
     pub resume_context: Option<Value>,
-    #[serde(default)]
-    pub release_lease: bool,
+    active_task_ids: Option<Vec<String>>,
+    tracked_tasks: Option<Vec<TrackedTask>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateAcceptance {
     pub goal_id: String,
-    pub lease_token: String,
     pub expected_revision: i64,
     pub expected_user_intent_revision: Option<i64>,
     updates: Vec<CriterionUpdate>,
@@ -224,7 +227,6 @@ pub struct UpdateAcceptance {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ReviseIntent {
     goal_id: String,
-    lease_token: String,
     expected_revision: i64,
     expected_user_intent_revision: i64,
     #[schemars(length(min = 1, max = 8192))]
@@ -274,7 +276,6 @@ enum EvidenceKind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FinishGoal {
     pub goal_id: String,
-    pub lease_token: String,
     pub expected_revision: i64,
     pub expected_user_intent_revision: Option<i64>,
     pub status: FinishStatus,
@@ -317,9 +318,6 @@ struct Goal {
     next_action: String,
     blockers: Vec<String>,
     active_task_ids: Vec<String>,
-    lease_generation: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lease_expires_at: Option<String>,
     created_at: String,
     updated_at: String,
     acceptance_criteria: Vec<Value>,
@@ -369,9 +367,6 @@ pub(crate) fn configure_connection(db: &Connection) -> Result<()> {
 pub(crate) fn prepare_schema(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("goal-schema.sql"))?;
     for (table, name, definition) in [
-        ("goals", "lease_owner_session_id", "TEXT"),
-        ("goals", "lease_generation", "INTEGER NOT NULL DEFAULT 0"),
-        ("goals", "lease_activity_seq", "INTEGER NOT NULL DEFAULT 0"),
         (
             "goals",
             "acceptance_criteria_json",
@@ -410,6 +405,44 @@ pub(crate) fn prepare_schema(db: &Connection) -> Result<()> {
             ))?;
         }
     }
+    // Older native profiles and staged Electron profiles stored worker credentials here.
+    // Drop only the retired columns. Goal rows and their foreign-key dependents remain intact.
+    for column in [
+        "lease_owner_client_id",
+        "lease_owner_session_id",
+        "lease_token_hash",
+        "lease_duration_seconds",
+        "lease_generation",
+        "lease_activity_seq",
+        "lease_heartbeat_at",
+        "lease_expires_at",
+    ] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('goals') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if exists {
+            db.execute_batch(&format!("ALTER TABLE goals DROP COLUMN {column}"))?;
+        }
+    }
+    for column in [
+        "orphan_probe_started_at",
+        "orphan_probe_lease_generation",
+        "orphan_probe_activity_seq",
+    ] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('goal_scheduled_continuations') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if exists {
+            db.execute_batch(&format!(
+                "ALTER TABLE goal_scheduled_continuations DROP COLUMN {column}"
+            ))?;
+        }
+    }
+    scheduled::migrate_run_history(db)?;
     db.prepare(&format!("SELECT {GOAL_COLUMNS} FROM goals LIMIT 0"))?;
     Ok(())
 }
@@ -431,10 +464,6 @@ impl Store {
             Scheduling::Auto => "auto",
             Scheduling::Off => "off",
         });
-        let duration = request.lease_seconds.unwrap_or(300);
-        if !(15..=3600).contains(&duration) {
-            return Err(invalid("leaseSeconds must be between 15 and 3600"));
-        }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = lookup(&transaction, workspace, "goal_key", &request.goal_key)?;
@@ -461,41 +490,10 @@ impl Store {
                 }
             }
             if goal.status != "active" {
-                return acquired(&goal, None);
+                return start_result(&goal);
             }
-            if let Some(resume) = &request.resume_lease {
-                if !resume.user_confirmed {
-                    return Err(invalid(
-                        "Explicit user confirmation is required to resume a previous lease",
-                    ));
-                }
-                verify_revision(&goal, resume.expected_revision, None)?;
-                if resume.expected_lease_generation != goal.lease_generation {
-                    return Err(conflict(
-                        "The previous lease generation changed; refresh the Goal before resuming",
-                    ));
-                }
-                require_mutation_ready(&transaction, &goal)?;
-                scheduled::verify_no_legacy_writes(&transaction, workspace)?;
-                if crate::writer_lease::blocks_unleased_mutation(&transaction, workspace)?
-                    || crate::jobs::active_in_workspace(&transaction, workspace)?
-                    || self.desktop_processes.blocks_workspace_mutation(workspace)
-                    || self.legacy_writer_is_active(workspace)?
-                {
-                    return Err(conflict(
-                        "Reconcile active workspace jobs before resuming the previous lease",
-                    ));
-                }
-            } else if live_lease(&transaction, &goal.goal_id)? {
-                return acquired(&goal, None);
-            }
-            require_mutation_ready(&transaction, &goal)?;
             goal.goal_id
         } else {
-            if request.resume_lease.is_some() {
-                return Err(invalid("Resume requires an existing Goal"));
-            }
-            require_no_rolling_mutation_owner(&transaction, workspace)?;
             let objective = bounded_text(request.objective.as_deref().unwrap_or_default(), 4096)?;
             let draft = request.plan.map_or_else(Vec::new, |plan| plan.steps);
             verify_items(&draft)?;
@@ -529,10 +527,15 @@ impl Store {
             )?;
             id
         };
-        let token = issue_goal_lease(&transaction, &goal_id, actor, duration, schedule_policy)?;
+        if let Some(policy) = schedule_policy {
+            transaction.execute(
+                "UPDATE goals SET native_schedule_policy = ?2 WHERE id = ?1 AND native_schedule_policy IS NOT ?2",
+                params![goal_id, policy],
+            )?;
+        }
         let goal = require_goal(&transaction, workspace, actor, &goal_id)?;
         transaction.commit()?;
-        acquired(&goal, Some(token))
+        start_result(&goal)
     }
 
     pub(crate) fn adopt_legacy_engineering(
@@ -550,14 +553,11 @@ impl Store {
             .as_ref()
             .filter(|metadata| metadata.is_object() && metadata["nativePolicyVersion"] != 1)
             .ok_or_else(|| conflict("This Goal already uses a native Engineering policy"))?;
-        if goal.status != "active" || live_lease(&db, &goal.goal_id)? {
-            return Err(conflict(
-                "Adoption requires an active Goal with its previous lease safely released or expired",
-            ));
+        if goal.status != "active" {
+            return Err(conflict("Adoption requires an active Goal"));
         }
         require_no_tracked_blocking_jobs(&goal)?;
-        scheduled::verify_write_owner(&db, workspace, &goal.goal_id)?;
-        scheduled::verify_no_legacy_writes(&db, workspace)?;
+        crate::migration::verify_migrated_writes_settled(&db, workspace)?;
         if crate::writer_lease::blocks_unleased_mutation(&db, workspace)?
             || crate::jobs::active_in_workspace(&db, workspace)?
             || self.desktop_processes.blocks_workspace_mutation(workspace)
@@ -602,9 +602,8 @@ impl Store {
                 strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM goals g WHERE g.id = ?2",
             params![Uuid::new_v4().to_string(), adoption.goal_id],
         )?;
-        let token = issue_goal_lease(&db, adoption.goal_id, actor, adoption.lease_seconds, None)?;
         let adopted = require_goal(&db, workspace, actor, adoption.goal_id)?;
-        let response = acquired(&adopted, Some(token))?;
+        let response = start_result(&adopted)?;
         db.commit()?;
         Ok(response)
     }
@@ -941,13 +940,6 @@ impl Store {
             request.expected_revision,
             request.expected_user_intent_revision,
         )?;
-        let valid: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goals WHERE id = ?1 AND lease_owner_client_id = ?2
-             AND lease_token_hash = ?3 AND status = 'active' AND julianday(lease_expires_at) > julianday('now'))",
-            params![request.goal_id, actor, checked_token(&request.lease_token)?], |row| row.get(0))?;
-        if !valid {
-            return Err(conflict("The goal lease is invalid or expired"));
-        }
         let (request, staged) =
             self.attach_checkpoint_evidence(workspace, files.as_ref(), request)?;
         let result = Self::checkpoint_in_transaction(&transaction, workspace, actor, request)?;
@@ -1022,13 +1014,27 @@ impl Store {
             .transpose()?;
 
         let mut goal = require_goal(transaction, workspace, actor, &request.goal_id)?;
-        require_current_goal_mutation_ready(transaction, &goal)?;
+        require_native_engineering_policy(&goal)?;
         verify_revision(
             &goal,
             request.expected_revision,
             request.expected_user_intent_revision,
         )?;
 
+        let tasks = normalize_tracking(request.active_task_ids, request.tracked_tasks)?;
+        let (active, tracked) = if let Some(tasks) = tasks {
+            let blocking = tasks
+                .iter()
+                .filter(|task| matches!(task.role, TaskRole::BlockingJob))
+                .map(|task| task.task_id.as_str())
+                .collect::<Vec<_>>();
+            (json_string(&blocking)?, Some(json_string(&tasks)?))
+        } else {
+            (
+                json_string(&goal.active_task_ids)?,
+                goal.tracked_tasks.as_ref().map(json_string).transpose()?,
+            )
+        };
         let mut touched = HashSet::new();
         for update in &request.step_updates {
             if !touched.insert(update.step_id.as_str()) {
@@ -1046,30 +1052,23 @@ impl Store {
             step.summary = update.summary.clone();
         }
         let changed = transaction.execute(
-            "UPDATE goals SET revision = revision + 1, plan_json = ?5, current_phase = ?6, next_action = ?7,
-                blockers_json = ?8,
-                lease_owner_client_id = CASE WHEN ?9 THEN NULL ELSE lease_owner_client_id END,
-                lease_owner_session_id = CASE WHEN ?9 THEN NULL ELSE lease_owner_session_id END,
-                lease_token_hash = CASE WHEN ?9 THEN NULL ELSE lease_token_hash END,
-                lease_activity_seq = lease_activity_seq + 1,
-                lease_heartbeat_at = CASE WHEN ?9 THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END,
-                lease_expires_at = CASE WHEN ?9 THEN NULL
-                    ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now', printf('+%d seconds', lease_duration_seconds)) END,
+            "UPDATE goals SET revision = revision + 1, plan_json = ?4, current_phase = ?5, next_action = ?6,
+                blockers_json = ?7, active_task_ids_json = ?8, tracked_tasks_json = ?9,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1 AND revision = ?2 AND lease_owner_client_id = ?3 AND lease_token_hash = ?4
-                AND status = 'active' AND julianday(lease_expires_at) > julianday('now')",
-            params![goal.goal_id, request.expected_revision, actor, checked_token(&request.lease_token)?,
-                json_string(&goal.plan)?, phase, next_action, blockers, request.release_lease],
+             WHERE id = ?1 AND revision = ?2 AND owner_client_id = ?3 AND status = 'active'",
+            params![goal.goal_id, request.expected_revision, actor,
+                json_string(&goal.plan)?, phase, next_action, blockers, active, tracked],
         )?;
         if changed != 1 {
-            return Err(conflict("The goal lease is invalid or expired"));
+            return Err(conflict("The goal changed or is no longer active"));
         }
         transaction.execute(
             "INSERT INTO goal_checkpoints (id, goal_id, revision, current_phase, summary, step_updates_json,
-                    next_action, blockers_json, evidence_json, active_task_ids_json, resume_context_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '[]', ?10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                    next_action, blockers_json, evidence_json, active_task_ids_json, tracked_tasks_json,
+                    resume_context_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
             params![Uuid::new_v4().to_string(), goal.goal_id, request.expected_revision + 1,
-                phase, summary, update_json, next_action, blockers, evidence, resume_context],
+                phase, summary, update_json, next_action, blockers, evidence, active, tracked, resume_context],
         )?;
         let updated = require_goal(transaction, workspace, actor, &goal.goal_id)?;
         snapshot(&updated, transaction)
@@ -1094,7 +1093,7 @@ impl Store {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut goal = require_goal(&transaction, workspace, actor, &request.goal_id)?;
-        require_current_goal_mutation_ready(&transaction, &goal)?;
+        require_native_engineering_policy(&goal)?;
         verify_revision(
             &goal,
             request.expected_revision,
@@ -1123,18 +1122,18 @@ impl Store {
             }
         }
         let changed = transaction.execute(
-            "UPDATE goals SET acceptance_criteria_json = ?5, revision = revision + 1,
-                lease_activity_seq = lease_activity_seq + 1,
-                lease_heartbeat_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', printf('+%d seconds', lease_duration_seconds)),
+            "UPDATE goals SET acceptance_criteria_json = ?4, revision = revision + 1,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1 AND revision = ?2 AND lease_owner_client_id = ?3 AND lease_token_hash = ?4
-                AND status = 'active' AND julianday(lease_expires_at) > julianday('now')",
-            params![goal.goal_id, request.expected_revision, actor, checked_token(&request.lease_token)?,
-                json_string(&goal.acceptance_criteria)?],
+             WHERE id = ?1 AND revision = ?2 AND owner_client_id = ?3 AND status = 'active'",
+            params![
+                goal.goal_id,
+                request.expected_revision,
+                actor,
+                json_string(&goal.acceptance_criteria)?
+            ],
         )?;
         if changed != 1 {
-            return Err(conflict("The goal lease is invalid or expired"));
+            return Err(conflict("The goal changed or is no longer active"));
         }
         transaction.execute(
             "INSERT INTO goal_checkpoints (id, goal_id, revision, current_phase, summary, step_updates_json,
@@ -1167,7 +1166,6 @@ impl Store {
         }
         let access = InspectDiff {
             goal_id: request.goal_id,
-            lease_token: request.lease_token,
             expected_revision: request.expected_revision,
             expected_user_intent_revision: Some(request.expected_user_intent_revision),
         };
@@ -1206,7 +1204,6 @@ impl Store {
         transaction.execute(
             "UPDATE goals SET user_intent_revision = ?3, revision = revision + 1,
                  next_action = coalesce(?4, next_action), engineering_metadata_json = ?5,
-                 lease_activity_seq = lease_activity_seq + 1,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND revision = ?2",
             params![goal.goal_id, goal.revision, intent, next_action, metadata],
@@ -1234,7 +1231,8 @@ impl Store {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let goal = require_goal(&transaction, workspace, actor, &request.goal_id)?;
-        require_mutation_ready(&transaction, &goal)?;
+        require_no_tracked_blocking_jobs(&goal)?;
+        require_native_engineering_policy(&goal)?;
         verify_revision(
             &goal,
             request.expected_revision,
@@ -1268,17 +1266,21 @@ impl Store {
         }
 
         let changed = transaction.execute(
-            "UPDATE goals SET status = ?5, revision = revision + 1, terminal_summary = ?6,
-                terminal_evidence_json = ?7, terminal_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                lease_owner_client_id = NULL, lease_owner_session_id = NULL, lease_token_hash = NULL,
-                lease_heartbeat_at = NULL, lease_expires_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1 AND revision = ?2 AND lease_owner_client_id = ?3 AND lease_token_hash = ?4
-                AND status = 'active' AND julianday(lease_expires_at) > julianday('now')",
-            params![goal.goal_id, request.expected_revision, actor, checked_token(&request.lease_token)?,
-                request.status.value(), summary, evidence],
+            "UPDATE goals SET status = ?4, revision = revision + 1, terminal_summary = ?5,
+                terminal_evidence_json = ?6, terminal_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?1 AND revision = ?2 AND owner_client_id = ?3 AND status = 'active'",
+            params![
+                goal.goal_id,
+                request.expected_revision,
+                actor,
+                request.status.value(),
+                summary,
+                evidence
+            ],
         )?;
         if changed != 1 {
-            return Err(conflict("The goal lease is invalid or expired"));
+            return Err(conflict("The goal changed or is no longer active"));
         }
         transaction.execute(
             "INSERT INTO goal_checkpoints (id, goal_id, revision, current_phase, summary, step_updates_json,
@@ -1348,20 +1350,15 @@ fn validate_observation_owner(
     request: &InspectDiff,
 ) -> Result<Goal> {
     let goal = require_goal(db, workspace, actor, &request.goal_id)?;
-    require_current_goal_mutation_ready(db, &goal)?;
+    if goal.status != "active" {
+        return Err(conflict("The goal is no longer active"));
+    }
+    require_native_engineering_policy(&goal)?;
     verify_revision(
         &goal,
         request.expected_revision,
         request.expected_user_intent_revision,
     )?;
-    let lease: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM goals WHERE id=?1 AND status='active' AND lease_owner_client_id=?2
-              AND lease_token_hash=?3 AND julianday(lease_expires_at)>julianday('now'))",
-        params![goal.goal_id, actor, checked_token(&request.lease_token)?], |row| row.get(0),
-    )?;
-    if !lease {
-        return Err(conflict("The goal lease is invalid or expired"));
-    }
     Ok(goal)
 }
 
@@ -1393,17 +1390,15 @@ fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
         next_action: row.get(9)?,
         blockers: json_column(row, 10)?,
         active_task_ids: json_column(row, 11)?,
-        lease_generation: row.get(12)?,
-        lease_expires_at: row.get(13)?,
-        created_at: row.get(14)?,
-        updated_at: row.get(15)?,
-        acceptance_criteria: json_column(row, 16)?,
-        user_intent_revision: row.get(17)?,
-        iteration_policy: json_column(row, 18)?,
-        tracked_tasks: optional_json_column(row, 19)?,
-        engineering: optional_json_column(row, 20)?,
-        current_context_capsule_id: row.get(21)?,
-        workflow: optional_json_column(row, 22)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+        acceptance_criteria: json_column(row, 14)?,
+        user_intent_revision: row.get(15)?,
+        iteration_policy: json_column(row, 16)?,
+        tracked_tasks: optional_json_column(row, 17)?,
+        engineering: optional_json_column(row, 18)?,
+        current_context_capsule_id: row.get(19)?,
+        workflow: optional_json_column(row, 20)?,
     })
 }
 
@@ -1423,7 +1418,7 @@ fn snapshot(goal: &Goal, db: &Connection) -> Result<Value> {
     let checkpoint = db
         .query_row(
             "SELECT revision, current_phase, summary, next_action, blockers_json, evidence_json,
-                resume_context_json, created_at
+                resume_context_json, created_at, active_task_ids_json, tracked_tasks_json
          FROM goal_checkpoints WHERE goal_id = ?1 ORDER BY revision DESC LIMIT 1",
             [&goal.goal_id],
             |row| {
@@ -1436,6 +1431,8 @@ fn snapshot(goal: &Goal, db: &Connection) -> Result<Value> {
                     "evidence": json_column::<Value>(row, 5)?,
                     "resumeContext": optional_json_column::<Value>(row, 6)?,
                     "createdAt": row.get::<_, String>(7)?,
+                    "activeTaskIds": json_column::<Value>(row, 8)?,
+                    "trackedTasks": optional_json_column::<Value>(row, 9)?,
                 }))
             },
         )
@@ -1462,12 +1459,9 @@ fn snapshot(goal: &Goal, db: &Connection) -> Result<Value> {
     Ok(result)
 }
 
-fn acquired(goal: &Goal, token: Option<String>) -> Result<Value> {
+fn start_result(goal: &Goal) -> Result<Value> {
     let mut result = goal_fields(goal)?;
-    result["acquired"] = json!(token.is_some());
-    if let Some(token) = token {
-        result["leaseToken"] = json!(token);
-    }
+    result["acquired"] = json!(goal.status == "active");
     Ok(result)
 }
 
@@ -1605,54 +1599,41 @@ fn watcher_goal(db: &Connection, goal: &Goal, workspace_name: &str) -> Result<Va
     Ok(result)
 }
 
-fn live_lease(db: &Connection, goal_id: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT COALESCE(julianday(lease_expires_at) > julianday('now'), 0) FROM goals WHERE id = ?1",
-        [goal_id],
-        |row| row.get(0),
-    )?)
+fn normalize_tracking(
+    ids: Option<Vec<String>>,
+    tasks: Option<Vec<TrackedTask>>,
+) -> Result<Option<Vec<TrackedTask>>> {
+    if ids.is_none() && tasks.is_none() {
+        return Ok(None);
+    }
+    if ids.as_ref().is_some_and(|ids| !ids.is_empty()) && tasks.is_some() {
+        return Err(invalid("Use trackedTasks or activeTaskIds in a checkpoint"));
+    }
+    let tasks = tasks.unwrap_or_else(|| {
+        ids.unwrap_or_default()
+            .into_iter()
+            .map(|task_id| TrackedTask {
+                task_id,
+                provider: TaskProvider::LegacyAuto,
+                role: TaskRole::BlockingJob,
+                cancel_with_goal: true,
+            })
+            .collect()
+    });
+    let mut seen = HashSet::new();
+    if tasks.len() > 50 {
+        return Err(invalid("Track at most 50 tasks for a Goal"));
+    }
+    for task in &tasks {
+        let id = bounded_text(&task.task_id, 256)?;
+        if id != task.task_id || !seen.insert((&task.provider, id)) {
+            return Err(invalid("Use unique, exact provider and task identifiers"));
+        }
+    }
+    Ok(Some(tasks))
 }
 
-fn issue_goal_lease(
-    db: &Connection,
-    goal_id: &str,
-    actor: &str,
-    duration: i64,
-    schedule_policy: Option<&str>,
-) -> Result<String> {
-    let token = Uuid::new_v4().simple().to_string();
-    db.execute(
-        "UPDATE goals SET lease_owner_client_id = ?2, lease_owner_session_id = NULL,
-            lease_token_hash = ?3, lease_generation = lease_generation + 1,
-            lease_duration_seconds = ?4, lease_activity_seq = 0,
-            lease_heartbeat_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-            lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', printf('+%d seconds', ?4)),
-            native_schedule_policy = coalesce(?5, native_schedule_policy),
-            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
-        params![
-            goal_id,
-            actor,
-            token_hash(&token),
-            duration,
-            schedule_policy
-        ],
-    )?;
-    Ok(token)
-}
-
-fn require_mutation_ready(db: &Connection, goal: &Goal) -> Result<()> {
-    require_no_rolling_mutation_owner(db, &goal.workspace_id)?;
-    require_known_jobs(goal)
-}
-
-fn require_current_goal_mutation_ready(db: &Connection, goal: &Goal) -> Result<()> {
-    require_known_jobs(goal)?;
-    scheduled::verify_write_owner(db, &goal.workspace_id, &goal.goal_id)?;
-    scheduled::verify_no_legacy_writes(db, &goal.workspace_id)
-}
-
-fn require_known_jobs(goal: &Goal) -> Result<()> {
-    require_no_tracked_blocking_jobs(goal)?;
+fn require_native_engineering_policy(goal: &Goal) -> Result<()> {
     if goal
         .engineering
         .as_ref()
@@ -1710,13 +1691,8 @@ fn read_scheduled_continuation(row: &Row<'_>) -> Result<Value> {
         result.insert(field.to_owned(), row.get::<_, i64>(column)?.into());
     }
     // Some early 5.x databases predate recurring runs and collision recovery.
-    for (field, column) in [
-        ("rescheduleCount", "reschedule_count"),
-        ("orphanRecoveryCount", "orphan_recovery_count"),
-    ] {
-        let count = schedule_column::<i64>(row, column)?.unwrap_or_default();
-        result.insert(field.to_owned(), count.into());
-    }
+    let count = schedule_column::<i64>(row, "reschedule_count")?.unwrap_or_default();
+    result.insert("rescheduleCount".to_owned(), count.into());
     for (field, column) in [
         ("confirmedRunsOn", "confirmed_runs_on"),
         ("pendingDueAt", "pending_due_at"),
@@ -1724,23 +1700,13 @@ fn read_scheduled_continuation(row: &Row<'_>) -> Result<Value> {
         ("rescheduleReason", "reschedule_reason"),
         ("lastCollisionAt", "last_collision_at"),
         ("lastRescheduledAt", "last_rescheduled_at"),
-        ("orphanProbeStartedAt", "orphan_probe_started_at"),
     ] {
         if let Some(value) = schedule_column::<String>(row, column)? {
             result.insert(field.to_owned(), value.into());
         }
     }
-    for (field, column) in [
-        ("intervalMinutes", "interval_minutes"),
-        (
-            "orphanProbeLeaseGeneration",
-            "orphan_probe_lease_generation",
-        ),
-        ("orphanProbeActivitySeq", "orphan_probe_activity_seq"),
-    ] {
-        if let Some(value) = schedule_column::<i64>(row, column)? {
-            result.insert(field.to_owned(), value.into());
-        }
+    if let Some(value) = schedule_column::<i64>(row, "interval_minutes")? {
+        result.insert("intervalMinutes".to_owned(), value.into());
     }
     Ok(Value::Object(result))
 }
@@ -1751,70 +1717,6 @@ fn schedule_column<T: rusqlite::types::FromSql>(row: &Row<'_>, name: &str) -> Re
         Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
         Err(error) => Err(error.into()),
     }
-}
-
-pub(crate) fn require_no_rolling_mutation_owner(db: &Connection, workspace: &str) -> Result<()> {
-    let scheduled: bool = has_scheduled_continuations(db)?
-        && db.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM goals g JOIN goal_scheduled_continuations c ON c.goal_id = g.id
-                WHERE g.workspace_id = ?1 AND g.status = 'active' AND c.status IN (
-                    'prepared', 'scheduled', 'create_uncertain',
-                    'reschedule_required', 'reschedule_failed', 'reschedule_uncertain'
-                )
-            )",
-            [workspace],
-            |row| row.get(0),
-        )?;
-    if scheduled {
-        return Err(conflict(
-            "This workspace is reserved by an active rolling scheduled goal",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn verify_file_mutation_lease(
-    db: &Connection,
-    workspace: &str,
-    actor: &str,
-    proof: Option<&GoalLeaseProof>,
-) -> Result<()> {
-    let Some(proof) = proof else {
-        require_no_rolling_mutation_owner(db, workspace)?;
-        return scheduled::verify_no_legacy_writes(db, workspace);
-    };
-    let id = bounded_text(&proof.goal_id, 128)?;
-    if id != proof.goal_id || proof.lease_generation <= 0 {
-        return Err(invalid(
-            "Use the exact Goal ID and a positive lease generation",
-        ));
-    }
-    let goal = require_goal(db, workspace, actor, id)?;
-    let verified: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM goals WHERE id = ?1 AND status = 'active'
-            AND lease_owner_client_id = ?2 AND lease_token_hash = ?3 AND lease_generation = ?4
-            AND julianday(lease_expires_at) > julianday('now'))",
-        params![
-            id,
-            actor,
-            checked_token(&proof.lease_token)?,
-            proof.lease_generation
-        ],
-        |row| row.get(0),
-    )?;
-    if !verified {
-        return Err(conflict(
-            "The Goal lease is expired or no longer owns this generation",
-        ));
-    }
-    require_current_goal_mutation_ready(db, &goal)?;
-    db.execute(
-        "UPDATE goals SET lease_activity_seq = lease_activity_seq + 1,
-            lease_heartbeat_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?1",
-        [id],
-    )?;
-    Ok(())
 }
 
 fn verify_owner(goal: &Goal, actor: &str) -> Result<()> {
@@ -1876,10 +1778,6 @@ fn bounded_text(text: &str, bytes: usize) -> Result<&str> {
         return Err(invalid("A required goal field is empty or too long"));
     }
     Ok(text)
-}
-
-fn checked_token(token: &str) -> Result<String> {
-    Ok(token_hash(bounded_text(token, 256)?))
 }
 
 fn token_hash(token: &str) -> String {
@@ -1947,9 +1845,9 @@ mod tests {
         let goal = store.run_goal(&workspace.id, "fixture", serde_json::from_value(json!({
             "goalKey":"evidence-fixture","objective":"Capture bounded evidence","scheduledContinuation":"off"
         })).unwrap())?;
-        let request = |token: Value, updates: Value| {
+        let request = |updates: Value| {
             serde_json::from_value(json!({
-            "goalId":goal["goalId"],"leaseToken":token,"expectedRevision":goal["revision"],
+            "goalId":goal["goalId"],"expectedRevision":goal["revision"],
             "currentPhase":"fixture","summary":"fixture","nextAction":"continue",
             "stepUpdates":updates,
             "evidence":[{"kind":"path","value":"valid.txt"},{"kind":"path","value":"../outside.txt"}]
@@ -1957,11 +1855,7 @@ mod tests {
         };
         assert!(
             store
-                .checkpoint_goal(
-                    &workspace.id,
-                    "fixture",
-                    request(json!("invalid-token"), json!([]))
-                )
+                .checkpoint_goal(&workspace.id, "other-client", request(json!([])))
                 .is_err()
         );
         assert!(crate::file_checkpoints::desktop_list(&store, &workspace.id)?.is_empty());
@@ -1970,19 +1864,12 @@ mod tests {
                 .checkpoint_goal(
                     &workspace.id,
                     "fixture",
-                    request(
-                        goal["leaseToken"].clone(),
-                        json!([{"stepId":"missing","status":"completed"}])
-                    )
+                    request(json!([{"stepId":"missing","status":"completed"}]))
                 )
                 .is_err()
         );
         assert!(crate::file_checkpoints::desktop_list(&store, &workspace.id)?.is_empty());
-        store.checkpoint_goal(
-            &workspace.id,
-            "fixture",
-            request(goal["leaseToken"].clone(), json!([])),
-        )?;
+        store.checkpoint_goal(&workspace.id, "fixture", request(json!([])))?;
         let saved = crate::file_checkpoints::desktop_list(&store, &workspace.id)?;
         assert_eq!(saved.len(), 1);
         Ok(())
@@ -2026,7 +1913,7 @@ mod tests {
         let old = store.get_scheduled_continuation(&workspace.id, "test-client", by_id())?;
         assert_eq!(old["generation"], 1);
         assert_eq!(old["rescheduleCount"], 0);
-        assert_eq!(old["orphanRecoveryCount"], 0);
+        assert!(old.get("orphanRecoveryCount").is_none());
         assert!(old.get("intervalMinutes").is_none());
         assert!(old.get("requestFingerprint").is_none());
         assert!(old.get("ownerClientId").is_none());
@@ -2058,15 +1945,11 @@ mod tests {
             store.get_scheduled_continuation("other-workspace", "test-client", by_id()),
             Err(RuntimeError::Input(_))
         ));
-        assert!(matches!(
-            require_no_rolling_mutation_owner(&*store.connection()?, &workspace.id),
-            Err(RuntimeError::Conflict(_))
-        ));
         Ok(())
     }
 
     #[test]
-    fn user_confirmed_resume_rotates_live_lease_without_restarting_goal() -> Result<()> {
+    fn active_goal_resumes_without_worker_lease_and_preserves_revision_and_owner() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let root = tempfile::tempdir()?;
         let store = Store::open(profile.path())?;
@@ -2074,58 +1957,90 @@ mod tests {
         let initial = store.run_goal(
             &workspace.id,
             "test-client",
-            serde_json::from_value(json!({
-                "goalKey": "resume", "objective": "Continue existing work", "leaseSeconds": 3600,
-            }))
+            serde_json::from_value(
+                json!({"goalKey":"resume","objective":"Continue existing work"}),
+            )
             .unwrap(),
         )?;
-        let request = |confirmed: bool| {
-            serde_json::from_value::<RunGoal>(json!({
-                "goalKey": "resume", "resumeLease": {
-                    "expectedRevision": initial["revision"],
-                    "expectedLeaseGeneration": initial["leaseGeneration"],
-                    "userConfirmed": confirmed
-                }
+        let id = initial["goalId"].as_str().unwrap();
+        // Simulate an earlier native database with a checkpoint and stale worker state.
+        let first_checkpoint = serde_json::from_value(json!({
+            "goalId":id,"expectedRevision":initial["revision"],"currentPhase":"working",
+            "summary":"Persist progress","nextAction":"continue",
+            "resumeContext":{"worktree":"preserve this context"},
+            "trackedTasks":[{"taskId":"fixture-job","provider":"process","role":"blocking_job","cancelWithGoal":true}]
+        }))
+        .unwrap();
+        let initial = store.checkpoint_goal(&workspace.id, "test-client", first_checkpoint)?;
+        {
+            let legacy = store.connection()?;
+            legacy.execute_batch(
+                "ALTER TABLE goals ADD COLUMN lease_token_hash TEXT;
+                 ALTER TABLE goals ADD COLUMN lease_expires_at TEXT;
+                 UPDATE goals SET lease_token_hash='old', lease_expires_at='2099-01-01T00:00:00Z';
+                 PRAGMA user_version=2;",
+            )?;
+        }
+        drop(store);
+        let store = Store::open(profile.path())?;
+        let retired_columns: i64 = store.connection()?.query_row(
+            "SELECT count(*) FROM pragma_table_info('goals') WHERE name GLOB 'lease_*'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(retired_columns, 0);
+        let existing = store.get_goal(
+            &workspace.id,
+            "test-client",
+            GetGoal {
+                goal_id: Some(id.to_owned()),
+                workspace_id: None,
+                goal_key: None,
+            },
+        )?;
+        assert_eq!(
+            existing["lastCheckpoint"]["resumeContext"]["worktree"],
+            "preserve this context"
+        );
+        let request = || serde_json::from_value::<RunGoal>(json!({"goalKey":"resume"})).unwrap();
+        assert!(matches!(
+            store.run_goal(&workspace.id, "other-client", request()),
+            Err(RuntimeError::Denied(_))
+        ));
+        let resumed = store.run_goal(&workspace.id, "test-client", request())?;
+        assert_eq!(resumed["acquired"], true);
+        assert_eq!(resumed["goalId"], initial["goalId"]);
+        assert_eq!(resumed["revision"], initial["revision"]);
+        assert!(resumed.get("leaseToken").is_none());
+        let checkpoint = || {
+            serde_json::from_value(json!({
+                "goalId":id,"expectedRevision":initial["revision"],"currentPhase":"working",
+                "summary":"Continue without worker ownership","nextAction":"continue"
             }))
             .unwrap()
         };
         assert!(
             store
-                .run_goal(&workspace.id, "test-client", request(false))
+                .checkpoint_goal(&workspace.id, "other-client", checkpoint())
                 .is_err()
         );
-        assert!(matches!(
-            store.run_goal(&workspace.id, "other-client", request(true)),
-            Err(RuntimeError::Denied(_))
-        ));
-        let resumed = store.run_goal(&workspace.id, "test-client", request(true))?;
-        assert_eq!(resumed["acquired"], true);
-        assert_eq!(resumed["goalId"], initial["goalId"]);
-        assert_eq!(resumed["revision"], initial["revision"]);
-        assert_eq!(resumed["leaseGeneration"], 2);
-        assert_ne!(resumed["leaseToken"], initial["leaseToken"]);
+        let saved = store.checkpoint_goal(&workspace.id, "test-client", checkpoint())?;
+        assert_eq!(saved["revision"], 2);
+        assert_eq!(saved["trackedTasks"][0]["taskId"], "fixture-job");
+        assert_eq!(
+            saved["lastCheckpoint"]["activeTaskIds"],
+            json!(["fixture-job"])
+        );
         assert!(
             store
-                .run_goal(&workspace.id, "test-client", request(true))
+                .checkpoint_goal(&workspace.id, "test-client", checkpoint())
                 .is_err()
         );
-        let proof = |goal: &Value| {
-            serde_json::from_value::<GoalLeaseProof>(json!({
-            "goalId": goal["goalId"], "leaseGeneration": goal["leaseGeneration"], "leaseToken": goal["leaseToken"]
-        })).unwrap()
-        };
-        let db = store.connection()?;
-        assert!(
-            verify_file_mutation_lease(&db, &workspace.id, "test-client", Some(&proof(&initial)))
-                .is_err()
-        );
-        verify_file_mutation_lease(&db, &workspace.id, "test-client", Some(&proof(&resumed)))?;
         Ok(())
     }
 
     #[test]
-    fn rolling_workspace_reservation_blocks_new_goals_until_the_schedule_is_terminal() -> Result<()>
-    {
+    fn scheduled_goal_does_not_reserve_workspace() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let root = tempfile::tempdir()?;
         let store = Store::open(profile.path())?;
@@ -2148,10 +2063,8 @@ mod tests {
             )?;
         }
 
-        assert!(matches!(
-            store.run_goal(&workspace.id, "test-client", request("other")),
-            Err(RuntimeError::Conflict(_))
-        ));
+        let other = store.run_goal(&workspace.id, "test-client", request("other"))?;
+        assert_eq!(other["acquired"], true);
         store.connection()?.execute(
             "UPDATE goal_scheduled_continuations SET status = 'cancelled'",
             [],

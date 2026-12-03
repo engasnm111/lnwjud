@@ -148,7 +148,7 @@ async function verifyHost(binary, data, workspace, fixture, HttpWatcherTransport
           acceptanceCriteria: [{ id: 'ready', title: 'Verify the result' }],
         });
         const checkpoint = await mcp.call('checkpoint_goal', {
-          goalId: goal.goalId, leaseToken: goal.leaseToken, expectedRevision: goal.revision,
+          goalId: goal.goalId, expectedRevision: goal.revision,
           currentPhase: 'Review ready', summary: 'Fixture checkpoint',
           blockers: [], nextAction: 'Verify the result', evidence: [],
           stepUpdates: [{ stepId: 'review', status: 'completed' }],

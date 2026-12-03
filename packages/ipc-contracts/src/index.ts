@@ -138,7 +138,7 @@ export interface PonytailGoalPolicySummary {
   readonly effectiveMode: PonytailMode;
   readonly effectiveSource: PonytailPolicySource;
   readonly editable: boolean;
-  readonly editBlockedReason: 'live_lease' | 'live_continuation' | 'live_mutation' | null;
+  readonly editBlockedReason: 'live_mutation' | null;
 }
 
 export interface DoctorGoalOption {

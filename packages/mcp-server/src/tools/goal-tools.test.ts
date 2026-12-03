@@ -32,34 +32,18 @@ describe('durable goal MCP tools', () => {
     expect(byName.get('finish_goal')).toMatchObject({ permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: false } });
     expect(byName.get('cancel_goal')).toMatchObject({ permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: true } });
     expect(byName.get('reconcile_goals')).toMatchObject({ permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true } });
-    expect(byName.get('finish_goal')?.description).toContain('must be called before any completion report');
-    expect(byName.get('finish_goal')?.description).toContain('even when scheduling was disabled');
-    expect(byName.get('finish_goal')?.description).toContain('completionState=pending_native_cleanup');
-    expect(byName.get('finish_goal')?.description).toContain('call finish_goal again');
-    expect(byName.get('cancel_goal')?.description).toContain('aborts in-flight fenced MCP requests');
-    expect(byName.get('cancel_goal')?.description).toContain('status=skipped');
-    expect(byName.get('cancel_goal')?.description).toContain('provider that is unavailable');
-    expect(byName.get('run_goal')?.description).toContain('acquire the existing durable Goal when working through it');
-    expect(byName.get('run_goal')?.description).toContain('hourly recurring watchdog');
-    expect(byName.get('run_goal')?.description).toContain('scheduledContinuation=auto');
-    expect(byName.get('run_goal')?.description).toContain('without waiting for the user to type continue/ทำต่อ');
-    expect(byName.get('checkpoint_goal')?.description).toContain('exactly one confirmed Native ChatGPT hourly recurring watchdog');
-    expect(byName.get('checkpoint_goal')?.description).toContain('execution mode may remain unverified');
-    expect(byName.get('checkpoint_goal')?.description).toContain('reconstruction-grade resumeContext');
-    expect(byName.get('checkpoint_goal')?.description).toContain('summary is only a headline');
-    expect(byName.get('run_goal')?.description).toContain('never substitutes browser/DOM automation');
 
-    expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key' })).toMatchObject({ ok: true, value: { scheduledContinuation: 'auto' } });
-    expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', scheduledContinuation: 'off' })).toMatchObject({ ok: true, value: { scheduledContinuation: 'off' } });
+    expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key' })).toMatchObject({ ok: true, value: { scheduledContinuation: 'off' } });
+    expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', scheduledContinuation: 'auto' })).toMatchObject({ ok: true, value: { scheduledContinuation: 'auto' } });
     expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', ponytailMode: 'full' })).toMatchObject({ ok: true, value: { ponytailMode: 'full' } });
     expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', ponytailMode: 'inherit' })).toMatchObject({ ok: false });
     expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', leaseSeconds: 5 })).toMatchObject({ ok: false });
-    expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', leaseSeconds: 600 })).toMatchObject({ ok: true });
+    expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', leaseSeconds: 600 })).toMatchObject({ ok: false });
     expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', leaseSeconds: 601 })).toMatchObject({ ok: false });
     expect(byName.get('run_goal')?.parse({ workspaceId: 'workspace-1', goalKey: 'stable-key', leaseSeconds: 3_600 })).toMatchObject({ ok: false });
     expect(byName.get('checkpoint_goal')?.parse({ goalId: 'goal-1' })).toMatchObject({ ok: false });
     expect(byName.get('checkpoint_goal')?.parse({
-      goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 1, currentPhase: 'verify', summary: 'check',
+      goalId: 'goal-1', expectedRevision: 1, currentPhase: 'verify', summary: 'check',
       stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [],
       trackedTasks: [{ taskId: 'job-1', provider: 'shell', role: 'blocking_job', cancelWithGoal: true }], ponytailMode: 'inherit',
       resumeContext: {
@@ -74,7 +58,7 @@ describe('durable goal MCP tools', () => {
       value: { ponytailMode: 'inherit', resumeContext: { commands: [{ status: 'passed', exitCode: 0 }], pendingValidation: ['Run release gate.'] } },
     });
     expect(byName.get('checkpoint_goal')?.parse({
-      goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 1, currentPhase: 'verify', summary: 'check',
+      goalId: 'goal-1', expectedRevision: 1, currentPhase: 'verify', summary: 'check',
       stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [], activeTaskIds: ['job-1'],
       trackedTasks: [{ taskId: 'job-1', provider: 'shell', role: 'blocking_job', cancelWithGoal: true }],
     })).toMatchObject({ ok: false });
@@ -114,7 +98,7 @@ describe('durable goal MCP tools', () => {
       { id: 'review-1', title: 'Reviewed reported issue', severity: 'non_blocking', state: 'resolved', reason: 'Fix verified.', source: 'independent-review' },
     ];
     const parsed = checkpointTool.parse({
-      goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 1,
+      goalId: 'goal-1', expectedRevision: 1,
       currentPhase: 'verify', summary: 'Ready to finish.', stepUpdates: [], nextAction: 'Finish.',
       blockers: [], evidence: [], trackedTasks: [], engineeringGateUpdates, engineeringReviewFindings,
     });
@@ -122,7 +106,7 @@ describe('durable goal MCP tools', () => {
     if (!parsed.ok) throw new Error('checkpoint_goal input was rejected');
 
     const aliasParsed = engineeringCheckpointTool.parse({
-      goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 1,
+      goalId: 'goal-1', expectedRevision: 1,
       currentPhase: 'verify', summary: 'Ready to finish.', stepUpdates: [], nextAction: 'Finish.',
       blockers: [], evidence: [], trackedTasks: [], engineeringGateUpdates, engineeringReviewFindings,
     });
@@ -140,7 +124,7 @@ describe('durable goal MCP tools', () => {
     expect(engineeringCheckpointTool.inputSchema).toBe(checkpointTool.inputSchema);
   });
 
-  it('returns a current Engineering binding after a checkpoint while retaining the lease', async () => {
+  it('returns a current Engineering binding after a checkpoint', async () => {
     const context = {
       actor,
       contextEconomy: new ContextEconomyRuntime(),
@@ -149,18 +133,13 @@ describe('durable goal MCP tools', () => {
       } } },
     } as unknown as McpToolContext;
     const checkpoint = tool(context, 'checkpoint_goal');
-    const input = { goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 7, currentPhase: 'work', summary: 'Continue', stepUpdates: [], nextAction: 'Work', blockers: [], evidence: [], trackedTasks: [] };
-    for (const releaseLease of [false, true]) {
-      const parsed = checkpoint.parse({ ...input, releaseLease });
-      if (!parsed.ok) throw new Error('checkpoint input was rejected');
-      const result = await checkpoint.execute(parsed.value, new AbortController().signal);
-      expect(result.ok).toBe(true);
-      if (!result.ok) throw new Error('checkpoint failed');
-      expect(result.value).toMatchObject(releaseLease ? { revision: 8 } : { engineeringTask: {
-        goalId: 'goal-1', policyDigest: 'policy-1', goalRevision: 8, userIntentRevision: 2, scopedPath: 'src', sessionId: 'session-a',
-      } });
-      if (releaseLease) expect(result.value).not.toHaveProperty('engineeringTask');
-    }
+    const input = { goalId: 'goal-1', expectedRevision: 7, currentPhase: 'work', summary: 'Continue', stepUpdates: [], nextAction: 'Work', blockers: [], evidence: [], trackedTasks: [] };
+    const parsed = checkpoint.parse(input);
+    if (!parsed.ok) throw new Error('checkpoint input was rejected');
+    const result = await checkpoint.execute(parsed.value, new AbortController().signal);
+    expect(result).toMatchObject({ ok: true, value: { engineeringTask: {
+      goalId: 'goal-1', policyDigest: 'policy-1', goalRevision: 8, userIntentRevision: 2, scopedPath: 'src', sessionId: 'session-a',
+    } } });
   });
 
   it('run_goal returns immediately and never invokes process/capability execution', async () => {
@@ -178,7 +157,7 @@ describe('durable goal MCP tools', () => {
             runRequest = request;
             return ok({
               goalId: 'goal-1', goalKey: 'stable-key', status: 'active', revision: 0, acquired: true,
-              leaseToken: 'lease-secret', leaseExpiresAt: '2026-08-26T00:10:00.000Z', currentPhase: 'created',
+              currentPhase: 'created',
               plan: { steps: [] }, completedSteps: [], pendingSteps: [], nextAction: 'Start the first short tool call.', blockers: [], activeTaskIds: [], lastCheckpoint: null,
             });
           },
@@ -192,20 +171,18 @@ describe('durable goal MCP tools', () => {
       },
     } as unknown as McpToolContext;
 
-    const startedAt = performance.now();
     const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key', objective: 'Do work', ponytailMode: 'full' }, new AbortController().signal);
-    const elapsedMs = performance.now() - startedAt;
     expect(result).toMatchObject({
       ok: true,
       value: {
         acquired: true,
         goalId: 'goal-1',
         continuationDirective: {
-          mode: 'auto',
+          mode: 'off',
           skillId: 'workspace-agents-skills/lnwjud-scheduled-continuation',
           nativeTaskHostRequired: true,
           userMustPromptAgain: false,
-          nextRequiredAction: 'checkpoint_then_ensure_one_cloud_successor',
+          nextRequiredAction: 'continue_current_run_without_successor',
         },
       },
     });
@@ -213,8 +190,6 @@ describe('durable goal MCP tools', () => {
     expect(runRequest).toMatchObject({ workspaceId: 'workspace-1', goalKey: 'stable-key', objective: 'Do work', ponytailMode: 'full' });
     expect(processStarts).toBe(0);
     expect(capabilityRuns).toBe(0);
-    expect(elapsedMs).toBeLessThan(100);
-    expect(tool(context, 'run_goal').description).toMatch(/Immediate-return/i);
   });
 
   it('auto-loads the most relevant local skill into run_goal preflight when the user did not name one', async () => {
@@ -226,7 +201,7 @@ describe('durable goal MCP tools', () => {
           async runGoal() {
             return ok({
               goalId: 'goal-auto-skill', goalKey: 'auto-skill', status: 'active', revision: 0, acquired: true,
-              leaseToken: 'lease-secret', leaseExpiresAt: '2026-09-19T00:10:00.000Z', currentPhase: 'created',
+              currentPhase: 'created',
               plan: { steps: [] }, completedSteps: [], pendingSteps: [], nextAction: 'Diagnose it.', blockers: [], activeTaskIds: [], lastCheckpoint: null,
             });
           },
@@ -294,7 +269,7 @@ describe('durable goal MCP tools', () => {
           async runGoal() {
             return ok({
               goalId: 'goal-agents', goalKey: 'agents-preflight', status: 'active', revision: 0, acquired: true,
-              leaseToken: 'lease-secret', leaseExpiresAt: '2026-09-19T00:10:00.000Z', currentPhase: 'created',
+              currentPhase: 'created',
               plan: { steps: [] }, completedSteps: [], pendingSteps: [], nextAction: 'Follow project rules.', blockers: [], activeTaskIds: [], lastCheckpoint: null,
             });
           },
@@ -345,7 +320,7 @@ describe('durable goal MCP tools', () => {
           async runGoal() {
             return ok({
               goalId: 'goal-prepared', goalKey: 'stable-key', status: 'active', revision: 2, acquired: true,
-              leaseToken: 'lease-secret', leaseExpiresAt: '2026-08-26T00:10:00.000Z', currentPhase: 'work',
+              currentPhase: 'work',
               plan: { steps: [] }, completedSteps: [], pendingSteps: [], nextAction: 'Keep working.', blockers: [], activeTaskIds: [], lastCheckpoint: { id: 'cp-1' },
             });
           },
@@ -355,7 +330,7 @@ describe('durable goal MCP tools', () => {
             return ok({
               continuationId: 'continuation-prepared', goalId: 'goal-prepared', generation: 1, sourceGoalRevision: 2,
               status: 'prepared', occurrence: 'once', destination: 'current_chat', executionPreference: 'cloud',
-              dueAt: '2026-08-26T00:25:00.000Z', rescheduleCount: 0, orphanRecoveryCount: 0, version: 0,
+              dueAt: '2026-08-26T00:25:00.000Z', rescheduleCount: 0, version: 0,
               createdAt: '2026-08-26T00:00:00.000Z', updatedAt: '2026-08-26T00:00:00.000Z',
             });
           },
@@ -363,7 +338,7 @@ describe('durable goal MCP tools', () => {
       },
     } as unknown as McpToolContext;
 
-    const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key' }, new AbortController().signal);
+    const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key', scheduledContinuation: 'auto' }, new AbortController().signal);
     expect(result).toMatchObject({
       ok: true,
       value: {
@@ -385,7 +360,7 @@ describe('durable goal MCP tools', () => {
           async runGoal() {
             return ok({
               goalId: 'goal-create-failed', goalKey: 'stable-key', status: 'active', revision: 2, acquired: true,
-              leaseToken: 'lease-secret', leaseExpiresAt: '2026-08-26T00:10:00.000Z', currentPhase: 'work',
+              currentPhase: 'work',
               plan: { steps: [{ id: 'implement', title: 'Implement', status: 'in_progress' }] }, completedSteps: [],
               pendingSteps: [{ id: 'implement', title: 'Implement', status: 'in_progress' }], nextAction: 'Keep working.', blockers: [], activeTaskIds: [], lastCheckpoint: { id: 'cp-1' },
             });
@@ -396,7 +371,7 @@ describe('durable goal MCP tools', () => {
             return ok({
               continuationId: 'continuation-create-failed', goalId: 'goal-create-failed', generation: 2, sourceGoalRevision: 2,
               status: 'create_failed', occurrence: 'once', destination: 'current_chat', executionPreference: 'cloud',
-              dueAt: '2026-08-26T00:10:00.000Z', rescheduleCount: 0, orphanRecoveryCount: 0, version: 1,
+              dueAt: '2026-08-26T00:10:00.000Z', rescheduleCount: 0, version: 1,
               createdAt: '2026-08-26T00:00:00.000Z', updatedAt: '2026-08-26T00:00:01.000Z',
             });
           },
@@ -404,7 +379,7 @@ describe('durable goal MCP tools', () => {
       },
     } as unknown as McpToolContext;
 
-    const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key' }, new AbortController().signal);
+    const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key', scheduledContinuation: 'auto' }, new AbortController().signal);
     expect(result).toMatchObject({
       ok: true,
       value: {
@@ -429,7 +404,7 @@ describe('durable goal MCP tools', () => {
           async runGoal() {
             return ok({
               goalId: 'goal-scheduled', goalKey: 'stable-key', status: 'active', revision: 2, acquired: true,
-              leaseToken: 'lease-secret', leaseExpiresAt: '2026-08-26T00:10:00.000Z', currentPhase: 'work',
+              currentPhase: 'work',
               plan: { steps: [] }, completedSteps: [], pendingSteps: [], nextAction: 'Keep working.', blockers: [], activeTaskIds: [], lastCheckpoint: { id: 'cp-1' },
             });
           },
@@ -439,7 +414,7 @@ describe('durable goal MCP tools', () => {
             return ok({
               continuationId: 'continuation-scheduled', goalId: 'goal-scheduled', generation: 1, sourceGoalRevision: 2,
               status: 'scheduled', occurrence: 'once', destination: 'current_chat', executionPreference: 'cloud', confirmedRunsOn: 'cloud',
-              dueAt: '2026-08-26T00:25:00.000Z', nativeTaskId: 'native-task-1', rescheduleCount: 0, orphanRecoveryCount: 0, version: 1,
+              dueAt: '2026-08-26T00:25:00.000Z', nativeTaskId: 'native-task-1', rescheduleCount: 0, version: 1,
               createdAt: '2026-08-26T00:00:00.000Z', updatedAt: '2026-08-26T00:00:01.000Z',
             });
           },
@@ -447,7 +422,7 @@ describe('durable goal MCP tools', () => {
       },
     } as unknown as McpToolContext;
 
-    const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key' }, new AbortController().signal);
+    const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key', scheduledContinuation: 'auto' }, new AbortController().signal);
     expect(result).toMatchObject({
       ok: true,
       value: {
@@ -469,7 +444,7 @@ describe('durable goal MCP tools', () => {
           async runGoal() {
             return ok({
               goalId: 'goal-unverified', goalKey: 'stable-key', status: 'active', revision: 2, acquired: true,
-              leaseToken: 'lease-secret', leaseExpiresAt: '2026-08-26T00:10:00.000Z', currentPhase: 'work',
+              currentPhase: 'work',
               plan: { steps: [] }, completedSteps: [], pendingSteps: [], nextAction: 'Keep working.', blockers: [], activeTaskIds: [], lastCheckpoint: { id: 'cp-1' },
             });
           },
@@ -479,7 +454,7 @@ describe('durable goal MCP tools', () => {
             return ok({
               continuationId: 'continuation-unverified', goalId: 'goal-unverified', generation: 1, sourceGoalRevision: 2,
               status: 'scheduled', occurrence: 'once', destination: 'current_chat', executionPreference: 'cloud', confirmedRunsOn: 'unverified',
-              dueAt: '2026-08-26T00:25:00.000Z', nativeTaskId: 'native-task-unverified', rescheduleCount: 0, orphanRecoveryCount: 0, version: 1,
+              dueAt: '2026-08-26T00:25:00.000Z', nativeTaskId: 'native-task-unverified', rescheduleCount: 0, version: 1,
               createdAt: '2026-08-26T00:00:00.000Z', updatedAt: '2026-08-26T00:00:01.000Z',
             });
           },
@@ -487,7 +462,7 @@ describe('durable goal MCP tools', () => {
       },
     } as unknown as McpToolContext;
 
-    const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key' }, new AbortController().signal);
+    const result = await tool(context, 'run_goal').execute({ workspaceId: 'workspace-1', goalKey: 'stable-key', scheduledContinuation: 'auto' }, new AbortController().signal);
     expect(result).toMatchObject({
       ok: true,
       value: {
@@ -509,7 +484,7 @@ describe('durable goal MCP tools', () => {
           async runGoal() {
             return ok({
               goalId: 'goal-off', goalKey: 'stable-key', status: 'active', revision: 2, acquired: true,
-              leaseToken: 'lease-secret', leaseExpiresAt: '2026-08-26T00:10:00.000Z', currentPhase: 'work',
+              currentPhase: 'work',
               plan: { steps: [] }, completedSteps: [], pendingSteps: [], nextAction: 'Keep working.', blockers: [], activeTaskIds: [], lastCheckpoint: { id: 'cp-1' },
             });
           },
@@ -561,7 +536,6 @@ describe('durable goal MCP tools', () => {
 
     const result = await tool(context, 'finish_goal').execute({
       goalId: 'goal-1',
-      leaseToken: 'lease-token',
       expectedRevision: 3,
       status: 'completed',
       summary: 'done',
@@ -585,16 +559,15 @@ describe('durable goal MCP tools', () => {
     expect(finishes).toBe(1);
   });
 
-  it('never exposes leaseToken or sensitive goal text through activity records', async () => {
+  it('redacts sensitive Goal text from activity records', async () => {
     const events: ActivitySinkEvent[] = [];
-    const leaseToken = 'lease-token-SUPERSECRET';
     const activityTracker = new ActivityTracker({ async record(event): Promise<void> { events.push(event); } });
     const registry = new ToolRegistry({
       goals: {
         async runGoal() {
           return ok({
             goalId: 'goal-1', goalKey: 'stable-key', status: 'active', revision: 0, acquired: true,
-            leaseToken, leaseExpiresAt: '2026-08-26T00:10:00.000Z', currentPhase: 'created', plan: { steps: [] },
+            currentPhase: 'created', plan: { steps: [] },
             completedSteps: [], pendingSteps: [], nextAction: 'continue', blockers: [], activeTaskIds: [], lastCheckpoint: null,
           });
         },
@@ -609,15 +582,14 @@ describe('durable goal MCP tools', () => {
     });
     expect(started.isError).not.toBe(true);
     const checkpointed = await registry.invoke('checkpoint_goal', {
-      goalId: 'goal-1', leaseToken, expectedRevision: 0, currentPhase: 'verify', summary: 'token=summary-secret', stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [], activeTaskIds: [],
+      goalId: 'goal-1', expectedRevision: 0, currentPhase: 'verify', summary: 'token=summary-secret', stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [], activeTaskIds: [],
     });
     expect(checkpointed.isError).not.toBe(true);
     const aliasCheckpointed = await registry.invoke('checkpoint_goal_engineering', {
-      goalId: 'goal-1', leaseToken, expectedRevision: 1, currentPhase: 'verify', summary: 'token=alias-summary-secret', stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [], activeTaskIds: [],
+      goalId: 'goal-1', expectedRevision: 1, currentPhase: 'verify', summary: 'token=alias-summary-secret', stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [], activeTaskIds: [],
     });
     expect(aliasCheckpointed.isError).not.toBe(true);
     const serialized = JSON.stringify(events);
-    expect(serialized).not.toContain(leaseToken);
     expect(serialized).not.toContain('objective-secret');
     expect(serialized).not.toContain('summary-secret');
     expect(serialized).not.toContain('alias-summary-secret');
@@ -644,7 +616,7 @@ describe('durable goal MCP tools', () => {
     expect(JSON.stringify(runSchema)).toContain('scheduledContinuation');
     expect(JSON.stringify(checkpointSchema)).toContain('expectedRevision');
     expect(JSON.stringify(checkpointSchema)).toContain('expectedUserIntentRevision');
-    expect(JSON.stringify(checkpointSchema)).toContain('releaseLease');
+    expect(JSON.stringify(checkpointSchema)).not.toContain('releaseLease');
     expect(registry.describeInputJsonSchema('checkpoint_goal_engineering')).toEqual(registry.describeInputJsonSchema('checkpoint_goal'));
     expect(JSON.stringify(planSchema)).toContain('steps');
     expect(JSON.stringify(capsuleSchema)).toContain('expectedUserIntentRevision');

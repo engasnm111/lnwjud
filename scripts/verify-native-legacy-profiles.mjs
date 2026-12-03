@@ -301,8 +301,7 @@ async function verifyLegacyCleanup(dataPath, workspace, legacyProfile) {
 
     const lease = await call('run_goal', { goalKey: 'existing-schedule' });
     assert.equal(lease.acquired, true);
-    const complete = () => call('finish_goal', { goalId, status: 'completed', leaseToken: lease.leaseToken,
-      expectedRevision: lease.revision, summary: 'Fixture complete', evidence: [] });
+    const complete = () => call('finish_goal', { goalId, status: 'completed', expectedRevision: lease.revision, summary: 'Fixture complete', evidence: [] });
     const beforeReceipt = await complete();
     assert.equal(beforeReceipt.error.code, 'CONFLICT');
     assert.match(beforeReceipt.error.message, /non-runnable/);
@@ -346,12 +345,18 @@ async function verifyLegacyEngineering(call, dataPath) {
   assert.equal(status.revision, 4);
   assert.equal((await start({})).error.code, 'CONFLICT');
   assert.match((await start({ adoptLegacyRevision: 3 })).error.message, /revision changed/);
-  assert.match((await start({ adoptLegacyRevision: 4 })).error.message, /previous lease/);
   assert.equal((await start({ adoptLegacyRevision: 4, scopedPath: 'unrelated' })).error.code, 'PERMISSION_DENIED');
   const fixture = new DatabaseSync(join(dataPath, 'lnwjud.sqlite'));
   try {
     fixture.function('lnwjud_goal_contract_schema', { deterministic: true }, () => 3);
-    fixture.prepare("UPDATE goals SET lease_expires_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(goalId);
+    const observed = new Date().toISOString();
+    fixture.prepare(`INSERT INTO goal_fenced_mutation_calls
+      (call_id, goal_id, lease_generation, started_at, heartbeat_at, expires_at)
+      VALUES ('unresolved-adoption-writer', ?, 7, ?, ?, ?)`)
+      .run(goalId, observed, observed, observed);
+    assert.equal((await start({ adoptLegacyRevision: 4 })).error.code, 'CONFLICT');
+    fixture.prepare("UPDATE goal_fenced_mutation_calls SET completed_at = ? WHERE call_id = 'unresolved-adoption-writer'")
+      .run(observed);
   } finally {
     fixture.close();
   }
@@ -359,7 +364,7 @@ async function verifyLegacyEngineering(call, dataPath) {
   assert.equal(adopted.goalId, goalId);
   assert.equal(adopted.acquired, true);
   assert.equal(adopted.revision, 5);
-  assert.equal(adopted.leaseGeneration, 8);
+  assert.equal('leaseGeneration' in adopted, false);
   assert.equal(adopted.userIntentRevision, 3);
   assert.deepEqual(adopted.plan, before.plan);
   assert.deepEqual(adopted.acceptanceCriteria, before.acceptanceCriteria);
@@ -372,7 +377,7 @@ async function verifyLegacyEngineering(call, dataPath) {
   assert.equal(integration.evidence, undefined);
   assert.equal(integration.basedOnUserIntentRevision, 3);
   assert.equal((await start({ adoptLegacyRevision: 4 })).error.code, 'CONFLICT');
-  assert.equal((await start({})).acquired, false);
+  assert.equal((await start({})).acquired, true);
   const current = await call('get_goal', { goalId });
   assert.deepEqual(current.lastCheckpoint.resumeContext, previousResume);
   assert.equal(current.lastCheckpoint.revision, 5);
@@ -387,17 +392,17 @@ async function verifyLegacyEngineering(call, dataPath) {
   } finally {
     archived.close();
   }
-  console.log('Imported Engineering workflow retained its scope, lease guard, checks, plan, and historical evidence.');
+  console.log('Imported Engineering workflow retained its scope, checks, plan, and historical evidence.');
 }
 
 async function verifyRecurringClaim(call, dataPath, legacyProfile, originalDueAt) {
   const claim = (extra = {}) => call('claim_scheduled_continuation', {
-    continuationId, goalId, workspaceId: 'recorded-workspace', leaseSeconds: 600, ...extra,
+    continuationId, goalId, workspaceId: 'recorded-workspace', ...extra,
   });
-  const checkpoint = (lease, revision, releaseLease) => call('checkpoint_goal', {
-    goalId, leaseToken: lease.leaseToken, expectedRevision: revision,
+  const checkpoint = (revision) => call('checkpoint_goal', {
+    goalId, expectedRevision: revision,
     currentPhase: 'Continue imported goal', summary: 'Recorded migration fixture', nextAction: 'Use the same hourly task',
-    blockers: [], evidence: [], stepUpdates: [], releaseLease,
+    blockers: [], evidence: [], stepUpdates: [],
   });
   assert.equal((await claim({ goalId: 'different-goal' })).error.code, 'CONFLICT');
   assert.equal((await claim({ workspaceId: 'different-workspace' })).error.code, 'CONFLICT');
@@ -415,7 +420,7 @@ async function verifyRecurringClaim(call, dataPath, legacyProfile, originalDueAt
       VALUES ('recorded-workspace', 3, 'old-writer', ?)`)
       .run(Date.now() + 60_000);
     const before = await readFile(writerPath);
-    assert.equal((await claim()).outcome, 'worker_busy_noop');
+    assert.equal((await claim()).outcome, 'workspace_busy_noop');
     assert.deepEqual(await readFile(writerPath), before, 'Claim wrote to the original writer database');
     writer.prepare('UPDATE workspace_writer_leases SET lease_id = NULL, expires_at = 0').run();
   } finally {
@@ -423,43 +428,34 @@ async function verifyRecurringClaim(call, dataPath, legacyProfile, originalDueAt
   }
   const first = await claim();
   assert.equal(first.outcome, 'recurring_acquired');
-  assert.equal(first.acquisition, 'normal');
   assert.equal(first.continuation.nativeTaskId, taskId);
   assert.equal(first.continuation.dueAt, originalDueAt);
-  assert.equal((await claim()).outcome, 'worker_busy_noop');
+  assert.equal((await claim()).outcome, 'already_claimed');
 
   const database = new DatabaseSync(join(dataPath, 'lnwjud.sqlite'));
   database.function('lnwjud_goal_contract_schema', { deterministic: true }, () => 3);
   const observed = new Date().toISOString();
   try {
-    database.prepare('UPDATE goals SET lease_heartbeat_at = ? WHERE id = ?')
-      .run(new Date(Date.now() - 90_000).toISOString(), goalId);
     database.prepare(`INSERT INTO goal_fenced_mutation_calls
       (call_id, goal_id, lease_generation, started_at, heartbeat_at, expires_at)
       VALUES ('unresolved-fixture-writer', ?, ?, ?, ?, ?)`)
-      .run(goalId, first.leaseGeneration, observed, observed, new Date(Date.now() + 30_000).toISOString());
-    assert.equal((await claim()).outcome, 'worker_busy_noop');
+      .run(goalId, 1, observed, observed, new Date(Date.now() + 30_000).toISOString());
+    assert.equal((await claim()).outcome, 'workspace_busy_noop');
     database.prepare("UPDATE goal_fenced_mutation_calls SET completed_at = ? WHERE call_id = 'unresolved-fixture-writer'")
       .run(observed);
   } finally {
     database.close();
   }
 
-  const recovered = await claim();
-  assert.equal(recovered.outcome, 'recurring_acquired');
-  assert.equal(recovered.acquisition, 'orphan_recovered');
-  assert.equal(recovered.runKey, first.runKey);
-  assert.equal(recovered.leaseGeneration, first.leaseGeneration + 1);
-  assert.equal((await checkpoint(first, recovered.goal.revision, false)).error.code, 'CONFLICT');
-  const handoff = await checkpoint(recovered, recovered.goal.revision, true);
-  assert.equal(handoff.currentPhase, 'Continue imported goal');
   const resumed = await claim();
-  assert.equal(resumed.outcome, 'recurring_acquired');
+  assert.equal(resumed.outcome, 'already_claimed');
   assert.equal(resumed.runKey, first.runKey);
   assert.equal(resumed.continuation.nativeTaskId, taskId);
   assert.equal(resumed.continuation.dueAt, originalDueAt);
-  assert.equal((await checkpoint(resumed, resumed.goal.revision, true)).status, 'active');
-  console.log('Imported hourly schedule resumed, refused an unresolved writer, and recovered within the same interval without replacing its native task.');
+  const handoff = await checkpoint(first.goal.revision);
+  assert.equal(handoff.currentPhase, 'Continue imported goal');
+  assert.equal((await checkpoint(first.goal.revision)).error.code, 'CONFLICT');
+  console.log('Imported hourly schedule delivered once, preserved its exact task, and kept unresolved legacy writes protected.');
 }
 
 function execute(...args) {

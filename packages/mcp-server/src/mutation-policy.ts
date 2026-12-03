@@ -113,7 +113,7 @@ export function inspectMutationOperation(
     case 'automation_create':
       return boundedWrite('automation_create persists a bounded plan beneath an already leased Goal');
     case 'automation_run':
-      return opaque('automation_run may launch the next stored shell milestone under the current Goal lease');
+      return opaque('automation_run may launch the next stored shell milestone under its current automation run revision');
     case 'automation_control':
       return opaque('automation_control changes execution state and cancellation can terminate the root Goal');
     case 'automation_finalize':

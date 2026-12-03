@@ -156,7 +156,6 @@ export function createRuntimeSuccessServices(calls: string[]): McpApplicationSer
         status: 'active', revision: 0, userIntentRevision: 0, currentPhase: 'smoke',
         plan: { steps: [] }, acceptanceCriteria: [], iterationPolicy: { mode: 'outcome', maxIterations: 0, currentIteration: 0, stopOnNoNewEvidence: true },
         completedSteps: [], pendingSteps: [], nextAction: 'continue smoke', blockers: [], activeTaskIds: [], trackedTasks: [], lastCheckpoint: null,
-        leaseGeneration: 1, leaseActivitySeq: 0,
         engineering: {
           schemaVersion: 1, primaryTaskKind: 'bugfix', riskTier: 'high', policyDigest: 'engineering-policy-smoke', deliveryScope: 'local', gates: [],
         },
@@ -166,11 +165,9 @@ export function createRuntimeSuccessServices(calls: string[]): McpApplicationSer
       if (method === 'getContextCapsule') return null;
       if (method === 'recordDeliveryReceipt') return { id: 'receipt-1', goalId: 'goal-1', channel: 'smoke', state: 'reserved', basedOnUserIntentRevision: 0, createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString() };
       if (method === 'createContextCapsule') return { capsule: { id: 'capsule-1', goalId: 'goal-1', sourceGoalRevision: 0, sourceUserIntentRevision: 0, payload: {}, createdAt: new Date(0).toISOString() }, goal: { ...goal, revision: 1, currentContextCapsuleId: 'capsule-1' } };
-      return method === 'runGoal' ? { ...goal, acquired: true, leaseToken: 'lease-token' } : goal;
+      return method === 'runGoal' ? { ...goal, acquired: true } : goal;
     }),
-    scheduledContinuations: serviceProxy('scheduledContinuations', calls, (method) => method === 'authorizeWorkspaceMutation'
-      ? { allowed: true }
-      : { continuationId: 'continuation-1', status: 'scheduled', version: 1 }),
+    scheduledContinuations: serviceProxy('scheduledContinuations', calls, () => ({ continuationId: 'continuation-1', status: 'scheduled', version: 1 })),
     extensions: serviceProxy('extensions', calls, (method) => {
       if (method === 'listSkills') return { skills: [] };
       if (method === 'readSkill') return { id: 'skill-1', name: 'Smoke', description: 'Smoke', source: 'workspace', path: 'SKILL.md', content: '# Smoke' };

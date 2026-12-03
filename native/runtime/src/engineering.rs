@@ -47,8 +47,6 @@ pub(crate) struct StartTask {
     #[schemars(length(min = 1, max = 4096))]
     objective: String,
     scoped_path: Option<PathBuf>,
-    #[schemars(range(min = 30, max = 600))]
-    lease_seconds: Option<i64>,
     adopt_legacy_revision: Option<i64>,
 }
 
@@ -62,7 +60,6 @@ pub(crate) struct TaskStatus {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct InspectDiff {
     pub goal_id: String,
-    pub lease_token: String,
     pub expected_revision: i64,
     pub expected_user_intent_revision: Option<i64>,
 }
@@ -559,14 +556,6 @@ pub(crate) fn start_task(
     actor: &str,
     request: StartTask,
 ) -> Result<Value> {
-    if request
-        .lease_seconds
-        .is_some_and(|seconds| !(30..=600).contains(&seconds))
-    {
-        return Err(RuntimeError::Input(
-            "leaseSeconds must be between 30 and 600".to_owned(),
-        ));
-    }
     let id = &files.workspace().id;
     let existing = match store.get_goal(
         id,
@@ -670,7 +659,6 @@ pub(crate) fn start_task(
                     .as_str()
                     .ok_or(RuntimeError::Unavailable)?,
                 expected_revision,
-                lease_seconds: request.lease_seconds.unwrap_or(300),
                 metadata: &metadata,
             },
         );
@@ -678,7 +666,6 @@ pub(crate) fn start_task(
     let request = RunGoal::from_engineering(
         request.goal_key,
         request.objective,
-        request.lease_seconds,
         workflow["workflow"].clone(),
     )?;
     store.run_prepared_goal(id, actor, request, Some(metadata))
@@ -1640,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn engineering_tasks_store_a_prepared_plan_under_the_goal_lease() -> Result<()> {
+    fn engineering_tasks_preserve_prepared_plan_on_resume() -> Result<()> {
         let project = tempfile::tempdir()?;
         git2::Repository::init(project.path())
             .expect("create an engineering verification repository");
@@ -1662,7 +1649,6 @@ mod tests {
             goal_key: "engineering-fixture".to_owned(),
             objective: "Refactor code that opens the database".to_owned(),
             scoped_path: None,
-            lease_seconds: Some(60),
             adopt_legacy_revision: None,
         };
         let started = start_task(&store, &files, "fixture", start())?;
@@ -1682,7 +1668,7 @@ mod tests {
                 .contains(&json!("restart_persistence"))
         );
         let finish = serde_json::from_value(json!({
-            "goalId": goal_id, "leaseToken": started["leaseToken"], "expectedRevision": 0,
+            "goalId": goal_id, "expectedRevision": 0,
             "status": "completed", "summary": "Unverified completion",
         }))
         .unwrap();
@@ -1692,7 +1678,6 @@ mod tests {
         ));
         let observe = || InspectDiff {
             goal_id: goal_id.to_owned(),
-            lease_token: started["leaseToken"].as_str().unwrap().to_owned(),
             expected_revision: 0,
             expected_user_intent_revision: None,
         };
@@ -1712,7 +1697,7 @@ mod tests {
         );
         assert_eq!(
             start_task(&store, &files, "fixture", start())?["acquired"],
-            false
+            true
         );
         fs::write(
             project.path().join("AGENTS.md"),

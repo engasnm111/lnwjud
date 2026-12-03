@@ -1,7 +1,7 @@
 import type { EngineeringPreparationService } from './engineering/engineering-preparation-service.js';
 import { reconcileEngineeringMetadata, sameEngineeringMetadataContract, engineeringMetadataCheckpointDetails } from './engineering/engineering-reconciliation.js';
 import { engineeringGoalMetadata } from './engineering/engineering-workflow.js';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   GoalStateError,
   evaluateGoalReadiness,
@@ -23,7 +23,6 @@ import {
   type EngineeringGateEvidence,
   type EngineeringGateStatus,
   type EngineeringReviewFinding,
-  type GoalLeaseRecoveryEvidence,
   type GoalReconciliationReason,
   type GoalPlan,
   type GoalPlanStep,
@@ -53,9 +52,6 @@ import {
 } from './goal-task-cancellation-service.js';
 import type { GoalRequestCancellationPort, GoalRequestCancellationResult } from './goal-request-cancellation-service.js';
 
-export const DEFAULT_GOAL_LEASE_SECONDS = 600;
-export const MIN_GOAL_LEASE_SECONDS = 30;
-export const MAX_GOAL_LEASE_SECONDS = 600;
 
 const MAX_OWNER_CLIENT_ID = 128;
 const MAX_GOAL_KEY = 128;
@@ -113,7 +109,6 @@ export interface RunGoalRequest {
   readonly iterationPolicy?: GoalIterationPolicyInput;
   readonly engineering?: EngineeringGoalMetadata;
   readonly ponytailMode?: GoalPonytailModeOverride;
-  readonly leaseSeconds?: number;
   readonly workflow?: StoredWorkflowMetadata;
 }
 
@@ -121,11 +116,6 @@ export interface GetGoalRequest {
   readonly goalId?: string;
   readonly workspaceId?: string;
   readonly goalKey?: string;
-}
-
-export interface ValidateGoalLeaseRequest {
-  readonly goalId: string;
-  readonly leaseToken: string;
 }
 
 export interface EngineeringGateUpdate {
@@ -137,7 +127,6 @@ export interface EngineeringGateUpdate {
 
 export interface CheckpointGoalRequest {
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly expectedUserIntentRevision?: number;
   readonly currentPhase: string;
@@ -153,12 +142,10 @@ export interface CheckpointGoalRequest {
   readonly engineeringReviewFindings?: readonly EngineeringReviewFinding[];
   readonly engineering?: EngineeringGoalMetadata;
   readonly ponytailMode?: GoalPonytailModeOverride;
-  readonly releaseLease?: boolean;
 }
 
 export interface UpdateGoalPlanRequest {
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly expectedUserIntentRevision?: number;
   readonly steps: readonly GoalPlanStep[];
@@ -173,7 +160,6 @@ export interface GoalAcceptanceUpdate {
 
 export interface UpdateGoalAcceptanceRequest {
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly expectedUserIntentRevision?: number;
   readonly updates: readonly GoalAcceptanceUpdate[];
@@ -182,7 +168,6 @@ export interface UpdateGoalAcceptanceRequest {
 
 export interface ReviseGoalIntentRequest {
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly expectedUserIntentRevision: number;
   readonly steering: string;
@@ -192,7 +177,6 @@ export interface ReviseGoalIntentRequest {
 
 export interface CreateGoalContextCapsuleRequest {
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly expectedUserIntentRevision: number;
   readonly userSteering?: readonly string[];
@@ -215,7 +199,6 @@ export interface RecordGoalDeliveryRequest {
 
 export interface AdvanceGoalIterationRequest {
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly expectedUserIntentRevision: number;
   readonly evidenceAdded: boolean;
@@ -224,7 +207,6 @@ export interface AdvanceGoalIterationRequest {
 
 export interface FinishGoalRequest {
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly status: GoalTerminalStatus;
   readonly summary: string;
@@ -251,7 +233,6 @@ export type GoalReconciliationDisposition =
   | 'eligible'
   | 'reconciled'
   | 'not_active'
-  | 'live_lease'
   | 'live_worker'
   | 'liveness_unavailable'
   | 'liveness_untrusted'
@@ -313,9 +294,6 @@ export interface GoalSnapshot {
   readonly trackedTasks: readonly GoalTrackedTask[];
   readonly ponytailMode: GoalPonytailModeOverride;
   readonly lastCheckpoint: GoalCheckpointRecord | null;
-  readonly leaseGeneration: number;
-  readonly leaseActivitySeq: number;
-  readonly leaseExpiresAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly terminalSummary?: string;
@@ -350,9 +328,6 @@ export interface CancelGoalResult extends GoalSnapshot {
 
 export interface RunGoalResult extends Omit<GoalSnapshot, 'workspaceId' | 'objective' | 'createdAt' | 'updatedAt' | 'terminalSummary' | 'terminalEvidence' | 'terminalAt'> {
   readonly acquired: boolean;
-  readonly leaseToken?: string;
-  readonly retryAfterSeconds?: number;
-  readonly leaseRecovery?: 'stale_worker_recovered';
 }
 
 export interface ListGoalsResult {
@@ -376,7 +351,7 @@ export interface GoalContinuationServiceOptions {
   readonly scheduledContinuations?: Pick<ScheduledContinuationRepository, 'markGoalFinishedForScheduledContinuation' | 'getLiveScheduledContinuation'>;
   readonly workerLiveness?: ScheduledContinuationWorkerLivenessPort;
   readonly taskCancellation?: Pick<GoalTaskCancellationPort, 'cancelForGoal'>;
-  readonly requestCancellation?: Pick<GoalRequestCancellationPort, 'cancelForGoal' | 'admitRecoveredGeneration'>;
+  readonly requestCancellation?: Pick<GoalRequestCancellationPort, 'cancelForGoal' | 'reopenAfterRecovery'>;
 }
 
 export class GoalContinuationService {
@@ -386,7 +361,7 @@ export class GoalContinuationService {
   private readonly scheduledContinuations: Pick<ScheduledContinuationRepository, 'markGoalFinishedForScheduledContinuation' | 'getLiveScheduledContinuation'> | undefined;
   private readonly workerLiveness: ScheduledContinuationWorkerLivenessPort | undefined;
   private readonly taskCancellation: Pick<GoalTaskCancellationPort, 'cancelForGoal'> | undefined;
-  private readonly requestCancellation: Pick<GoalRequestCancellationPort, 'cancelForGoal' | 'admitRecoveredGeneration'> | undefined;
+  private readonly requestCancellation: Pick<GoalRequestCancellationPort, 'cancelForGoal' | 'reopenAfterRecovery'> | undefined;
 
   public constructor(
     private readonly workspaces: WorkspaceRepository,
@@ -420,48 +395,13 @@ export class GoalContinuationService {
       const iterationPolicy = request.iterationPolicy === undefined ? undefined : normalizeIterationPolicyInput(request.iterationPolicy);
       const ponytailMode = request.ponytailMode === undefined ? undefined : normalizeGoalPonytailModeOverride(request.ponytailMode);
       if (existing !== null && ponytailMode !== undefined && ponytailMode !== (existing.ponytailMode ?? 'inherit')) {
-        return err(appError('INVALID_INPUT', 'ponytailMode can only change through a leased goal checkpoint'));
+        return err(appError('INVALID_INPUT', 'ponytailMode can only change through a goal checkpoint'));
       }
-      const leaseSeconds = normalizeLeaseSeconds(request.leaseSeconds);
-      let recoveryEvidence: GoalLeaseRecoveryEvidence | undefined;
-      if (existing?.status === 'active' && existing.leaseExpiresAt !== undefined && this.workerLiveness !== undefined) {
-        const expiresAtMs = Date.parse(existing.leaseExpiresAt);
-        if (Number.isFinite(expiresAtMs) && expiresAtMs > this.now().getTime()) {
-          try {
-            // Observe real fenced worker/task liveness even when this goal has no
-            // scheduled continuation. A foreground worker can disappear while
-            // leaving a long lease behind; requiring a watchdog here made that
-            // lease impossible to recover until its TTL expired.
-            const trackedTasks = existing.trackedTasks ?? existing.activeTaskIds.map((taskId) => ({
-              taskId,
-              provider: 'legacy_auto' as const,
-              role: 'blocking_job' as const,
-              cancelWithGoal: true as const,
-            }));
-            const observed = await this.workerLiveness.observe(existing.id, trackedTasks);
-            recoveryEvidence = {
-              trustworthy: observed.trustworthy,
-              observedAt: observed.observedAt,
-              leaseGeneration: observed.leaseGeneration,
-              leaseActivitySeq: observed.leaseActivitySeq,
-              liveFencedCallCount: observed.liveFencedCallCount,
-              blockingTaskStates: observed.blockingTaskStates
-                ?? observed.activeTaskStates?.map((entry) => ({ ...entry, provider: 'legacy_auto' as const }))
-                ?? [],
-            };
-          } catch {
-            recoveryEvidence = undefined;
-          }
-        }
-      }
-
-      const leaseToken = createLeaseToken();
-      const acquired = await this.goals.acquire({
+      const opened = await this.goals.acquire({
         goalId: randomUUID(),
         workspaceId,
         goalKey,
         ownerClientId,
-        ownerSessionId: stableOwnerSessionId(actor),
         ...(objective === undefined ? {} : { objective }),
         ...(plan === undefined ? {} : { plan }),
         ...(acceptanceCriteria === undefined ? {} : { acceptanceCriteria }),
@@ -469,26 +409,16 @@ export class GoalContinuationService {
         ...(request.engineering === undefined ? {} : { engineering: request.engineering }),
         ...(request.workflow === undefined ? {} : { workflow: request.workflow }),
         ...(ponytailMode === undefined || ponytailMode === 'inherit' ? {} : { ponytailMode }),
-        leaseTokenHash: hashLeaseToken(leaseToken),
-        leaseSeconds,
-        ...(recoveryEvidence === undefined ? {} : { recoveryEvidence }),
         now: this.now().toISOString(),
       });
-      const reconciled = acquired.acquired ? await this.reconcileEngineeringGoal(actor, acquired.goal, leaseToken) : acquired.goal;
-      const base = toRunSnapshot(reconciled);
-      return ok({
-        ...base,
-        acquired: acquired.acquired,
-        ...(acquired.acquired ? { leaseToken } : {}),
-        ...(acquired.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: acquired.retryAfterSeconds }),
-        ...(acquired.leaseRecovery === undefined ? {} : { leaseRecovery: acquired.leaseRecovery }),
-      });
+      const goal = opened.acquired ? await this.reconcileEngineeringGoal(actor, opened.goal) : opened.goal;
+      return ok({ ...toRunSnapshot(goal), acquired: opened.acquired });
     } catch (error: unknown) {
       return this.mapError(error);
     }
   }
 
-  public async recoverBlockedGoal(actor: FileActor, request: { readonly goalId: string; readonly expectedRevision: number; readonly reason: string; readonly userConfirmed: boolean; readonly leaseSeconds?: number }): Promise<Result<RunGoalResult>> {
+  public async recoverBlockedGoal(actor: FileActor, request: { readonly goalId: string; readonly expectedRevision: number; readonly reason: string; readonly userConfirmed: boolean }): Promise<Result<RunGoalResult>> {
     try {
       if (request.userConfirmed !== true) return err(appError('PERMISSION_DENIED', 'Explicit user confirmation is required for blocked goal recovery.'));
       const current = await this.goals.getById(requiredBounded(request.goalId, 'goalId', 128));
@@ -503,17 +433,13 @@ export class GoalContinuationService {
       const tasks = [...new Map(historical.filter((task) => task.role === 'blocking_job').map((task) => [`${task.provider}:${task.taskId}`, task])).values()];
       const observed = await this.workerLiveness.observe(current.id, tasks);
       const engineering = reconcileEngineeringMetadata(current.engineering, prepared.value.policy.policyDigest, prepared.value.workflow, current.userIntentRevision, current.engineering.scopedPath);
-      const leaseToken = createLeaseToken();
-      const goal = await this.goals.recoverBlocked({ goalId: current.id, checkpointId: randomUUID(), ownerClientId: stableOwnerClientId(actor), ownerSessionId: stableOwnerSessionId(actor), expectedRevision: request.expectedRevision,
-        reason: safeText(request.reason, 1024, 'recovery reason'), engineering, leaseTokenHash: hashLeaseToken(leaseToken), leaseSeconds: normalizeLeaseSeconds(request.leaseSeconds), now: this.now().toISOString(),
-        recoveryEvidence: { trustworthy: observed.trustworthy, observedAt: observed.observedAt, leaseGeneration: observed.leaseGeneration, leaseActivitySeq: observed.leaseActivitySeq, liveFencedCallCount: observed.liveFencedCallCount,
+      const goal = await this.goals.recoverBlocked({ goalId: current.id, checkpointId: randomUUID(), ownerClientId: stableOwnerClientId(actor), expectedRevision: request.expectedRevision,
+        reason: safeText(request.reason, 1024, 'recovery reason'), engineering, now: this.now().toISOString(),
+        recoveryEvidence: { trustworthy: observed.trustworthy, observedAt: observed.observedAt, liveFencedCallCount: observed.liveFencedCallCount,
           blockingTaskStates: observed.blockingTaskStates ?? observed.activeTaskStates?.map((task) => ({ ...task, provider: 'legacy_auto' as const })) ?? [] },
       });
-      if (this.requestCancellation?.admitRecoveredGeneration !== undefined
-        && !this.requestCancellation.admitRecoveredGeneration(goal.id, goal.leaseGeneration)) {
-        return err(appError('CONFLICT', 'Recovered goal request admission failed closed; inspect durable goal before retrying.'));
-      }
-      return ok({ ...toRunSnapshot(goal), acquired: true, leaseToken });
+      this.requestCancellation?.reopenAfterRecovery?.(goal.id);
+      return ok({ ...toRunSnapshot(goal), acquired: true });
     } catch (error: unknown) { return this.mapError(error); }
   }
 
@@ -545,8 +471,8 @@ export class GoalContinuationService {
       if (goal.engineering === undefined || this.workerLiveness === undefined || this.scheduledContinuations === undefined || this.engineeringPreparation === undefined) {
         return err(appError('CONFLICT', 'The host cannot verify engineering handoff for this goal'));
       }
-      if (goal.leaseExpiresAt !== undefined || await this.scheduledContinuations.getLiveScheduledContinuation(goal.id) !== null) {
-        return err(appError('CONFLICT', 'Release the goal lease with checkpoint_goal and complete scheduled continuation cleanup before handoff.', true));
+      if (await this.scheduledContinuations.getLiveScheduledContinuation(goal.id) !== null) {
+        return err(appError('CONFLICT', 'Complete scheduled continuation cleanup before handoff.', true));
       }
       const prepared = await this.engineeringPreparation.prepare(workspaceId, goal.objective, goal.engineering.scopedPath);
       if (!prepared.ok) return prepared;
@@ -559,14 +485,13 @@ export class GoalContinuationService {
       const tasks = [...new Map([...currentTasks, ...historicalTasks].filter((task) => task.role === 'blocking_job')
         .map((task) => [`${task.provider}:${task.taskId}`, task])).values()];
       const observation = await this.workerLiveness.observe(goal.id, tasks);
-      if (!observation.trustworthy || observation.leaseGeneration !== goal.leaseGeneration
-        || observation.leaseActivitySeq !== goal.leaseActivitySeq || observation.liveFencedCallCount !== 0
+      if (!observation.trustworthy || observation.liveFencedCallCount !== 0
         || tasks.some((task) => !observation.blockingTaskStates?.some((state) => state.taskId === task.taskId
           && state.provider === task.provider && state.state === 'terminal'))) {
         return err(appError('CONFLICT', 'A fenced call or tracked writer remains active or lacks a verified terminal observation.', true));
       }
       const latest = await this.goals.getById(goal.id);
-      if (latest?.revision !== revision || latest.leaseGeneration !== goal.leaseGeneration || latest.leaseExpiresAt !== undefined
+      if (latest?.revision !== revision
         || await this.scheduledContinuations.getLiveScheduledContinuation(goal.id) !== null) {
         return err(appError('CONFLICT', 'The goal changed during handoff. Refresh its checkpoint and retry.', true));
       }
@@ -607,23 +532,11 @@ export class GoalContinuationService {
     }
   }
 
-  /**
-   * Validate the current session-bound lease without renewing or mutating it.
-   * Application services use this as the single ownership fence before a
-   * goal-relative mutation; trusted host authorization is intentionally not
-   * part of this check.
-   */
-  public async validateGoalLease(actor: FileActor, request: ValidateGoalLeaseRequest): Promise<Result<GoalSnapshot>> {
-    try {
-      const goalId = requiredBounded(request.goalId, 'goalId', 128);
-      const current = await this.goals.getById(goalId);
-      if (current === null) return err(appError('INVALID_INPUT', 'Goal was not found'));
-      if (current.ownerClientId !== stableOwnerClientId(actor)) return err(appError('PERMISSION_DENIED', 'Goal belongs to another client'));
-      assertLeaseSnapshot(current, actor, request.leaseToken, this.now().toISOString());
-      return ok(toSnapshot(current));
-    } catch (error: unknown) {
-      return this.mapError(error);
-    }
+  public async requireActiveGoal(actor: FileActor, goalId: string): Promise<Result<GoalSnapshot>> {
+    const goal = await this.getGoal(actor, { goalId });
+    if (!goal.ok) return goal;
+    if (goal.value.status !== 'active') return err(appError('CONFLICT', 'Goal is already terminal'));
+    return goal;
   }
 
   public async checkpointGoal(actor: FileActor, request: CheckpointGoalRequest): Promise<Result<GoalSnapshot>> {
@@ -636,7 +549,9 @@ export class GoalContinuationService {
       if (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 0) return err(appError('INVALID_INPUT', 'expectedRevision is invalid'));
       const stepUpdates = normalizeStepUpdates(request.stepUpdates, current.plan);
       const updatedPlan = applyStepUpdates(current.plan, stepUpdates);
-      const trackedTasks = normalizeTrackedTasks(request.trackedTasks, request.activeTaskIds);
+      const trackedTasks = request.trackedTasks === undefined && request.activeTaskIds === undefined
+        ? current.trackedTasks ?? legacyTrackedTasks(current.activeTaskIds)
+        : normalizeTrackedTasks(request.trackedTasks, request.activeTaskIds);
       const resumeContext = normalizeCheckpointResumeContext(request.resumeContext);
       if (request.engineering !== undefined && (request.engineeringGateUpdates !== undefined || request.engineeringReviewFindings !== undefined)) throw new Error('engineering metadata cannot be supplied with Engineering Harness updates');
       let engineering = request.engineeringGateUpdates === undefined
@@ -655,8 +570,6 @@ export class GoalContinuationService {
         checkpointId: randomUUID(),
         goalId,
         ownerClientId,
-        ownerSessionId: stableOwnerSessionId(actor),
-        leaseTokenHash: hashLeaseToken(requiredBounded(request.leaseToken, 'leaseToken', 256)),
         expectedRevision: request.expectedRevision,
         ...(request.expectedUserIntentRevision === undefined ? {} : { expectedUserIntentRevision: request.expectedUserIntentRevision }),
         plan: updatedPlan,
@@ -671,7 +584,6 @@ export class GoalContinuationService {
         ...(resumeContext === undefined ? {} : { resumeContext }),
         ...(engineering === undefined ? {} : { engineering }),
         ponytailMode,
-        releaseLease: request.releaseLease === true,
         now: this.now().toISOString(),
       });
       return ok(toSnapshot(goal));
@@ -691,13 +603,12 @@ export class GoalContinuationService {
       const stepUpdates = plan.steps.map((step) => ({ stepId: step.id, status: step.status, ...(step.summary === undefined ? {} : { summary: step.summary }) }));
       const trackedTasks = current.trackedTasks ?? legacyTrackedTasks(current.activeTaskIds);
       const goal = await this.goals.checkpoint({
-        checkpointId: randomUUID(), goalId, ownerClientId, ownerSessionId: stableOwnerSessionId(actor),
-        leaseTokenHash: hashLeaseToken(requiredBounded(request.leaseToken, 'leaseToken', 256)), expectedRevision: request.expectedRevision,
+        checkpointId: randomUUID(), goalId, ownerClientId, expectedRevision: request.expectedRevision,
         ...(request.expectedUserIntentRevision === undefined ? {} : { expectedUserIntentRevision: request.expectedUserIntentRevision }),
         plan, currentPhase: current.currentPhase,
         summary: safeText(request.summary ?? 'Goal plan updated', MAX_SUMMARY, 'summary'), stepUpdates,
         nextAction: nextActionFromPlan(plan), blockers: current.blockers, evidence: [], activeTaskIds: blockingTaskIds(trackedTasks), trackedTasks,
-        ponytailMode: current.ponytailMode ?? null, releaseLease: false, now: this.now().toISOString(),
+        ponytailMode: current.ponytailMode ?? null, now: this.now().toISOString(),
       });
       return ok(toSnapshot(goal));
     } catch (error: unknown) { return this.mapError(error); }
@@ -713,13 +624,12 @@ export class GoalContinuationService {
       const acceptanceCriteria = applyAcceptanceUpdates(current.acceptanceCriteria, request.updates);
       const trackedTasks = current.trackedTasks ?? legacyTrackedTasks(current.activeTaskIds);
       const goal = await this.goals.checkpoint({
-        checkpointId: randomUUID(), goalId, ownerClientId, ownerSessionId: stableOwnerSessionId(actor),
-        leaseTokenHash: hashLeaseToken(requiredBounded(request.leaseToken, 'leaseToken', 256)), expectedRevision: request.expectedRevision,
+        checkpointId: randomUUID(), goalId, ownerClientId, expectedRevision: request.expectedRevision,
         ...(request.expectedUserIntentRevision === undefined ? {} : { expectedUserIntentRevision: request.expectedUserIntentRevision }),
         plan: current.plan, acceptanceCriteria, currentPhase: current.currentPhase,
         summary: safeText(request.summary ?? 'Goal acceptance criteria updated', MAX_SUMMARY, 'summary'), stepUpdates: [],
         nextAction: current.nextAction, blockers: current.blockers, evidence: [], activeTaskIds: blockingTaskIds(trackedTasks), trackedTasks,
-        ponytailMode: current.ponytailMode ?? null, releaseLease: false, now: this.now().toISOString(),
+        ponytailMode: current.ponytailMode ?? null, now: this.now().toISOString(),
       });
       return ok(toSnapshot(goal));
     } catch (error: unknown) { return this.mapError(error); }
@@ -739,14 +649,13 @@ export class GoalContinuationService {
       const engineering = staleEngineeringGates(current.engineering, request.staleEngineeringGateIds ?? [], nextUserIntentRevision);
       const now = this.now().toISOString();
       const goal = await this.goals.checkpoint({
-        checkpointId: randomUUID(), goalId, ownerClientId, ownerSessionId: stableOwnerSessionId(actor),
-        leaseTokenHash: hashLeaseToken(requiredBounded(request.leaseToken, 'leaseToken', 256)), expectedRevision: request.expectedRevision,
+        checkpointId: randomUUID(), goalId, ownerClientId, expectedRevision: request.expectedRevision,
         expectedUserIntentRevision: request.expectedUserIntentRevision, userIntentRevision: nextUserIntentRevision,
         plan: current.plan, ...(engineering === undefined ? {} : { engineering }), currentPhase: current.currentPhase,
         summary: `User steering accepted: ${steering}`,
         stepUpdates: [], nextAction: safeText(request.nextAction ?? current.nextAction, MAX_NEXT_ACTION, 'nextAction', true),
         blockers: current.blockers, evidence: [{ kind: 'note', value: steering }], activeTaskIds: blockingTaskIds(trackedTasks), trackedTasks,
-        ponytailMode: current.ponytailMode ?? null, releaseLease: false, now,
+        ponytailMode: current.ponytailMode ?? null, now,
       });
       if (this.goals.listDeliveryReceipts !== undefined && this.goals.recordDeliveryReceipt !== undefined) {
         const receipts = await this.goals.listDeliveryReceipts(goalId, 100);
@@ -771,7 +680,6 @@ export class GoalContinuationService {
       if (current === null) return err(appError('INVALID_INPUT', 'Goal was not found'));
       if (current.ownerClientId !== ownerClientId) return err(appError('PERMISSION_DENIED', 'Goal belongs to another client'));
       if (request.expectedRevision !== current.revision || request.expectedUserIntentRevision !== current.userIntentRevision) return err(appError('INVALID_INPUT', 'Goal or user intent revision is stale'));
-      assertLeaseSnapshot(current, actor, request.leaseToken, this.now().toISOString());
       const payload: GoalContextCapsulePayload = {
         objective: current.objective,
         userSteering: normalizeStrings(request.userSteering ?? [], MAX_USER_STEERING, MAX_CONTEXT_ITEM, 'userSteering'),
@@ -794,12 +702,11 @@ export class GoalContinuationService {
       });
       const trackedTasks = current.trackedTasks ?? legacyTrackedTasks(current.activeTaskIds);
       const linked = await this.goals.checkpoint({
-        checkpointId: randomUUID(), goalId, ownerClientId, ownerSessionId: stableOwnerSessionId(actor),
-        leaseTokenHash: hashLeaseToken(requiredBounded(request.leaseToken, 'leaseToken', 256)), expectedRevision: current.revision,
+        checkpointId: randomUUID(), goalId, ownerClientId, expectedRevision: current.revision,
         expectedUserIntentRevision: current.userIntentRevision, currentContextCapsuleId: capsule.id,
         plan: current.plan, currentPhase: current.currentPhase, summary: 'Published bounded context capsule', stepUpdates: [],
         nextAction: current.nextAction, blockers: current.blockers, evidence: [{ kind: 'note', value: `context-capsule:${capsule.id}` }],
-        activeTaskIds: blockingTaskIds(trackedTasks), trackedTasks, ponytailMode: current.ponytailMode ?? null, releaseLease: false, now: this.now().toISOString(),
+        activeTaskIds: blockingTaskIds(trackedTasks), trackedTasks, ponytailMode: current.ponytailMode ?? null, now: this.now().toISOString(),
       });
       return ok({ capsule, goal: toSnapshot(linked) });
     } catch (error: unknown) { return this.mapError(error); }
@@ -869,13 +776,12 @@ export class GoalContinuationService {
         : { ...current.iterationPolicy, currentIteration: current.iterationPolicy.currentIteration + 1 };
       const trackedTasks = current.trackedTasks ?? legacyTrackedTasks(current.activeTaskIds);
       const goal = await this.goals.checkpoint({
-        checkpointId: randomUUID(), goalId, ownerClientId, ownerSessionId: stableOwnerSessionId(actor),
-        leaseTokenHash: hashLeaseToken(requiredBounded(request.leaseToken, 'leaseToken', 256)), expectedRevision: request.expectedRevision,
+        checkpointId: randomUUID(), goalId, ownerClientId, expectedRevision: request.expectedRevision,
         expectedUserIntentRevision: request.expectedUserIntentRevision, iterationPolicy,
         plan: current.plan, currentPhase: stopForNoEvidence ? current.currentPhase : `iteration-${iterationPolicy.currentIteration}`,
         summary: stopForNoEvidence ? 'Iteration stopped because no new evidence was produced' : `Started bounded iteration ${iterationPolicy.currentIteration}/${iterationPolicy.maxIterations}`,
         stepUpdates: [], nextAction: safeText(request.nextAction, MAX_NEXT_ACTION, 'nextAction'), blockers: current.blockers, evidence: [],
-        activeTaskIds: blockingTaskIds(trackedTasks), trackedTasks, ponytailMode: current.ponytailMode ?? null, releaseLease: false, now: this.now().toISOString(),
+        activeTaskIds: blockingTaskIds(trackedTasks), trackedTasks, ponytailMode: current.ponytailMode ?? null, now: this.now().toISOString(),
       });
       return ok(toSnapshot(goal));
     } catch (error: unknown) { return this.mapError(error); }
@@ -890,9 +796,8 @@ export class GoalContinuationService {
       if (current.ownerClientId !== ownerClientId) return err(appError('PERMISSION_DENIED', 'Goal belongs to another client'));
       if (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 0) return err(appError('INVALID_INPUT', 'expectedRevision is invalid'));
       if (request.status === 'completed' && current.engineering !== undefined && this.engineeringPreparation !== undefined) {
-        assertLeaseSnapshot(current, actor, request.leaseToken, this.now().toISOString());
-        if (current.revision !== request.expectedRevision) return err(appError('CONFLICT', 'Goal revision is stale'));
-        const reconciled = await this.reconcileEngineeringGoal(actor, current, request.leaseToken);
+          if (current.revision !== request.expectedRevision) return err(appError('CONFLICT', 'Goal revision is stale'));
+        const reconciled = await this.reconcileEngineeringGoal(actor, current);
         if (reconciled.revision !== current.revision) return err(appError('CONFLICT', 'Engineering contract changed; read the current Goal and validate its stale or unresolved gates.'));
       }
       if (request.status === 'completed' && current.engineering?.contract !== undefined) {
@@ -905,8 +810,6 @@ export class GoalContinuationService {
         checkpointId: randomUUID(),
         goalId,
         ownerClientId,
-        ownerSessionId: stableOwnerSessionId(actor),
-        leaseTokenHash: hashLeaseToken(requiredBounded(request.leaseToken, 'leaseToken', 256)),
         expectedRevision: request.expectedRevision,
         status: request.status,
         summary: safeText(request.summary, MAX_SUMMARY, 'summary'),
@@ -949,7 +852,7 @@ export class GoalContinuationService {
       // stop every request/task still owned by the just-terminal goal so a
       // stale worker cannot continue into a later native wake.
       const [requestCancellation, taskCancellations] = await Promise.all([
-        this.cancelInFlightRequests(goalId, goal.leaseGeneration),
+        this.cancelInFlightRequests(goalId),
         this.cancelTrackedTasks(ownerClientId, goal.workspaceId, trackedTasks),
       ]);
       return ok({
@@ -987,7 +890,7 @@ export class GoalContinuationService {
         now,
       });
       const [requestCancellation, taskCancellations] = await Promise.all([
-        this.cancelInFlightRequests(goalId, cancelled.goal.leaseGeneration),
+        this.cancelInFlightRequests(goalId),
         this.cancelTrackedTasks(ownerClientId, cancelled.goal.workspaceId, cancelled.trackedTasks ?? legacyTrackedTasks(cancelled.trackedTaskIds)),
       ]);
       let scheduledTaskCancellation: ScheduledTaskCancellationInstruction = {
@@ -1051,11 +954,6 @@ export class GoalContinuationService {
           continue;
         }
         const now = this.now();
-        const expiresAtMs = current.leaseExpiresAt === undefined ? Number.NaN : Date.parse(current.leaseExpiresAt);
-        if (Number.isFinite(expiresAtMs) && expiresAtMs > now.getTime()) {
-          results.push({ goalId, goalKey: current.goalKey, disposition: 'live_lease', snapshot: toSnapshot(current) });
-          continue;
-        }
         if (this.workerLiveness === undefined || this.scheduledContinuations === undefined) {
           results.push({ goalId, goalKey: current.goalKey, disposition: 'liveness_unavailable', snapshot: toSnapshot(current) });
           continue;
@@ -1064,10 +962,6 @@ export class GoalContinuationService {
         const observed = await this.workerLiveness.observe(goalId, trackedTasks);
         if (!observed.trustworthy) {
           results.push({ goalId, goalKey: current.goalKey, disposition: 'liveness_untrusted', snapshot: toSnapshot(current) });
-          continue;
-        }
-        if (observed.leaseGeneration !== current.leaseGeneration || observed.leaseActivitySeq !== current.leaseActivitySeq) {
-          results.push({ goalId, goalKey: current.goalKey, disposition: 'concurrent_change', snapshot: toSnapshot(current) });
           continue;
         }
         const blockingStates = observed.blockingTaskStates
@@ -1096,7 +990,7 @@ export class GoalContinuationService {
         }
         try {
           const evidence: GoalEvidence[] = [
-            { kind: 'note', value: `reconciliation_liveness:gen=${observed.leaseGeneration};seq=${observed.leaseActivitySeq};fenced=${observed.liveFencedCallCount}` },
+            { kind: 'note', value: 'Reconciled tracked task liveness before updating the Goal' },
             ...(supersededByGoalId === undefined ? [] : [{ kind: 'note' as const, value: `superseded_by_goal:${supersededByGoalId}` }]),
           ];
           const reconciled = await this.goals.reconcile({
@@ -1104,8 +998,6 @@ export class GoalContinuationService {
             goalId,
             ownerClientId,
             expectedRevision: current.revision,
-            expectedLeaseGeneration: current.leaseGeneration,
-            expectedLeaseActivitySeq: current.leaseActivitySeq,
             reason: request.reason,
             summary,
             evidence,
@@ -1161,7 +1053,7 @@ export class GoalContinuationService {
       }
       switch (error.reason) {
         case 'owner_mismatch': return err(appError('PERMISSION_DENIED', 'Goal belongs to another client'));
-        case 'lease_invalid': return err(appError('CONFLICT', `Goal lease is no longer valid (${error.message}); read the latest goal and reacquire or claim the scheduled continuation before retrying`, true));
+
         case 'conflict': return err(appError('CONFLICT', 'Goal state changed concurrently; read the latest revision and retry', true));
         case 'precondition': return err(appError('CONFLICT', error.message, true));
         case 'terminal': return err(appError('CONFLICT', 'Goal is already terminal'));
@@ -1203,7 +1095,7 @@ export class GoalContinuationService {
     }
   }
 
-  private async reconcileEngineeringGoal(actor: FileActor, goal: GoalRecord, leaseToken: string): Promise<GoalRecord> {
+  private async reconcileEngineeringGoal(actor: FileActor, goal: GoalRecord): Promise<GoalRecord> {
     if (goal.engineering === undefined || this.engineeringPreparation === undefined) return goal;
     const prepared = await this.engineeringPreparation.prepare(goal.workspaceId, goal.objective, goal.engineering.scopedPath);
     if (!prepared.ok) throw new GoalStateError('precondition', 'Engineering reassessment is unavailable; verify workspace access and retry.');
@@ -1213,21 +1105,21 @@ export class GoalContinuationService {
     const engineering = reconcileEngineeringMetadata(goal.engineering, prepared.value.policy.policyDigest, prepared.value.workflow, goal.userIntentRevision, goal.engineering.scopedPath);
     const details = engineeringMetadataCheckpointDetails(goal.engineering, engineering, goal.checkpoints.at(-1)?.resumeContext);
     return this.goals.checkpoint({
-      checkpointId: randomUUID(), goalId: goal.id, ownerClientId: stableOwnerClientId(actor), ownerSessionId: stableOwnerSessionId(actor),
-      leaseTokenHash: hashLeaseToken(leaseToken), expectedRevision: goal.revision, expectedUserIntentRevision: goal.userIntentRevision,
+      checkpointId: randomUUID(), goalId: goal.id, ownerClientId: stableOwnerClientId(actor),
+      expectedRevision: goal.revision, expectedUserIntentRevision: goal.userIntentRevision,
       plan: goal.plan, currentPhase: goal.currentPhase, summary: 'Host reconciled Engineering applicability and source contract.', stepUpdates: [],
       nextAction: goal.nextAction, blockers: goal.blockers, evidence: details.evidence, activeTaskIds: goal.activeTaskIds,
       trackedTasks: goal.trackedTasks ?? legacyTrackedTasks(goal.activeTaskIds), resumeContext: details.resumeContext, engineering,
-      ponytailMode: goal.ponytailMode ?? null, releaseLease: false, now: this.now().toISOString(),
+      ponytailMode: goal.ponytailMode ?? null, now: this.now().toISOString(),
     });
   }
 
-  private async cancelInFlightRequests(goalId: string, leaseGeneration: number): Promise<GoalRequestCancellationResult> {
+  private async cancelInFlightRequests(goalId: string): Promise<GoalRequestCancellationResult> {
     if (this.requestCancellation === undefined) {
       return { goalId, requested: 0, stopped: 0, remaining: 0, timedOut: false, requestIds: [] };
     }
     try {
-      return await this.requestCancellation.cancelForGoal(goalId, leaseGeneration);
+      return await this.requestCancellation.cancelForGoal(goalId);
     } catch {
       return { goalId, requested: 0, stopped: 0, remaining: 0, timedOut: true, requestIds: [] };
     }
@@ -1397,7 +1289,7 @@ function staleEngineeringGates(engineering: EngineeringGoalMetadata | undefined,
   };
 }
 
-function toRunSnapshot(goal: GoalRecord): Omit<RunGoalResult, 'acquired' | 'leaseToken' | 'retryAfterSeconds'> {
+function toRunSnapshot(goal: GoalRecord): Omit<RunGoalResult, 'acquired'> {
   const snapshot = toSnapshot(goal);
   return {
     goalId: snapshot.goalId,
@@ -1420,9 +1312,6 @@ function toRunSnapshot(goal: GoalRecord): Omit<RunGoalResult, 'acquired' | 'leas
     trackedTasks: snapshot.trackedTasks,
     ponytailMode: snapshot.ponytailMode,
     lastCheckpoint: snapshot.lastCheckpoint,
-    leaseGeneration: snapshot.leaseGeneration,
-    leaseActivitySeq: snapshot.leaseActivitySeq,
-    ...(snapshot.leaseExpiresAt === undefined ? {} : { leaseExpiresAt: snapshot.leaseExpiresAt }),
   };
 }
 
@@ -1451,9 +1340,6 @@ function toSnapshot(goal: GoalRecord): GoalSnapshot {
     trackedTasks: goal.trackedTasks ?? legacyTrackedTasks(goal.activeTaskIds),
     ponytailMode: goal.ponytailMode ?? 'inherit',
     lastCheckpoint: goal.checkpoints.at(-1) ?? null,
-    leaseGeneration: goal.leaseGeneration,
-    leaseActivitySeq: goal.leaseActivitySeq,
-    ...(goal.leaseExpiresAt === undefined ? {} : { leaseExpiresAt: goal.leaseExpiresAt }),
     createdAt: goal.createdAt,
     updatedAt: goal.updatedAt,
     ...(goal.terminalSummary === undefined ? {} : { terminalSummary: goal.terminalSummary }),
@@ -1654,16 +1540,6 @@ function isTerminalDeliveryState(state: GoalDeliveryState): boolean {
   return state === 'completed' || state === 'cancelled' || state === 'retired';
 }
 
-function assertLeaseSnapshot(goal: GoalRecord, actor: FileActor, leaseToken: string, now: string): void {
-  if (goal.status !== 'active') throw new GoalStateError('terminal', 'Goal is already terminal');
-  if (
-    goal.leaseOwnerClientId !== stableOwnerClientId(actor)
-    || goal.leaseOwnerSessionId !== stableOwnerSessionId(actor)
-    || goal.leaseTokenHash !== hashLeaseToken(requiredBounded(leaseToken, 'leaseToken', 256))
-  ) throw new GoalStateError('lease_invalid', 'Goal lease token or session is invalid');
-  if (goal.leaseExpiresAt === undefined || Date.parse(goal.leaseExpiresAt) <= Date.parse(now)) throw new GoalStateError('lease_invalid', 'Goal lease has expired');
-}
-
 function validateContextCapsuleQuality(payload: GoalContextCapsulePayload): void {
   const serialized = JSON.stringify(payload);
   if (serialized.length > 64_000) throw new Error('Context capsule exceeds the 64 KB bounded payload limit');
@@ -1684,12 +1560,6 @@ function normalizeGoalKey(value: string): string {
   const key = requiredBounded(value, 'goalKey', MAX_GOAL_KEY);
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(key)) throw new Error('goalKey must be a stable ASCII key');
   return key;
-}
-
-function normalizeLeaseSeconds(value: number | undefined): number {
-  if (value === undefined) return DEFAULT_GOAL_LEASE_SECONDS;
-  if (!Number.isInteger(value) || value < MIN_GOAL_LEASE_SECONDS || value > MAX_GOAL_LEASE_SECONDS) throw new Error('leaseSeconds is out of range');
-  return value;
 }
 
 function normalizeGoalPonytailModeOverride(value: unknown): GoalPonytailModeOverride {
@@ -1717,10 +1587,6 @@ function requiredBounded(value: string, label: string, maxLength: number): strin
   return trimmed;
 }
 
-function stableOwnerSessionId(actor: FileActor): string {
-  return requiredBounded(actor.sessionId?.trim() || actor.clientId, 'session identity', 128);
-}
-
 function stableOwnerClientId(actor: FileActor): string {
   return requiredBounded(actor.clientId, 'client identity', MAX_OWNER_CLIENT_ID);
 }
@@ -1732,6 +1598,4 @@ function redactSensitiveText(value: string): string {
     .replace(/\b(token|secret|password|api[_-]?key|private[_-]?key|credential)\s*[:=]\s*[^\s]+/gi, '$1=[REDACTED]');
 }
 
-function createLeaseToken(): string { return randomBytes(32).toString('base64url'); }
-function hashLeaseToken(token: string): string { return createHash('sha256').update(token).digest('hex'); }
 function isStepStatus(value: unknown): value is GoalStepStatus { return value === 'pending' || value === 'in_progress' || value === 'completed' || value === 'blocked'; }

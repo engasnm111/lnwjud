@@ -21,6 +21,7 @@ work=$(mktemp -d)
 mounted=false
 installed_deb=false
 installed_candidate=false
+installed_legacy_predecessor=false
 cleanup() {
     if "$installed_deb"; then sudo dpkg --remove lnwjud || return 1; fi
     if "$mounted"; then
@@ -30,6 +31,41 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$work/packages" "$work/extracted"
+
+fetch_legacy_package() {
+    local name=$1
+    local release="$work/legacy-release.json"
+    gh api repos/engasnm111/lnwjud/releases/tags/v5.9.7 > "$release"
+    gh release download v5.9.7 --repo engasnm111/lnwjud --pattern "$name" --dir "$work"
+    node --input-type=module - "$release" "$work/$name" "$evidence/legacy-package.json" <<'EOF'
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {createReadStream} from 'node:fs';
+import {lstat,readFile,writeFile} from 'node:fs/promises';
+import {basename} from 'node:path';
+import process from 'node:process';
+const [metadata,file,evidence]=process.argv.slice(2);
+const release=JSON.parse(await readFile(metadata,'utf8'));
+const name=basename(file);
+assert.equal(release.tag_name,'v5.9.7');
+assert.equal(release.draft,false);
+assert.equal(release.prerelease,false);
+const matches=release.assets.filter(asset=>asset.name===name);
+assert.equal(matches.length,1);
+const asset=matches[0];
+assert.equal(asset.state,'uploaded');
+assert.equal(asset.browser_download_url,`https://github.com/engasnm111/lnwjud/releases/download/v5.9.7/${name}`);
+assert.match(asset.digest,/^sha256:[a-f0-9]{64}$/);
+const info=await lstat(file);
+assert.ok(info.isFile()&&info.size>0);
+assert.equal(info.size,asset.size);
+const hash=createHash('sha256');
+for await(const chunk of createReadStream(file))hash.update(chunk);
+const sha256=hash.digest('hex');
+assert.equal(asset.digest,`sha256:${sha256}`);
+await writeFile(evidence,JSON.stringify({version:'5.9.7',name,sha256,bytes:info.size},null,2)+'\n',{flag:'wx'});
+EOF
+}
 if [ "$(uname -s)" = Linux ]; then
     bash "$project/scripts/prepare-native-appimage-tools.sh" "$work/appimage-tools"
     export LNWJUD_APPIMAGETOOL="$work/appimage-tools/appimagetool"
@@ -78,6 +114,34 @@ case "$(uname -s)" in
             test ! -e /usr/bin/lnwjud
             test ! -e /usr/bin/lnwjud-runtime
             installed_candidate=true
+
+            predecessor_name="lnwjud-5.9.7-$arch.deb"
+            fetch_legacy_package "$predecessor_name"
+            predecessor="$work/$predecessor_name"
+            test "$(dpkg-deb -f "$predecessor" Package)" = lnwjud
+            test "$(dpkg-deb -f "$predecessor" Version)" = 5.9.7
+            test "$(dpkg-deb -f "$predecessor" Architecture)" = "$debarch"
+            installed_deb=true
+            sudo apt-get install --no-install-recommends --yes "$predecessor"
+            test "$(dpkg-query -W -f='${Status} ${Version}' lnwjud)" = 'install ok installed 5.9.7'
+            predecessor_entry=$(readlink -f /usr/bin/lnwjud)
+            test -x "$predecessor_entry"
+            sha256sum -- "$predecessor_entry" > "$work/legacy-desktop.sha256"
+            sudo dpkg --install "$package"
+            test "$(dpkg-query -W -f='${Status} ${Version}' lnwjud)" = "install ok installed $version"
+            test "$(/usr/bin/lnwjud-mcp-stdio --version)" = "lnwjud-runtime $version"
+            dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
+                --desktop /opt/lnwjud/lnwjud --runtime /opt/lnwjud/lnwjud-runtime \
+                --output "$evidence/system-upgraded-desktop.json"
+            sudo dpkg --install "$predecessor"
+            test "$(dpkg-query -W -f='${Status} ${Version}' lnwjud)" = 'install ok installed 5.9.7'
+            test "$(readlink -f /usr/bin/lnwjud)" = "$predecessor_entry"
+            sha256sum -c "$work/legacy-desktop.sha256"
+            installed_legacy_predecessor=true
+            sudo dpkg --remove lnwjud
+            installed_deb=false
+            test ! -e /usr/bin/lnwjud
+            test ! -e /usr/bin/lnwjud-runtime
         fi
         image="$work/packages/$base.AppImage"
         test -x "$image"
@@ -100,6 +164,8 @@ case "$(uname -s)" in
         plutil -lint "$app/Contents/Info.plist"
         test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
         codesign --verify --deep --strict "$app"
+        codesign -dv "$app" 2>&1 | grep -Eq 'flags=[^ ]*\([^)]*runtime[^)]*\)'
+        codesign -dv "$app/Contents/MacOS/lnwjud-runtime" 2>&1 | grep -Eq 'flags=[^ ]*\([^)]*runtime[^)]*\)'
         test "$("$app/Contents/Resources/lnwjud-mcp-stdio" --version)" = "lnwjud-runtime $version"
         test -s "$app/Contents/Resources/LICENSE-lnwjud.txt"
         mkdir "$work/mount"
@@ -111,8 +177,26 @@ case "$(uname -s)" in
         cmp "$app/Contents/MacOS/lnwjud" "$mountedApp/Contents/MacOS/lnwjud"
         cmp "$app/Contents/MacOS/lnwjud-runtime" "$mountedApp/Contents/MacOS/lnwjud-runtime"
         mkdir "$work/Applications"
-        ditto "$mountedApp" "$work/Applications/lnwjud.app"
         installedApp="$work/Applications/lnwjud.app"
+        if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            hdiutil detach "$work/mount"
+            mounted=false
+            predecessor_name="lnwjud-5.9.7-$arch.dmg"
+            fetch_legacy_package "$predecessor_name"
+            hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" "$work/$predecessor_name"
+            mounted=true
+            ditto "$work/mount/lnwjud.app" "$installedApp"
+            codesign --verify --deep --strict "$installedApp"
+            test "$(plutil -extract CFBundleShortVersionString raw "$installedApp/Contents/Info.plist")" = 5.9.7
+            shasum -a 256 "$installedApp/Contents/MacOS/lnwjud" > "$work/legacy-desktop.sha256"
+            hdiutil detach "$work/mount"
+            mounted=false
+            mkdir "$work/previous-application"
+            mv "$installedApp" "$work/previous-application/lnwjud.app"
+            hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" "$work/packages/$base.dmg"
+            mounted=true
+        fi
+        ditto "$mountedApp" "$installedApp"
         codesign --verify --deep --strict "$installedApp"
         cmp "$mountedApp/Contents/MacOS/lnwjud" "$installedApp/Contents/MacOS/lnwjud"
         cmp "$mountedApp/Contents/MacOS/lnwjud-runtime" "$installedApp/Contents/MacOS/lnwjud-runtime"
@@ -127,20 +211,29 @@ case "$(uname -s)" in
             --desktop "$installedApp/Contents/MacOS/lnwjud" --runtime "$installedApp/Contents/MacOS/lnwjud-runtime" \
             --output "$evidence/system-installed-desktop.json"
         node "$project/scripts/verify-native-legacy-profiles.mjs" "$installedApp/Contents/MacOS/lnwjud-runtime" v5.9.7
+        if [ -d "$work/previous-application/lnwjud.app" ]; then
+            mkdir "$work/candidate-application"
+            mv "$installedApp" "$work/candidate-application/lnwjud.app"
+            mv "$work/previous-application/lnwjud.app" "$installedApp"
+            codesign --verify --deep --strict "$installedApp"
+            test "$(plutil -extract CFBundleShortVersionString raw "$installedApp/Contents/Info.plist")" = 5.9.7
+            shasum -a 256 -c "$work/legacy-desktop.sha256"
+            installed_legacy_predecessor=true
+        fi
         installed_candidate=true
         ;;
     *) printf '%s\n' 'Unix package exercise requires Linux or macOS.' >&2; exit 1 ;;
 esac
 # Reuse the actual startup receipt and bind each candidate package to its hash.
 # Linux exercises the DEB and the actual pinned-runtime AppImage launcher.
-node --input-type=module - "$work/packages" "$evidence" "$installed_candidate" <<'EOF'
+node --input-type=module - "$work/packages" "$evidence" "$installed_candidate" "$installed_legacy_predecessor" <<'EOF'
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 import {readFile,readdir,stat,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import process from 'node:process';
-const [packages,evidence,installed]=process.argv.slice(2);
+const [packages,evidence,installed,legacyRestored]=process.argv.slice(2);
 const launch=JSON.parse(await readFile(join(evidence,'packaged-desktop.json'),'utf8'));
 assert.equal(launch.rendererStarted,true);
 assert.equal(launch.releaseParityVerified,false);
@@ -153,6 +246,17 @@ if(installed==='true'){
  assert.equal(receipt.build.runtimeSha256,launch.build.runtimeSha256);
  assert.equal(receipt.build.desktopSha256,launch.build.desktopSha256);
  installedChecks.push(process.platform==='darwin'?'dmg-copied-install':'deb-system-install-remove','installed-legacy-profile-fixture');
+}
+const legacyPackage=legacyRestored==='true'
+  ? JSON.parse(await readFile(join(evidence,'legacy-package.json'),'utf8'))
+  : undefined;
+if(legacyPackage)installedChecks.push('installed-predecessor-replacement','installed-predecessor-binary-restored');
+if(legacyPackage&&process.platform==='linux'){
+ const upgraded=JSON.parse(await readFile(join(evidence,'system-upgraded-desktop.json'),'utf8'));
+ assert.equal(upgraded.rendererStarted,true);
+ assert.equal(upgraded.sourceCommit,launch.sourceCommit);
+ assert.equal(upgraded.build.desktopSha256,launch.build.desktopSha256);
+ assert.equal(upgraded.build.runtimeSha256,launch.build.runtimeSha256);
 }
 const names=(await readdir(packages)).filter(name=>/-candidate\.(deb|dmg|zip|AppImage)$/.test(name)).sort();
 assert.equal(names.length,2);
@@ -173,9 +277,9 @@ for(const name of names){
 await writeFile(join(evidence,'unix-package.json'),JSON.stringify({
  schemaVersion:1,mode:'native-package-fixture',releaseParity:false,
  sourceCommit:launch.sourceCommit,sourceDirty:launch.sourceDirty,platform:launch.platform,architecture:launch.architecture,
- artifacts,packagedBuild:launch.build,rendererStarted:true,
+ artifacts,packagedBuild:launch.build,rendererStarted:true,legacyPackage,
  checks:[...(process.platform==='darwin'?['archive-launch','dmg-bundle','ad-hoc-signature','stdio-launcher']:['deb-layout','extracted-launch','binary-digests','stdio-launcher','appimage-extract','appimage-launch','appimage-stdio']),...installedChecks],
- notCovered:process.platform==='darwin'?['notarization','real-upgrade','public-updater']:[...(installed==='true'?[]:['system-install']),'real-upgrade','public-updater','appimage-fuse-mount'],
+ notCovered:process.platform==='darwin'?['notarization','public-updater',...(!legacyPackage?['installed-predecessor-replacement']:[])]:[...(installed==='true'?[]:['system-install']),...(!legacyPackage?['installed-predecessor-replacement']:[]),'public-updater','appimage-fuse-mount'],
 },null,2)+'\n',{flag:'wx'});
 EOF
 

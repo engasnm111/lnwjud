@@ -22,6 +22,19 @@ pub struct Args {
     #[cfg(windows)]
     #[arg(long, hide = true, exclusive = true)]
     pub apply_staged_app_update: bool,
+    #[cfg(windows)]
+    #[arg(long, hide = true, exclusive = true)]
+    pub apply_staged_portable_update: bool,
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, exclusive = true)]
+    pub apply_staged_appimage_update: bool,
+    #[cfg(windows)]
+    #[arg(long, hide = true, requires = "portable_root")]
+    pub portable_executable: Option<PathBuf>,
+    /// Internal entry point launched through the interactive Windows shell.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub legacy_update_launch: bool,
     /// Create a file after the original React renderer initializes.
     #[arg(long, env = "LNWJUD_DESKTOP_READY", value_name = "ABSOLUTE_FILE")]
     pub ready_file: Option<PathBuf>,
@@ -45,6 +58,12 @@ pub struct Profile {
     /// Include this legacy tunnel directory in a profile import.
     #[arg(long, requires = "legacy_profile", value_name = "ABSOLUTE_DIR")]
     legacy_tunnel: Option<PathBuf>,
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, hide = true, conflicts_with_all = ["data_path", "data_root", "legacy_profile", "legacy_tunnel"])]
+    pub staged_app_profile: Option<PathBuf>,
+    #[cfg(windows)]
+    #[arg(long, hide = true, conflicts_with_all = ["data_path", "data_root", "legacy_profile", "legacy_tunnel"])]
+    pub portable_root: Option<PathBuf>,
 }
 
 impl Args {
@@ -64,12 +83,55 @@ impl Args {
                 ));
             }
         }
+        #[cfg(windows)]
+        if [&self.portable_executable, &self.profile.portable_root]
+            .into_iter()
+            .flatten()
+            .any(|path| !path.is_absolute())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Portable profile paths must be absolute",
+            ));
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if self
+            .profile
+            .staged_app_profile
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The staged profile path must be absolute",
+            ));
+        }
         Ok(())
     }
 }
 
 impl Profile {
     pub fn resolve(&self) -> lnwjud_runtime::Result<PathBuf> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(data) = &self.staged_app_profile {
+            let data = desktop_profile::resolve_app_update_profile(data)?;
+            #[cfg(windows)]
+            if let Some(root) = &self.portable_root {
+                let previous = desktop_profile::initialize_windows_portable(root)?.data_path;
+                if previous.parent().and_then(Path::parent) != data.parent().and_then(Path::parent)
+                {
+                    return Err(lnwjud_runtime::RuntimeError::Denied(
+                        "The staged profile does not belong to this portable installation"
+                            .to_owned(),
+                    ));
+                }
+            }
+            return Ok(data);
+        }
+        #[cfg(windows)]
+        if let Some(root) = &self.portable_root {
+            return Ok(desktop_profile::initialize_windows_portable(root)?.data_path);
+        }
         if let Some(data) = &self.data_path {
             return Ok(data.clone());
         }
@@ -84,6 +146,10 @@ impl Profile {
     }
 
     pub fn isolated_root(&self) -> Option<&Path> {
+        #[cfg(windows)]
+        if let Some(root) = &self.portable_root {
+            return Some(root);
+        }
         self.data_root.as_deref().or(self.data_path.as_deref())
     }
 }

@@ -45,6 +45,12 @@ struct Desktop {
     checking_updates: Semaphore,
     installing_update: AtomicBool,
     automatic_update_supported: bool,
+    #[cfg(windows)]
+    portable_update_executable: Option<PathBuf>,
+    #[cfg(any(windows, target_os = "linux"))]
+    staged_update_profile: Option<PathBuf>,
+    #[cfg(any(windows, target_os = "linux"))]
+    show_after_update: bool,
     picking_file: Semaphore,
     log_window: Mutex<()>,
     maximized: AtomicBool,
@@ -233,7 +239,33 @@ impl ShellCommand {
                 }
                 return Ok(Value::Bool(maximize));
             }
-            Self::RendererReady => desktop.renderer_ready().await?,
+            Self::RendererReady => {
+                desktop.renderer_ready().await?;
+                #[cfg(any(windows, target_os = "linux"))]
+                if let Some(path) = &desktop.staged_update_profile {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                    loop {
+                        if lnwjud_runtime::desktop_profile::app_update_profile_is_active(path)? {
+                            if desktop.show_after_update {
+                                window.show().map_err(|_| {
+                                    IpcError::new(
+                                        "INTERNAL_ERROR",
+                                        "Could not show the updated Desktop",
+                                    )
+                                })?;
+                            }
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(IpcError::new(
+                                "CONFLICT",
+                                "The updated profile has not been activated",
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            }
             Self::CheckAppUpdate => {
                 let _check = desktop.checking_updates.try_acquire().map_err(|_| {
                     IpcError::new("CONFLICT", "A release check is already in progress")
@@ -246,12 +278,20 @@ impl ShellCommand {
                 return Ok(Value::Bool(desktop.automatic_update_supported));
             }
             Self::InstallAppUpdate(version) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
                     if !desktop.automatic_update_supported {
                         return Err(IpcError::new(
                             "INVALID_INPUT",
-                            "Silent update requires the installed Windows desktop",
+                            "Silent update is unavailable for this desktop package",
+                        ));
+                    }
+                    if let Some(path) = &desktop.staged_update_profile
+                        && !lnwjud_runtime::desktop_profile::app_update_profile_is_active(path)?
+                    {
+                        return Err(IpcError::new(
+                            "CONFLICT",
+                            "The previous app update has not finished",
                         ));
                     }
                     if desktop.installing_update.swap(true, Ordering::AcqRel) {
@@ -261,7 +301,25 @@ impl ShellCommand {
                         ));
                     }
                     let result: IpcResult<PathBuf> = async {
-                        let staged = app_updates::windows::stage(&version).await?;
+                        let progress = |percent| {
+                            let _ = window.emit(
+                                "desktop-update-progress",
+                                serde_json::json!({ "version": version, "percent": percent }),
+                            );
+                        };
+                        #[cfg(windows)]
+                        let staged = match &desktop.portable_update_executable {
+                            Some(path) => {
+                                app_updates::windows::stage_portable(path, &version, progress)
+                                    .await?
+                            }
+                            None => {
+                                app_updates::windows::stage(&version, |percent| progress(percent))
+                                    .await?
+                            }
+                        };
+                        #[cfg(target_os = "linux")]
+                        let staged = app_updates::appimage::stage(&version, progress).await?;
                         let deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(60);
                         loop {
@@ -309,7 +367,7 @@ impl ShellCommand {
                         }
                     }
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 {
                     let _ = version;
                     return Err(IpcError::new(
@@ -508,7 +566,7 @@ fn quit(app: &AppHandle, code: i32) {
     quit_with_marker(app, code, None);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn quit_for_update(app: &AppHandle, marker: PathBuf) {
     quit_with_marker(app, 0, Some(marker));
 }
@@ -552,8 +610,44 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let args = Args::parse();
     args.validate_paths()?;
     #[cfg(windows)]
-    if args.apply_staged_app_update {
-        let result = async_runtime::block_on(app_updates::windows::apply_staged());
+    if args.legacy_update_launch {
+        app_updates::windows::require_unelevated_desktop()?;
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    let staged_update_profile = args
+        .profile
+        .staged_app_profile
+        .as_ref()
+        .map(|path| lnwjud_runtime::desktop_profile::resolve_app_update_profile(path))
+        .transpose()?;
+    #[cfg(windows)]
+    if staged_update_profile.is_some() {
+        app_updates::windows::require_unelevated_desktop()?;
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    let staged_start = staged_update_profile.is_some();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let staged_start = false;
+    #[cfg(target_os = "linux")]
+    if args.apply_staged_appimage_update {
+        if let Err(error) = async_runtime::block_on(app_updates::appimage::apply_staged()) {
+            eprintln!("lnwjud: {error}");
+            rfd::MessageDialog::new()
+                .set_title("lnwjud update")
+                .set_description(error.to_string())
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            return Ok(ExitCode::FAILURE);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    #[cfg(windows)]
+    if args.apply_staged_app_update || args.apply_staged_portable_update {
+        let result = if args.apply_staged_portable_update {
+            async_runtime::block_on(app_updates::windows::apply_staged_portable())
+        } else {
+            async_runtime::block_on(app_updates::windows::apply_staged())
+        };
         if let Err(error) = result {
             rfd::MessageDialog::new()
                 .set_title("lnwjud update")
@@ -565,9 +659,22 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     #[cfg(windows)]
-    let automatic_update_supported =
+    let installed_update_supported =
         args.profile.isolated_root().is_none() && app_updates::windows::supported();
-    #[cfg(not(windows))]
+    #[cfg(windows)]
+    let portable_update_executable = args.portable_executable.filter(|executable| {
+        args.profile
+            .portable_root
+            .as_ref()
+            .is_some_and(|root| app_updates::windows::supports_portable(executable, root))
+    });
+    #[cfg(windows)]
+    let automatic_update_supported =
+        installed_update_supported || portable_update_executable.is_some();
+    #[cfg(target_os = "linux")]
+    let automatic_update_supported =
+        args.profile.isolated_root().is_none() && app_updates::appimage::supported();
+    #[cfg(not(any(windows, target_os = "linux")))]
     let automatic_update_supported = false;
     let mut context: Context<Wry> = tauri::generate_context!();
     if let Some(path) = &args.desktop_build_info {
@@ -575,6 +682,19 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(root) = args.profile.isolated_root() {
+        context.config_mut().app.app_directories_override =
+            Some(AppDirectoriesOverride::Root(root.join("webview")));
+    }
+    #[cfg(windows)]
+    if args.profile.portable_root.is_none()
+        && let Some(root) = staged_update_profile
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .and_then(std::path::Path::parent)
+        && !std::fs::canonicalize(lnwjud_runtime::desktop_profile::default_root()?).is_ok_and(
+            |default_root| std::fs::canonicalize(root).is_ok_and(|root| root == default_root),
+        )
+    {
         context.config_mut().app.app_directories_override =
             Some(AppDirectoriesOverride::Root(root.join("webview")));
     }
@@ -606,6 +726,12 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 checking_updates: Semaphore::new(1),
                 installing_update: AtomicBool::new(false),
                 automatic_update_supported,
+                #[cfg(windows)]
+                portable_update_executable,
+                #[cfg(any(windows, target_os = "linux"))]
+                staged_update_profile,
+                #[cfg(any(windows, target_os = "linux"))]
+                show_after_update: !hide_on_start,
                 picking_file: Semaphore::new(1),
                 log_window: Mutex::new(()),
                 maximized: AtomicBool::new(false),
@@ -614,7 +740,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             let window = packaged_window(app, MAIN_WINDOW, APP_ENTRY)
                 .title("lnwjud")
                 .inner_size(1280.0, 800.0)
-                .visible(!hide_on_start);
+                .visible(!hide_on_start && !staged_start);
             #[cfg(windows)]
             let window = window.decorations(false);
             #[cfg(target_os = "macos")]

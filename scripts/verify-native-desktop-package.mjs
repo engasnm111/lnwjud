@@ -101,6 +101,15 @@ async function probeBuildInfo(desktop, runner) {
   }
 }
 
+export async function inspectDesktopBuild({ desktop, runtime, runner, version, fixture = false }) {
+  const [desktopSha256, runtimeSha256] = await Promise.all([digest(desktop), digest(runtime)]);
+  const info = await probeBuildInfo(desktop, runner);
+  verifyBuildInfo(info, version, fixture);
+  requireCondition(await digest(desktop) === desktopSha256 && await digest(runtime) === runtimeSha256,
+    'The desktop or runtime build changed during package verification.');
+  return { ...info, desktopSha256, runtimeSha256 };
+}
+
 async function main() {
   const { values } = parseArgs({ options: {
     desktop: { type: 'string' },
@@ -114,9 +123,9 @@ async function main() {
   const desktop = resolve(values.desktop);
   const runtime = resolve(values.runtime);
   const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  const [desktopSha256, runtimeSha256] = await Promise.all([digest(desktop), digest(runtime)]);
-  const info = await probeBuildInfo(desktop, values.runner ? resolve(values.runner) : undefined);
-  verifyBuildInfo(info, version, values.fixture);
+  const info = await inspectDesktopBuild({
+    desktop, runtime, runner: values.runner ? resolve(values.runner) : undefined, version, fixture: values.fixture,
+  });
 
   if (!values.fixture) {
     const [evidence, ipc, mcp, nativeCatalog] = await Promise.all([
@@ -125,15 +134,15 @@ async function main() {
       readFile(new URL('../docs/architecture/TOOL_CONTRACT.md', import.meta.url), 'utf8'),
       readFile(new URL('../config/native-tool-catalog.json', import.meta.url), 'utf8').catch(() => null),
     ]);
-    verifyParityEvidence(JSON.parse(evidence), info, { desktopSha256, runtimeSha256 }, {
+    verifyParityEvidence(JSON.parse(evidence), info, info, {
       ipc,
       mcp,
       ...(nativeCatalog === null ? {} : { nativeCatalog: JSON.parse(nativeCatalog) }),
     });
   }
-  requireCondition(await digest(desktop) === desktopSha256 && await digest(runtime) === runtimeSha256,
+  requireCondition(await digest(desktop) === info.desktopSha256 && await digest(runtime) === info.runtimeSha256,
     'The desktop or runtime build changed during package verification.');
-  process.stdout.write(`${JSON.stringify({ ...info, desktopSha256, runtimeSha256 })}\n`);
+  process.stdout.write(`${JSON.stringify(info)}\n`);
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

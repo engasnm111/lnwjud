@@ -44,15 +44,10 @@ export class WorkflowStartService {
     });
     if (!result.ok) return result;
     const state = result.value;
-    const proof = state.acquired && state.leaseToken
-      ? { goalId: state.goalId, leaseToken: state.leaseToken, leaseGeneration: state.leaseGeneration }
-      : undefined;
     return ok({
       goalId: state.goalId,
       reused: before.ok || !state.acquired,
-      workerState: proof ? 'attached' : 'awaiting_worker',
       scheduledContinuation: 'off',
-      ...(proof ? { goalLease: proof } : {}),
     });
   }
 }

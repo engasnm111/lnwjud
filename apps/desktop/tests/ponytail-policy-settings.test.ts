@@ -64,7 +64,7 @@ describe('Desktop Ponytail scoped policy settings', () => {
     }
   });
 
-  it('blocks Current Goal edits while a worker lease is live, then applies an idle revision-CAS override', async () => {
+  it('updates the Current Goal policy against the current revision', async () => {
     const rawDataRoot = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-ponytail-goal-data-'));
     const rawWorkspaceRoot = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-ponytail-goal-workspace-'));
     temporaryRoots.push(rawDataRoot, rawWorkspaceRoot);
@@ -76,41 +76,14 @@ describe('Desktop Ponytail scoped policy settings', () => {
         goalKey: 'desktop-ponytail-policy-test',
         objective: 'Exercise Current Goal Ponytail settings safely.',
         plan: { steps: [] },
-        leaseSeconds: 600,
       });
-      expect(started).toMatchObject({ ok: true, value: { acquired: true, leaseToken: expect.any(String) } });
-      if (started === undefined || !started.ok || started.value.leaseToken === undefined) throw new Error('test goal lease was not acquired');
-
-      const liveContext = await runtime.services.getPonytailPolicyContext({ workspaceId: workspace.id });
-      const liveGoal = liveContext.activeGoals.find((goal) => goal.goalId === started.value.goalId);
-      expect(liveGoal).toMatchObject({ mode: 'inherit', editable: false, editBlockedReason: 'live_lease' });
-      if (liveGoal === undefined) throw new Error('test goal was not visible to Desktop policy context');
-      await expect(runtime.services.setGoalPonytailMode({
-        workspaceId: workspace.id,
-        goalId: liveGoal.goalId,
-        expectedRevision: liveGoal.revision,
-        mode: 'ultra',
-      })).rejects.toThrow(/live worker lease/i);
-
-      const released = await runtime.mcpServices.goals?.checkpointGoal(runtime.mcpActor, {
-        goalId: started.value.goalId,
-        leaseToken: started.value.leaseToken,
-        expectedRevision: started.value.revision,
-        currentPhase: 'idle-policy-edit',
-        summary: 'Release the test worker before changing host policy.',
-        stepUpdates: [],
-        nextAction: 'Change Ponytail mode from Desktop.',
-        blockers: [],
-        evidence: [],
-        activeTaskIds: [],
-        releaseLease: true,
-      });
-      expect(released).toMatchObject({ ok: true });
+      expect(started).toMatchObject({ ok: true, value: { acquired: true, goalId: expect.any(String) } });
+      if (started === undefined || !started.ok) throw new Error('test goal was not created');
 
       const idleContext = await runtime.services.getPonytailPolicyContext({ workspaceId: workspace.id });
       const idleGoal = idleContext.activeGoals.find((goal) => goal.goalId === started.value.goalId);
       expect(idleGoal).toMatchObject({ editable: true, editBlockedReason: null });
-      if (idleGoal === undefined) throw new Error('released test goal was not visible to Desktop policy context');
+      if (idleGoal === undefined) throw new Error('test goal was not visible to Desktop policy context');
 
       const updated = await runtime.services.setGoalPonytailMode({
         workspaceId: workspace.id,

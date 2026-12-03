@@ -16,7 +16,7 @@ const goal: GoalSnapshot = {
   userIntentRevision: 1, currentPhase: 'verify', plan: { steps: [] }, acceptanceCriteria: [],
   iterationPolicy: { mode: 'outcome', currentIteration: 0, maxIterations: 1, stopOnNoNewEvidence: true },
   completedSteps: [], pendingSteps: [], blockers: [], activeTaskIds: [], trackedTasks: [], ponytailMode: 'inherit',
-  nextAction: 'Continue validation', leaseGeneration: 2, leaseActivitySeq: 3, createdAt: now, updatedAt: now,
+  nextAction: 'Continue validation', createdAt: now, updatedAt: now,
   lastCheckpoint: { id: 'checkpoint-handoff', goalId: 'goal-handoff', revision: 7, currentPhase: 'verify', summary: 'Retain exact recovery',
     stepUpdates: [], nextAction: 'Continue validation', blockers: [], evidence: [], activeTaskIds: [], createdAt: now,
     resumeContext: { changedFiles: ['src/ไทย.ts'], pendingValidation: ['Package proof'], decisions: ['Keep completed units'], commands: [], failedAttempts: [], resumePrerequisites: [], stateFacts: [], artifacts: [] } },
@@ -31,7 +31,7 @@ function recoveryServices(): McpApplicationServices {
   const unavailable = async (): Promise<ReturnType<typeof err>> => err(appError('INTERNAL_ERROR', 'Unexpected fixture Goal mutation'));
   return {
     goals: {
-      runGoal: unavailable, getGoal: unavailable, validateGoalLease: unavailable, updateGoalPlan: unavailable,
+      runGoal: unavailable, getGoal: unavailable, updateGoalPlan: unavailable,
       updateGoalAcceptance: unavailable, reviseGoalIntent: unavailable, createContextCapsule: unavailable,
       getContextCapsule: unavailable, recordDeliveryReceipt: unavailable, listDeliveryReceipts: unavailable,
       advanceGoalIteration: unavailable, checkpointGoal: unavailable, finishGoal: unavailable, cancelGoal: unavailable,

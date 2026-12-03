@@ -2,7 +2,9 @@
 
 Status: TypeScript compatibility snapshot synchronized for `v6.0.0`.
 
-The generated registry below records the TypeScript tool definitions in this checkout. The Rust 6.0.0 runtime advertises **76 core tools**; its checked-in release catalog is [`config/native-tool-catalog.json`](../../config/native-tool-catalog.json), and packaging requires parity evidence for every listed tool. Each running Rust profile advertises the tools available under its provider and policy settings. The published v5.9.7 contract is available at its release tag. [Published contract](https://github.com/engasnm111/lnwjud/blob/v5.9.7/docs/architecture/TOOL_CONTRACT.md) · [Native package verification](../../scripts/verify-native-desktop-package.mjs)
+The generated registry below records the TypeScript tool definitions in this checkout. The Rust 6.0.0 runtime advertises **80 core tools**. Packaging requires evidence for all tools in its [native release catalog](../../config/native-tool-catalog.json). Each running Rust profile advertises the tools available under its provider and policy settings. [Published contract](https://github.com/engasnm111/lnwjud/blob/v5.9.7/docs/architecture/TOOL_CONTRACT.md) · [Native package verification](../../scripts/verify-native-desktop-package.mjs)
+
+The native workspace writer tools acquire, inspect, renew, and release an exclusive workspace lease. Attach its `writerLease` proof to `write_file`, `edit_file`, or `restore_checkpoint`. Existing approval, path, and checkpoint checks still apply. Release returns `workspaceId`, `released`, and `generation` in `structuredContent`. Other native write routes remain blocked while the lease is active. To recover an idle lease from a disconnected caller, wait for its expiry before acquiring a new generation. An unresolved protected writer requires verified settlement even after expiry.
 
 Desktop readiness is a separate presentation contract built from the same live definitions. Main-process requirement probes are read-only, timeout-bounded, cached, and shared by the Tools catalog and structured Doctor report. Readiness never grants permission or bypasses workspace/command policy. External MCP descriptors remain a separate origin: a successful connection plus `tools/list` discovery establishes transport/catalog readiness only, while child-server permission/profile classification, cancellation, dry-run, and other semantics remain undeclared/unverified when the server does not publish them.
 
@@ -21,7 +23,7 @@ allowed to fail later.
 
 **Managed-browser target boundary:** page-targeted `dom_cdp` work is fail-closed and ID-pinned. The caller must first `list_tabs`, select the intended exact returned ID after inspecting URL/title, or create a safe target with `new_tab`; every target-scoped action and `steps` batch then carries that same top-level `tab_id`. A missing/closed ID is an error, never permission to select the first or OS-active tab. Native address-bar typing is not a browser-navigation fallback. Mutating a ChatGPT tab additionally requires both `allow_protected_tab_action: true` and real `userConfirmed: true`; Full Bypass does not satisfy that explicit-user condition.
 
-**Native automation ownership boundary (v5.4.0):** the six `automation_*` tools are an execution layer beneath an existing Durable Goal, not an independent scheduler. Creation and every mutation require the current Goal lease, the stored root `goalId`, matching actor/workspace ownership, and revision compare-and-swap. Full Bypass may skip ordinary application authorization, but it never skips this live Goal ownership fence. Only the `shell` provider is implemented; `process` and `codex` are unsupported rather than advertised as planned-working providers. An uncertain launch is persisted as `dispatched_unresolved` and must be observed; a new attempt is allowed only after exact absence is proven. Automation reuses the Goal's one existing hourly recurring Native ChatGPT scheduled continuation and never creates or retimes a schedule itself.
+**Native automation ownership boundary:** the TypeScript automation tools use the authenticated owner, registered workspace, exact automation run, and current run revision. An automation run records its root Goal and observes the exact task attempt before retrying. The existing Native ChatGPT task handles authorized recurring continuation.
 
 <!-- BEGIN GENERATED TOOL REGISTRY -->
 ## Generated TypeScript reference ToolRegistry index
@@ -351,7 +353,7 @@ Run `pnpm docs:tools` after intentionally changing the registry; CI runs `pnpm d
 
 Desktop uses its configured local permission profile. Packaged stdio keeps `full` as the backward-compatible default but accepts `safe|balanced|full|custom` through the launcher, environment, or Desktop STDIO policy settings. Desktop HTTP/Secure Tunnel and direct STDIO have independent Full Bypass toggles under the Full Access (Unrestricted) group; both default OFF and are effective only with profile `full`.
 
-No mode scans or registers drive letters automatically. With Full Bypass OFF, optional strict-root mode constrains access to explicit canonical roots and the normal ownership/path/Active Project/host approval/command-policy boundaries remain enforced. With Full Bypass ON, the gateway and inner runtimes skip ordinary lnwjud application approval and scope checks, including always-confirm tools, protected paths, and explicit absolute outside paths. A live rolling scheduled-Goal mutation fence is different: workspace mutations and native automation mutations still require the exact current `goalLease` goal/token/generation proof so a stale worker cannot mutate after handoff. The authorization is carried separately from tool input and must never be forged as caller `userConfirmed: true`. Schema validation, relative-traversal rejection, exact task/process/worktree ownership, Windows ACL/UAC, provider availability, remote/child policy, and runtime errors remain.
+No mode scans or registers drive letters automatically. With Full Bypass OFF, optional strict-root mode constrains access to explicit canonical roots and the normal ownership/path/Active Project/host approval/command-policy boundaries remain enforced. With Full Bypass ON, the gateway and inner runtimes skip ordinary lnwjud application approval and scope checks, including always-confirm tools, protected paths, and explicit absolute outside paths. Managed writer admission and explicit Engineering task bindings still apply to their resources. The authorization is carried separately from tool input and must never be forged as caller `userConfirmed: true`. Schema validation, relative-traversal rejection, exact task/process/worktree ownership, Windows ACL/UAC, provider availability, remote/child policy, and runtime errors remain.
 
 Mutations still receive typed policy classification for audit/dispatch behavior. With Full Bypass OFF, the only configurable scoped auto-approval exception is exact recoverable `delete_file`; every other approval-required mutation needs independent trusted host exact-action approval and providerless runtimes fail closed. Full Bypass ON supersedes those lnwjud authorization checks for its transport. Arbitrary commands and project-owned scripts remain opaque execution, not an OS sandbox, and outside-project changes are not automatically recoverable through Recovery Trash.
 
@@ -436,13 +438,12 @@ they do not accept arbitrary shell command strings. The gateway previews exact
 executable/argv for approval and re-resolves immediately before spawn so a
 changed command requires fresh approval.
 
-### Native Goal automation
+### TypeScript Goal automation
 
 ```ts
 automation_create: {
   workspaceId: string;
   goalId: string;
-  leaseToken: string;
   plan: {
     milestones: Array<{
       id: string;
@@ -472,21 +473,19 @@ automation_create: {
 }
 automation_status: { workspaceId: string; runId: string }
 automation_events: { workspaceId: string; runId: string; afterSequence?: number; limit?: number }
-automation_run: { workspaceId: string; goalId: string; runId: string; leaseToken: string; expectedRevision: number; userConfirmed?: boolean }
-automation_control: { workspaceId: string; goalId: string; runId: string; leaseToken: string; expectedRevision: number; action: 'pause' | 'resume' | 'cancel'; summary?: string; userConfirmed?: boolean }
-automation_finalize: { workspaceId: string; goalId: string; runId: string; leaseToken: string; expectedRevision: number; userConfirmed?: boolean }
+automation_run: { workspaceId: string; goalId: string; runId: string; expectedRevision: number; userConfirmed?: boolean }
+automation_control: { workspaceId: string; goalId: string; runId: string; expectedRevision: number; action: 'pause' | 'resume' | 'cancel'; summary?: string; userConfirmed?: boolean }
+automation_finalize: { workspaceId: string; goalId: string; runId: string; expectedRevision: number; userConfirmed?: boolean }
 ```
 
 Plans contain 1–128 acyclic milestones; every milestone maps to an existing Goal
 step and carries at least one verification requirement. There may be only one
 non-terminal automation run per Goal. `automation_status` and
 `automation_events` are read-only but still require matching actor/workspace
-ownership. Mutation tools also require the current root Goal lease and exact
-stored revision. `automation_run` advances to one deterministic dispatch,
+ownership. Run mutations require the exact root Goal and current stored run revision. `automation_run` advances to one deterministic dispatch,
 observation, or verification boundary; callers continue with the returned
 revision. The automation tools are deliberately ineligible for `tool_batch` so
-lease, revision, and evidence decisions cannot be hidden inside generic batch
-execution.
+ownership, revision, and verification evidence remain explicit for each call.
 
 ### Local capability and extension tools
 

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  DEFAULT_ONE_TIME_SUCCESSOR_DELAY_MINUTES,
   GoalStateError,
   evaluateGoalReadiness,
   parseEngineeringDeliveryContract,
@@ -8,8 +9,6 @@ import {
   type RecoverBlockedGoalRecordRequest,
   type AcquireGoalRecordRequest,
   type AcquireGoalRecordResult,
-  type BeginGoalFencedMutationRequest,
-  type GoalFencedMutationAdmission,
   type GoalFencedMutationObservation,
   type CheckpointGoalRecordRequest,
   type CancelGoalRecordRequest,
@@ -33,7 +32,6 @@ import {
   type GoalPlanStep,
   type GoalPonytailMode,
   type GoalRecord,
-  type GoalLeaseRecoveryEvidence,
   type GoalRepository,
   type GoalStatus,
   type GoalStepStatus,
@@ -52,7 +50,6 @@ import {
   type RecordScheduledContinuationReceiptRecordRequest,
   type ScheduledContinuationRecord,
   type ScheduledContinuationRepository,
-  type ScheduledContinuationMutationFence,
   type ScheduledContinuationRescheduleReason,
   type ScheduledContinuationStatus,
   type CancelScheduledContinuationRecordRequest,
@@ -86,14 +83,6 @@ interface GoalRow {
   readonly active_task_ids_json: string;
   readonly tracked_tasks_json: string | null;
   readonly ponytail_mode: string | null;
-  readonly lease_owner_client_id: string | null;
-  readonly lease_owner_session_id: string | null;
-  readonly lease_token_hash: string | null;
-  readonly lease_duration_seconds: number | null;
-  readonly lease_generation: number;
-  readonly lease_activity_seq: number;
-  readonly lease_heartbeat_at: string | null;
-  readonly lease_expires_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
   readonly terminal_summary: string | null;
@@ -165,10 +154,6 @@ interface ScheduledContinuationRow {
   readonly reschedule_count: number;
   readonly last_collision_at: string | null;
   readonly last_rescheduled_at: string | null;
-  readonly orphan_probe_started_at: string | null;
-  readonly orphan_probe_lease_generation: number | null;
-  readonly orphan_probe_activity_seq: number | null;
-  readonly orphan_recovery_count: number;
 }
 
 const LIVE_CONTINUATION_STATUSES = [
@@ -182,8 +167,6 @@ const LIVE_CONTINUATION_STATUSES = [
   'cancel_failed',
   'cancel_uncertain',
 ] as const;
-const ORPHAN_PROBE_MIN_SECONDS = 120;
-const RUN_GOAL_STALE_RECOVERY_GRACE_SECONDS = 60;
 const CLAIM_SUCCESSOR_MIN_SECONDS = 120;
 const COLLISION_SUCCESSOR_MIN_SECONDS = 240;
 const COLLISION_SUCCESSOR_MAX_SECONDS = 25 * 60;
@@ -203,15 +186,13 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         if (request.objective === undefined || request.plan === undefined) {
           throw new GoalStateError('not_found', 'Goal does not exist and objective/plan were not supplied');
         }
-        const leaseExpiresAt = addSeconds(request.now, request.leaseSeconds);
         this.database.connection.prepare(`
           INSERT INTO goals (
             id, workspace_id, goal_key, owner_client_id, objective, plan_json,
             acceptance_criteria_json, user_intent_revision, iteration_policy_json, engineering_metadata_json, current_context_capsule_id,
             status, revision, current_phase, next_action, blockers_json, active_task_ids_json, tracked_tasks_json, ponytail_mode,
-            lease_owner_client_id, lease_owner_session_id, lease_token_hash, lease_duration_seconds, lease_generation, lease_activity_seq, lease_heartbeat_at, lease_expires_at,
             created_at, updated_at, terminal_summary, terminal_evidence_json, terminal_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, 'active', 0, 'created', '', '[]', '[]', '[]', ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL, NULL, NULL)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, 'active', 0, 'created', '', '[]', '[]', '[]', ?, ?, ?, NULL, NULL, NULL)
         `).run(
           request.goalId,
           request.workspaceId,
@@ -223,12 +204,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
           JSON.stringify(request.iterationPolicy ?? defaultGoalIterationPolicy()),
           request.engineering === undefined ? null : JSON.stringify(request.engineering),
           request.ponytailMode ?? null,
-          request.ownerClientId,
-          request.ownerSessionId,
-          request.leaseTokenHash,
-          request.leaseSeconds,
-          request.now,
-          leaseExpiresAt,
           request.now,
           request.now,
         );
@@ -258,53 +233,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       if (request.workflow !== undefined && JSON.stringify(request.workflow) !== JSON.stringify(existing.workflow)) {
         throw new GoalStateError('conflict', 'Existing goal workflow metadata does not match the requested metadata');
       }
-      if (existing.status !== 'active') return { goal: existing, acquired: false };
-
-      const nowMs = parseIso(request.now, 'request time');
-      const expiresMs = existing.leaseExpiresAt === undefined ? undefined : parseIso(existing.leaseExpiresAt, 'lease expiry');
-      const heldLeaseSeconds = expiresMs === undefined ? undefined : Math.max(1, Math.ceil((expiresMs - nowMs) / 1000));
-      const recovery = expiresMs !== undefined && expiresMs > nowMs
-        ? assessStaleGoalLeaseRecovery(
-            existing,
-            request.recoveryEvidence,
-            request.now,
-            this.selectLiveScheduledContinuation(existing.id) !== undefined,
-          )
-        : { recover: false } as const;
-      if (expiresMs !== undefined && expiresMs > nowMs && !recovery.recover) {
-        return {
-          goal: existing,
-          acquired: false,
-          retryAfterSeconds: Math.min(heldLeaseSeconds!, recovery.retryAfterSeconds ?? heldLeaseSeconds!),
-        };
-      }
-
-      const leaseExpiresAt = addSeconds(request.now, request.leaseSeconds);
-      const changed = this.database.connection.prepare(`
-        UPDATE goals
-        SET lease_owner_client_id = ?, lease_owner_session_id = ?, lease_token_hash = ?, lease_duration_seconds = ?,
-            lease_generation = lease_generation + 1, lease_activity_seq = 0,
-            lease_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
-        WHERE id = ? AND status = 'active' AND revision = ? AND lease_generation = ? AND lease_activity_seq = ?
-      `).run(
-        request.ownerClientId,
-        request.ownerSessionId,
-        request.leaseTokenHash,
-        request.leaseSeconds,
-        request.now,
-        leaseExpiresAt,
-        request.now,
-        existing.id,
-        existing.revision,
-        existing.leaseGeneration,
-        existing.leaseActivitySeq,
-      );
-      if (Number(changed.changes) !== 1) throw new GoalStateError('conflict', 'Goal lease changed concurrently');
-      return {
-        goal: this.requireById(existing.id),
-        acquired: true,
-        ...(recovery.recover ? { leaseRecovery: 'stale_worker_recovered' as const } : {}),
-      };
+      return { goal: existing, acquired: existing.status === 'active' };
     });
   }
 
@@ -375,20 +304,11 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       const current = this.requireById(request.goalId);
       if (current.status !== 'active') throw new GoalStateError('terminal', 'Goal is already terminal');
       if (current.revision !== request.expectedRevision) throw new GoalStateError('conflict', 'Goal revision is stale');
-      const nowMs = parseIso(request.now, 'request time');
-      if (current.leaseExpiresAt !== undefined && parseIso(current.leaseExpiresAt, 'lease expiry') > nowMs) {
-        throw new GoalStateError('conflict', 'Goal policy cannot be changed from Desktop while a live worker lease exists');
-      }
-      if (this.selectLiveScheduledContinuation(current.id) !== undefined) {
-        throw new GoalStateError('conflict', 'Goal policy cannot be changed from Desktop while a scheduled continuation is live');
-      }
-      const liveCall = this.database.connection.prepare(`
-        SELECT 1 AS present FROM goal_fenced_mutation_calls
-        WHERE goal_id = ? AND lease_generation = ? AND completed_at IS NULL AND expires_at > ?
-        LIMIT 1
-      `).get(current.id, current.leaseGeneration, request.now);
-      if (liveCall !== undefined) {
-        throw new GoalStateError('conflict', 'Goal policy cannot be changed from Desktop while a fenced mutation is live');
+      const unsettled = this.database.connection.prepare(
+        "SELECT 1 FROM goal_fenced_mutation_calls WHERE goal_id = ? AND completed_at IS NULL LIMIT 1",
+      ).get(current.id);
+      if (unsettled !== undefined) {
+        throw new GoalStateError('conflict', 'Verify the migrated write has finished before updating goal policy');
       }
       const currentMode = current.ponytailMode ?? null;
       if (currentMode === request.ponytailMode) return current;
@@ -422,7 +342,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     return this.transaction(() => {
       const current = this.requireById(request.goalId);
       this.assertOwner(current, request.ownerClientId);
-      this.assertMutableLease(current, request.ownerClientId, request.ownerSessionId, request.leaseTokenHash, request.expectedRevision, request.now);
+      this.assertActiveRevision(current, request.expectedRevision);
       if (request.expectedUserIntentRevision !== undefined && request.expectedUserIntentRevision !== current.userIntentRevision) {
         throw new GoalStateError('conflict', 'Goal user intent changed concurrently');
       }
@@ -436,25 +356,15 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       const currentContextCapsuleId = request.currentContextCapsuleId === undefined
         ? current.currentContextCapsuleId ?? null
         : request.currentContextCapsuleId;
-      const leaseDurationSeconds = current.leaseDurationSeconds;
-      if (leaseDurationSeconds === undefined) throw corrupt('Active goal lease duration is missing');
       const revision = current.revision + 1;
       const trackedTasks = normalizeTrackedTasks(request.trackedTasks, request.activeTaskIds);
       const activeTaskIds = blockingTaskIds(trackedTasks);
-      const liveContinuation = this.selectLiveScheduledContinuation(request.goalId);
-      const normalLeaseExpiresAt = addSeconds(request.now, leaseDurationSeconds);
-      const leaseExpiresAt = request.releaseLease
-        ? null
-        : liveContinuation === undefined || liveContinuation.occurrence === 'interval'
-          ? normalLeaseExpiresAt
-          : minIso(normalLeaseExpiresAt, liveContinuation.pending_due_at ?? liveContinuation.due_at);
       const changed = this.database.connection.prepare(`
         UPDATE goals
         SET plan_json = ?, acceptance_criteria_json = ?, user_intent_revision = ?, iteration_policy_json = ?, engineering_metadata_json = ?, current_context_capsule_id = ?,
             revision = ?, current_phase = ?, next_action = ?, blockers_json = ?, active_task_ids_json = ?, tracked_tasks_json = ?, ponytail_mode = ?,
-            lease_owner_client_id = ?, lease_owner_session_id = ?, lease_token_hash = ?, lease_duration_seconds = ?, lease_heartbeat_at = ?, lease_expires_at = ?,
-            lease_activity_seq = lease_activity_seq + 1, updated_at = ?
-        WHERE id = ? AND revision = ? AND lease_token_hash = ? AND status = 'active'
+            updated_at = ?
+        WHERE id = ? AND revision = ? AND status = 'active'
       `).run(
         JSON.stringify(request.plan),
         JSON.stringify(acceptanceCriteria),
@@ -469,16 +379,9 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         JSON.stringify(activeTaskIds),
         JSON.stringify(trackedTasks),
         request.ponytailMode ?? null,
-        request.releaseLease ? null : request.ownerClientId,
-        request.releaseLease ? null : request.ownerSessionId,
-        request.releaseLease ? null : request.leaseTokenHash,
-        request.releaseLease ? null : leaseDurationSeconds,
-        request.releaseLease ? null : request.now,
-        leaseExpiresAt,
         request.now,
         request.goalId,
         request.expectedRevision,
-        request.leaseTokenHash,
       );
       if (Number(changed.changes) !== 1) throw new GoalStateError('conflict', 'Goal checkpoint lost the compare-and-swap race');
       this.insertCheckpoint({
@@ -504,16 +407,14 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     return this.transaction(() => {
       const current = this.requireById(request.goalId);
       this.assertOwner(current, request.ownerClientId);
-      this.assertMutableLease(current, request.ownerClientId, request.ownerSessionId, request.leaseTokenHash, request.expectedRevision, request.now);
+      this.assertActiveRevision(current, request.expectedRevision);
       assertCompletionReady(current, request.status);
       const revision = current.revision + 1;
       const changed = this.database.connection.prepare(`
         UPDATE goals
         SET status = ?, revision = ?, current_phase = ?, next_action = '', blockers_json = '[]', active_task_ids_json = '[]', tracked_tasks_json = '[]',
-            lease_owner_client_id = NULL, lease_owner_session_id = NULL, lease_token_hash = NULL, lease_duration_seconds = NULL,
-            lease_heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ?,
-            terminal_summary = ?, terminal_evidence_json = ?, terminal_at = ?
-        WHERE id = ? AND revision = ? AND lease_token_hash = ? AND status = 'active'
+            updated_at = ?, terminal_summary = ?, terminal_evidence_json = ?, terminal_at = ?
+        WHERE id = ? AND revision = ? AND status = 'active'
       `).run(
         request.status,
         revision,
@@ -524,7 +425,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         request.now,
         request.goalId,
         request.expectedRevision,
-        request.leaseTokenHash,
       );
       if (Number(changed.changes) !== 1) throw new GoalStateError('conflict', 'Goal finish lost the compare-and-swap race');
       this.insertCheckpoint({
@@ -557,18 +457,15 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       const observation = request.recoveryEvidence;
       const age = Date.parse(request.now) - Date.parse(observation.observedAt);
       if (!observation.trustworthy || !Number.isFinite(age) || age < 0 || age > 30_000
-        || observation.leaseGeneration !== current.leaseGeneration || observation.leaseActivitySeq !== current.leaseActivitySeq
         || observation.liveFencedCallCount !== 0) throw new GoalStateError('precondition', 'Blocked goal recovery requires fresh host liveness proof');
       const historicalTasks = current.checkpoints.flatMap((checkpoint) => checkpoint.trackedTasks ?? legacyTrackedTasks(checkpoint.activeTaskIds)).filter((task) => task.role === 'blocking_job');
       if (historicalTasks.some((task) => !observation.blockingTaskStates.some((state) => state.taskId === task.taskId && state.provider === task.provider && (state.state === 'terminal' || state.state === 'absent')))) throw new GoalStateError('precondition', 'Blocked goal recovery has live or unknown prior writers');
       if (request.reason.trim().length === 0 || request.reason.length > 1024) throw new GoalStateError('precondition', 'Blocked goal recovery requires a bounded reason');
       const revision = current.revision + 1;
       const changed = this.database.connection.prepare(`UPDATE goals SET status = 'active', revision = ?, engineering_metadata_json = ?, current_phase = 'recovered',
-        lease_owner_client_id = ?, lease_owner_session_id = ?, lease_token_hash = ?, lease_duration_seconds = ?, lease_generation = lease_generation + 1, lease_activity_seq = 0,
-        lease_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?, terminal_summary = NULL, terminal_evidence_json = NULL, terminal_at = NULL
-        WHERE id = ? AND revision = ? AND status = 'blocked' AND lease_generation = ? AND lease_activity_seq = ?`).run(
-        revision, JSON.stringify(request.engineering), request.ownerClientId, request.ownerSessionId, request.leaseTokenHash, request.leaseSeconds,
-        request.now, addSeconds(request.now, request.leaseSeconds), request.now, current.id, request.expectedRevision, observation.leaseGeneration, observation.leaseActivitySeq,
+        updated_at = ?, terminal_summary = NULL, terminal_evidence_json = NULL, terminal_at = NULL
+        WHERE id = ? AND revision = ? AND status = 'blocked'`).run(
+        revision, JSON.stringify(request.engineering), request.now, current.id, request.expectedRevision,
       );
       if (Number(changed.changes) !== 1) throw new GoalStateError('conflict', 'Blocked goal recovery lost the compare-and-swap race');
       this.insertCheckpoint({ id: request.checkpointId, goalId: current.id, revision, currentPhase: 'recovered', summary: `Explicit blocked goal recovery: ${request.reason}`, stepUpdates: [],
@@ -583,7 +480,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     this.transaction(() => {
       const current = this.requireById(request.goalId);
       this.assertOwner(current, request.ownerClientId);
-      this.assertMutableLease(current, request.ownerClientId, request.ownerSessionId, request.leaseTokenHash, request.expectedRevision, request.now);
+      this.assertActiveRevision(current, request.expectedRevision);
       assertCompletionReady(current, request.status);
     });
   }
@@ -594,13 +491,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       this.assertOwner(current, request.ownerClientId);
       if (current.revision !== request.expectedRevision) throw new GoalStateError('conflict', 'Goal revision is stale');
       if (current.status === 'cancelled') {
-        // Repair any legacy/live fence rows left by an interrupted cancellation
-        // so a repeated cancel remains an effective hard stop.
-        this.database.connection.prepare(`
-          UPDATE goal_fenced_mutation_calls
-          SET completed_at = COALESCE(completed_at, ?)
-          WHERE goal_id = ? AND completed_at IS NULL
-        `).run(request.now, request.goalId);
         const trackedTasks = trackedTasksAtCancellation(current);
         return { goal: current, trackedTaskIds: trackedTasks.map((task) => task.taskId), trackedTasks };
       }
@@ -612,9 +502,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       const changed = this.database.connection.prepare(`
         UPDATE goals
         SET status = 'cancelled', revision = ?, current_phase = 'cancelled', next_action = '', blockers_json = '[]', active_task_ids_json = '[]', tracked_tasks_json = '[]',
-            lease_owner_client_id = NULL, lease_owner_session_id = NULL, lease_token_hash = NULL, lease_duration_seconds = NULL,
-            lease_heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ?,
-            terminal_summary = ?, terminal_evidence_json = ?, terminal_at = ?
+            updated_at = ?, terminal_summary = ?, terminal_evidence_json = ?, terminal_at = ?
         WHERE id = ? AND revision = ? AND status = 'active'
       `).run(
         revision,
@@ -626,15 +514,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         request.expectedRevision,
       );
       if (Number(changed.changes) !== 1) throw new GoalStateError('conflict', 'Goal cancellation lost the compare-and-swap race');
-      // A cancellation invalidates every currently admitted fenced mutation
-      // immediately. The handler still receives an AbortSignal from the
-      // runtime registry, but liveness probes must not keep treating a
-      // cancelled goal as if a worker were actively mutating its workspace.
-      this.database.connection.prepare(`
-        UPDATE goal_fenced_mutation_calls
-        SET completed_at = ?
-        WHERE goal_id = ? AND completed_at IS NULL
-      `).run(request.now, request.goalId);
       this.insertCheckpoint({
         id: request.checkpointId,
         goalId: request.goalId,
@@ -660,14 +539,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       const current = this.requireById(request.goalId);
       this.assertOwner(current, request.ownerClientId);
       if (current.status !== 'active') return current;
-      if (current.revision !== request.expectedRevision
-        || current.leaseGeneration !== request.expectedLeaseGeneration
-        || current.leaseActivitySeq !== request.expectedLeaseActivitySeq) {
-        throw new GoalStateError('conflict', 'Goal changed after reconciliation liveness evidence was collected');
-      }
-      if (current.leaseExpiresAt !== undefined && parseIso(current.leaseExpiresAt, 'lease expiry') > parseIso(request.now, 'request time')) {
-        throw new GoalStateError('conflict', 'A still-valid goal lease cannot be reconciled as abandoned');
-      }
+      this.assertActiveRevision(current, request.expectedRevision);
       const liveContinuation = this.selectLiveScheduledContinuation(request.goalId);
       if (liveContinuation !== undefined) {
         throw new GoalStateError('conflict', 'Live scheduled continuation must be made non-runnable or historical before goal reconciliation');
@@ -681,10 +553,8 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       const changed = this.database.connection.prepare(`
         UPDATE goals
         SET status = 'cancelled', revision = ?, current_phase = 'reconciled', next_action = '', blockers_json = '[]', active_task_ids_json = '[]', tracked_tasks_json = '[]',
-            lease_owner_client_id = NULL, lease_owner_session_id = NULL, lease_token_hash = NULL, lease_duration_seconds = NULL,
-            lease_heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ?,
-            terminal_summary = ?, terminal_evidence_json = ?, terminal_at = ?
-        WHERE id = ? AND revision = ? AND lease_generation = ? AND lease_activity_seq = ? AND status = 'active'
+            updated_at = ?, terminal_summary = ?, terminal_evidence_json = ?, terminal_at = ?
+        WHERE id = ? AND revision = ? AND status = 'active'
       `).run(
         revision,
         request.now,
@@ -693,15 +563,8 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         request.now,
         request.goalId,
         request.expectedRevision,
-        request.expectedLeaseGeneration,
-        request.expectedLeaseActivitySeq,
       );
       if (Number(changed.changes) !== 1) throw new GoalStateError('conflict', 'Goal reconciliation lost the compare-and-swap race');
-      this.database.connection.prepare(`
-        UPDATE goal_fenced_mutation_calls
-        SET completed_at = COALESCE(completed_at, ?)
-        WHERE goal_id = ? AND completed_at IS NULL
-      `).run(request.now, request.goalId);
       this.insertCheckpoint({
         id: request.checkpointId,
         goalId: request.goalId,
@@ -770,11 +633,12 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
   public async recordDeliveryReceipt(request: RecordGoalDeliveryReceiptRequest): Promise<GoalDeliveryReceipt> {
     return this.transaction(() => {
       const goal = this.requireById(request.goalId);
-      if (request.mutationFence !== undefined) {
-        const fence = request.mutationFence;
-        this.assertMutableLease(goal, fence.ownerClientId, fence.ownerSessionId, fence.leaseTokenHash, fence.expectedRevision, request.now);
-        if (goal.leaseGeneration !== fence.leaseGeneration || goal.userIntentRevision !== request.basedOnUserIntentRevision) {
-          throw new GoalStateError('conflict', 'Delivery receipt mutation fence is stale');
+      if (request.goalRevision !== undefined) {
+        const fence = request.goalRevision;
+        this.assertOwner(goal, fence.ownerClientId);
+        this.assertActiveRevision(goal, fence.expectedRevision);
+        if (goal.userIntentRevision !== request.basedOnUserIntentRevision) {
+          throw new GoalStateError('conflict', 'Delivery receipt user intent changed');
         }
       }
       const existing = this.selectDeliveryReceipt(request.id);
@@ -846,16 +710,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
           throw new GoalStateError('conflict', 'Scheduled continuation request already became historical');
         }
         if (current.status !== 'active') throw new GoalStateError('terminal', 'Goal is already terminal');
-        if (
-          current.leaseOwnerClientId !== request.ownerClientId
-          || current.leaseOwnerSessionId !== request.ownerSessionId
-          || current.leaseTokenHash !== request.leaseTokenHash
-        ) {
-          throw new GoalStateError('lease_invalid', 'Goal lease token or session is invalid');
-        }
-        if (current.leaseExpiresAt === undefined || parseIso(current.leaseExpiresAt, 'lease expiry') <= parseIso(request.now, 'request time')) {
-          throw new GoalStateError('lease_invalid', 'Goal lease has expired');
-        }
         return {
           goal: current,
           continuation: this.toScheduledContinuationRecord(existingSame),
@@ -863,20 +717,14 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         };
       }
 
-      const workspaceScheduledGoalId = this.selectActiveScheduledGoalId(current.workspaceId);
-      if (workspaceScheduledGoalId !== undefined && workspaceScheduledGoalId !== request.goalId) {
-        throw new GoalStateError('conflict', 'Workspace already has another active scheduled-continuation mutation owner');
-      }
       const liveScheduledRow = this.selectLiveScheduledContinuation(request.goalId);
       if (liveScheduledRow !== undefined) {
         return this.refreshLiveScheduledContinuation(request, current, liveScheduledRow);
       }
-      this.assertMutableLease(current, request.ownerClientId, request.ownerSessionId, request.leaseTokenHash, request.expectedRevision, request.now);
+      this.assertActiveRevision(current, request.expectedRevision);
       if (parseIso(request.dueAt, 'scheduled continuation due_at') <= parseIso(request.now, 'request time')) {
         throw new GoalStateError('conflict', 'Scheduled continuation due time must be in the future');
       }
-      const leaseDurationSeconds = current.leaseDurationSeconds;
-      if (leaseDurationSeconds === undefined) throw corrupt('Active goal lease duration is missing');
       const occurrence = request.occurrence ?? 'once';
       if (occurrence !== 'once' && occurrence !== 'interval') throw new GoalStateError('conflict', 'Scheduled continuation occurrence is invalid');
       if (occurrence === 'once' && request.intervalMinutes !== undefined) throw new GoalStateError('conflict', 'One-time continuation cannot define an interval');
@@ -886,14 +734,11 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       const revision = current.revision + 1;
       const trackedTasks = normalizeTrackedTasks(request.trackedTasks, request.activeTaskIds);
       const activeTaskIds = blockingTaskIds(trackedTasks);
-      const naturalLeaseExpiry = addSeconds(request.now, leaseDurationSeconds);
-      const leaseExpiresAt = occurrence === 'interval' ? naturalLeaseExpiry : minIso(naturalLeaseExpiry, request.dueAt);
       const changed = this.database.connection.prepare(`
         UPDATE goals
         SET plan_json = ?, revision = ?, current_phase = ?, next_action = ?, blockers_json = ?, active_task_ids_json = ?, tracked_tasks_json = ?,
-            lease_owner_client_id = ?, lease_owner_session_id = ?, lease_token_hash = ?, lease_duration_seconds = ?, lease_heartbeat_at = ?, lease_expires_at = ?,
             updated_at = ?
-        WHERE id = ? AND revision = ? AND lease_token_hash = ? AND status = 'active'
+        WHERE id = ? AND revision = ? AND status = 'active'
       `).run(
         JSON.stringify(request.plan),
         revision,
@@ -902,16 +747,9 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         JSON.stringify(request.blockers),
         JSON.stringify(activeTaskIds),
         JSON.stringify(trackedTasks),
-        request.ownerClientId,
-        request.ownerSessionId,
-        request.leaseTokenHash,
-        leaseDurationSeconds,
-        request.now,
-        leaseExpiresAt,
         request.now,
         request.goalId,
         request.expectedRevision,
-        request.leaseTokenHash,
       );
       if (Number(changed.changes) !== 1) {
         throw new GoalStateError('conflict', 'Scheduled continuation prepare lost the goal compare-and-swap race');
@@ -966,7 +804,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     current: GoalRecord,
     liveRow: ScheduledContinuationRow,
   ): PrepareScheduledContinuationRecordResult {
-    this.assertMutableLease(current, request.ownerClientId, request.ownerSessionId, request.leaseTokenHash, request.expectedRevision, request.now);
+    this.assertActiveRevision(current, request.expectedRevision);
     if (parseIso(request.dueAt, 'scheduled continuation due_at') <= parseIso(request.now, 'request time')) {
       throw new GoalStateError('conflict', 'Scheduled continuation due time must be in the future');
     }
@@ -974,12 +812,9 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     if (['cancel_required', 'cancel_failed', 'cancel_uncertain'].includes(live.status)) {
       throw new GoalStateError('conflict', 'Goal watchdog is already in terminal cleanup and cannot be refreshed');
     }
-    const leaseDurationSeconds = current.leaseDurationSeconds;
-    if (leaseDurationSeconds === undefined) throw corrupt('Active goal lease duration is missing');
 
     const recurring = live.occurrence === 'interval';
     const preserveLegacyOneTime = live.occurrence === 'once' && request.occurrence === 'interval';
-    let effectiveDueAt = live.pendingDueAt ?? live.dueAt;
     let retimeRequired = false;
     if (live.status === 'scheduled') {
       if (live.nativeTaskId === undefined || !isConfirmedNativeHostRunMode(live.confirmedRunsOn)) {
@@ -993,26 +828,21 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
           parseIso(live.dueAt, 'scheduled continuation due_at') - parseIso(request.dueAt, 'requested watchdog due_at'),
         ) / 1000;
         retimeRequired = deltaSeconds >= 60;
-        if (retimeRequired) effectiveDueAt = request.dueAt;
       }
     }
 
     const revision = current.revision + 1;
     const trackedTasks = normalizeTrackedTasks(request.trackedTasks, request.activeTaskIds);
     const activeTaskIds = blockingTaskIds(trackedTasks);
-    const naturalLeaseExpiry = addSeconds(request.now, leaseDurationSeconds);
-    const leaseExpiresAt = recurring ? naturalLeaseExpiry : minIso(naturalLeaseExpiry, effectiveDueAt);
     const changedGoal = this.database.connection.prepare(`
       UPDATE goals
       SET plan_json = ?, revision = ?, current_phase = ?, next_action = ?, blockers_json = ?, active_task_ids_json = ?, tracked_tasks_json = ?,
-          lease_owner_client_id = ?, lease_owner_session_id = ?, lease_token_hash = ?, lease_duration_seconds = ?, lease_heartbeat_at = ?, lease_expires_at = ?,
           updated_at = ?
-      WHERE id = ? AND revision = ? AND lease_token_hash = ? AND status = 'active'
+      WHERE id = ? AND revision = ? AND status = 'active'
     `).run(
       JSON.stringify(request.plan), revision, request.currentPhase, request.nextAction,
       JSON.stringify(request.blockers), JSON.stringify(activeTaskIds), JSON.stringify(trackedTasks),
-      request.ownerClientId, request.ownerSessionId, request.leaseTokenHash, leaseDurationSeconds,
-      request.now, leaseExpiresAt, request.now, request.goalId, request.expectedRevision, request.leaseTokenHash,
+      request.now, request.goalId, request.expectedRevision,
     );
     if (Number(changedGoal.changes) !== 1) {
       throw new GoalStateError('conflict', 'Scheduled watchdog refresh lost the goal compare-and-swap race');
@@ -1320,7 +1150,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
             throw new GoalStateError('conflict', 'Claimed continuation has an unexpected live successor generation');
           }
           if (observedSuccessor.status === 'prepared' || observedSuccessor.status === 'create_failed' || observedSuccessor.status === 'create_uncertain') {
-            const prepared = this.prepareFreshClaimSuccessor(request, continuation, goal, false);
+            const prepared = this.prepareFreshClaimSuccessor(request, continuation, goal);
             return {
               outcome: 'successor_required',
               continuation,
@@ -1332,7 +1162,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
           }
           return { outcome: 'already_claimed', continuation, goal };
         }
-        const prepared = this.prepareFreshClaimSuccessor(request, continuation, goal, false);
+        const prepared = this.prepareFreshClaimSuccessor(request, continuation, goal);
         return {
           outcome: 'successor_required',
           continuation,
@@ -1347,7 +1177,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         // A fired one-time wake may have been reconciled as consumed/superseded before
         // its successor receipt was persisted. Deterministically recover that successor
         // instead of leaving an active goal with no future wake.
-        const prepared = this.prepareFreshClaimSuccessor(request, continuation, goal, false);
+        const prepared = this.prepareFreshClaimSuccessor(request, continuation, goal);
         return {
           outcome: 'successor_required',
           continuation,
@@ -1383,7 +1213,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         // A one-time host task that reached claim has already fired and is no longer
         // trustworthy future coverage. Recover old v4.52.1 same-task collision rows by
         // retiring the firing task and reserving a fresh deterministic successor.
-        return this.prepareFreshCollisionSuccessor(request, continuation, goal, continuation.orphanProbeStartedAt);
+        return this.prepareFreshCollisionSuccessor(request, continuation, goal);
       }
       if (!['prepared', 'scheduled', 'create_uncertain'].includes(continuation.status)) {
         throw new GoalStateError('conflict', `Scheduled continuation cannot be claimed from status ${continuation.status}`);
@@ -1412,69 +1242,17 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         // fired outside the accepted early-jitter window. Retire the firing ticket and
         // reserve a fresh adaptive successor instead of asking the host to update a task
         // that may already have been consumed.
-        return this.prepareFreshCollisionSuccessor(request, continuation, goal, undefined);
+        return this.prepareFreshCollisionSuccessor(request, continuation, goal);
       }
 
-      // Pre-4.31 repository callers did not provide a liveness envelope. Keep
-      // that shape readable during migration, but still treat any durable
-      // blocking task as unknown below (so it cannot be silently bypassed).
-      const liveness = request.liveness ?? {
-        trustworthy: true,
-        observedAt: request.now,
-        leaseGeneration: goal.leaseGeneration,
-        leaseActivitySeq: goal.leaseActivitySeq,
-        liveFencedCallCount: 0,
-        blockingTaskStates: [],
-      };
-      if (liveness.leaseGeneration !== goal.leaseGeneration || liveness.leaseActivitySeq !== goal.leaseActivitySeq) {
-        throw new GoalStateError('conflict', 'Worker-liveness observation is stale relative to the goal lease');
+      if (this.hasPendingContinuationWork(goal, request)) {
+        return this.prepareFreshCollisionSuccessor(request, continuation, goal);
       }
-      const observedAtMs = parseIso(liveness.observedAt, 'worker liveness observation');
-      if (observedAtMs > nowMs) throw new GoalStateError('conflict', 'Worker-liveness observation cannot be from the future');
-
-      const trackedTasks = goal.trackedTasks ?? legacyTrackedTasks(goal.activeTaskIds);
-      const blockingTasks = trackedTasks.filter((task) => task.role === 'blocking_job');
-      const observedBlockingStates = liveness.blockingTaskStates
-        ?? liveness.activeTaskStates?.map((entry) => ({ ...entry, provider: 'legacy_auto' as const }))
-        ?? [];
-      const stateByBinding = new Map(observedBlockingStates.map((entry) => [`${entry.provider}\0${entry.taskId}`, entry.state]));
-      const expectedTaskStates = blockingTasks.map((task) => stateByBinding.get(`${task.provider}\0${task.taskId}`) ?? 'unknown');
-      const allExpectedInactive = expectedTaskStates.every((state) => state === 'terminal' || state === 'absent');
-      const hasUnknown = !liveness.trustworthy
-        || expectedTaskStates.some((state) => state === 'unknown');
-      const hasLiveWorker = liveness.liveFencedCallCount > 0
-        || expectedTaskStates.some((state) => state === 'running');
-      const confirmedInactive = !hasUnknown && !hasLiveWorker && liveness.liveFencedCallCount === 0 && allExpectedInactive;
-
-      const matchingProbe = confirmedInactive
-        && continuation.orphanProbeStartedAt !== undefined
-        && continuation.orphanProbeLeaseGeneration === goal.leaseGeneration
-        && continuation.orphanProbeActivitySeq === goal.leaseActivitySeq;
-      if (matchingProbe) {
-        const probeAgeSeconds = Math.floor((nowMs - parseIso(continuation.orphanProbeStartedAt!, 'orphan probe start')) / 1000);
-        if (probeAgeSeconds >= ORPHAN_PROBE_MIN_SECONDS) {
-          // Preserve the stronger two-probe orphan evidence even when the predecessor lease
-          // happens to expire between probes. Otherwise timing drift changes the acquisition
-          // reason and can skip the exact recovery path the probes were designed to prove.
-          return this.claimContinuationLease(request, continuation, goal, 'orphan_recovered');
-        }
+      const expectedDue = addSeconds(request.now, DEFAULT_ONE_TIME_SUCCESSOR_DELAY_MINUTES * 60);
+      if (request.claimSuccessorDueAt !== expectedDue) {
+        throw new GoalStateError('conflict', 'Claimed successor due time does not match the expected delay');
       }
-
-      const leaseExpiresMs = goal.leaseExpiresAt === undefined ? undefined : parseIso(goal.leaseExpiresAt, 'lease expiry');
-      if (leaseExpiresMs === undefined || leaseExpiresMs <= nowMs) {
-        if (!confirmedInactive) return this.prepareFreshCollisionSuccessor(request, continuation, goal, undefined);
-        return this.claimContinuationLease(
-          request,
-          continuation,
-          goal,
-          leaseExpiresMs === undefined ? 'normal' : 'expired_lease',
-        );
-      }
-
-      const probeStartedAt = confirmedInactive
-        ? (matchingProbe ? continuation.orphanProbeStartedAt! : request.now)
-        : undefined;
-      return this.prepareFreshCollisionSuccessor(request, continuation, goal, probeStartedAt);
+      return this.recordOneTimeDelivery(request, continuation, goal);
     });
   }
 
@@ -1490,15 +1268,11 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
         return { outcome: 'receipt_required', reason: 'native_task_unconfirmed', continuation, goal };
       }
       const runKey = recurringRunKey(continuation, request.now);
-      if (this.recurringRunExists(continuation.continuationId, runKey)) {
-        return { outcome: 'already_claimed', continuation, goal };
-      }
       this.recordRecurringRun(
         continuation,
         runKey,
         'terminal_cleanup_required',
         request.now,
-        null,
         'Durable work requested completion; recurring wake is cleanup-only and must not resume workspace work',
       );
       return { outcome: 'terminal_cleanup_required', continuation, goal, runKey };
@@ -1525,205 +1299,67 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     }
 
     const runKey = recurringRunKey(continuation, request.now);
-    const existingRun = this.recurringRunState(continuation.continuationId, runKey);
-    const liveness = request.liveness;
-    const observationTargetsCurrentLease = liveness.leaseGeneration === goal.leaseGeneration
-      && liveness.leaseActivitySeq === goal.leaseActivitySeq;
-    const existingRunAcquiredCurrentLease = existingRun !== undefined
-      && (existingRun.outcome === 'acquired' || existingRun.outcome === 'orphan_recovered')
-      && existingRun.leaseGeneration === goal.leaseGeneration;
-    // A concurrent duplicate can carry liveness sampled before the first claimant rotated the
-    // lease. A later same-interval retry must still re-check current liveness so stale recovery
-    // is not hidden behind the interval run key.
-    if (existingRunAcquiredCurrentLease && !observationTargetsCurrentLease) {
+    const previous = this.recurringRunState(continuation.continuationId, runKey);
+    if (previous?.outcome === 'acquired' || previous?.outcome === 'orphan_recovered') {
       return { outcome: 'already_claimed', continuation, goal };
     }
-    if (!observationTargetsCurrentLease) {
-      throw new GoalStateError('conflict', 'Worker-liveness observation is stale relative to the goal lease');
-    }
-    const observedAtMs = parseIso(liveness.observedAt, 'worker liveness observation');
-    if (observedAtMs > nowMs) throw new GoalStateError('conflict', 'Worker-liveness observation cannot be from the future');
-
-    const trackedTasks = goal.trackedTasks ?? legacyTrackedTasks(goal.activeTaskIds);
-    const blockingTasks = trackedTasks.filter((task) => task.role === 'blocking_job');
-    const observedBlockingStates = liveness.blockingTaskStates
-      ?? liveness.activeTaskStates?.map((entry) => ({ ...entry, provider: 'legacy_auto' as const }))
-      ?? [];
-    const stateByBinding = new Map(observedBlockingStates.map((entry) => [`${entry.provider}\0${entry.taskId}`, entry.state]));
-    const expectedTaskStates = blockingTasks.map((task) => stateByBinding.get(`${task.provider}\0${task.taskId}`) ?? 'unknown');
-    const allExpectedInactive = expectedTaskStates.every((state) => state === 'terminal' || state === 'absent');
-    const hasUnknown = !liveness.trustworthy || expectedTaskStates.some((state) => state === 'unknown');
-    const hasLiveWorker = liveness.liveFencedCallCount > 0 || expectedTaskStates.some((state) => state === 'running');
-    const confirmedInactive = !hasUnknown && !hasLiveWorker && liveness.liveFencedCallCount === 0 && allExpectedInactive;
-
-    const leaseExpiresMs = goal.leaseExpiresAt === undefined ? undefined : parseIso(goal.leaseExpiresAt, 'lease expiry');
-    if (leaseExpiresMs === undefined || leaseExpiresMs <= nowMs) {
-      if (confirmedInactive) {
-        return this.claimRecurringContinuationLease(
-          request,
-          continuation,
-          goal,
-          leaseExpiresMs === undefined ? 'normal' : 'expired_lease',
-          runKey,
-        );
-      }
-      this.recordRecurringRun(continuation, runKey, 'worker_busy_noop', request.now, null, 'Expired lease still has live or uncertain worker evidence');
+    if (this.hasPendingContinuationWork(goal, request)) {
+      this.recordRecurringRun(continuation, runKey, 'observed', request.now, 'Workspace work is active or still requires reconciliation');
       return {
-        outcome: 'worker_busy_noop',
+        outcome: 'workspace_busy_noop',
         continuation,
         goal,
         runKey,
         retryAfterSeconds: secondsUntilNextRecurringTick(continuation, request.now),
       };
     }
-
-    if (!confirmedInactive) {
-      this.recordRecurringRun(continuation, runKey, 'worker_busy_noop', request.now, null, 'Healthy or uncertain worker retained recurring-goal ownership');
-      return {
-        outcome: 'worker_busy_noop',
-        continuation,
-        goal,
-        runKey,
-        retryAfterSeconds: secondsUntilNextRecurringTick(continuation, request.now),
-      };
-    }
-
-    const staleRecovery = assessStaleGoalLeaseRecovery(
-      goal,
-      {
-        trustworthy: liveness.trustworthy,
-        observedAt: liveness.observedAt,
-        leaseGeneration: liveness.leaseGeneration,
-        leaseActivitySeq: liveness.leaseActivitySeq,
-        liveFencedCallCount: liveness.liveFencedCallCount,
-        blockingTaskStates: observedBlockingStates,
-      },
-      request.now,
-      true,
-    );
-    if (staleRecovery.recover) {
-      return this.claimRecurringContinuationLease(request, continuation, goal, 'orphan_recovered', runKey);
-    }
-
-    const retryAfterSeconds = staleRecovery.retryAfterSeconds ?? secondsUntilNextRecurringTick(continuation, request.now);
-    this.recordRecurringRun(
-      continuation,
-      runKey,
-      'worker_busy_noop',
-      request.now,
-      null,
-      'No live worker was observed, but the lease heartbeat is still within the bounded stale-recovery grace',
-    );
-    return {
-      outcome: 'worker_busy_noop',
-      continuation,
-      goal,
-      runKey,
-      retryAfterSeconds,
-    };
+    this.recordRecurringRun(continuation, runKey, 'acquired', request.now, 'Delivered the recurring wake');
+    return { outcome: 'recurring_acquired', acquisition: 'normal', continuation, goal, runKey };
   }
 
-  private claimRecurringContinuationLease(
-    request: ClaimScheduledContinuationRecordRequest,
-    continuation: ScheduledContinuationRecord,
-    goal: GoalRecord,
-    acquisition: 'normal' | 'expired_lease' | 'orphan_recovered',
-    runKey: string,
-  ): ClaimScheduledContinuationRecordResult {
-    const leaseExpiresAt = addSeconds(request.now, request.leaseSeconds);
-    const changedGoal = this.database.connection.prepare(`
-      UPDATE goals
-      SET lease_owner_client_id = ?, lease_owner_session_id = ?, lease_token_hash = ?, lease_duration_seconds = ?,
-          lease_generation = lease_generation + 1, lease_activity_seq = 0,
-          lease_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
-      WHERE id = ? AND status = 'active' AND revision = ? AND lease_generation = ? AND lease_activity_seq = ?
-    `).run(
-      request.ownerClientId,
-      request.ownerSessionId,
-      request.leaseTokenHash,
-      request.leaseSeconds,
-      request.now,
-      leaseExpiresAt,
-      request.now,
-      goal.id,
-      goal.revision,
-      goal.leaseGeneration,
-      goal.leaseActivitySeq,
-    );
-    if (Number(changedGoal.changes) !== 1) throw new GoalStateError('conflict', 'Recurring continuation claim lost the goal lease CAS race');
-
-    let observedContinuation = continuation;
-    if (
-      continuation.orphanProbeStartedAt !== undefined
-      || continuation.orphanProbeLeaseGeneration !== undefined
-      || continuation.orphanProbeActivitySeq !== undefined
-    ) {
-      const cleared = this.database.connection.prepare(`
-        UPDATE goal_scheduled_continuations
-        SET orphan_probe_started_at = NULL, orphan_probe_lease_generation = NULL, orphan_probe_activity_seq = NULL,
-            orphan_recovery_count = orphan_recovery_count + ?, version = version + 1, updated_at = ?
-        WHERE id = ? AND version = ? AND status = 'scheduled' AND occurrence = 'interval'
-      `).run(
-        acquisition === 'orphan_recovered' ? 1 : 0,
-        request.now,
-        continuation.continuationId,
-        continuation.version,
-      );
-      if (Number(cleared.changes) !== 1) throw new GoalStateError('conflict', 'Recurring continuation claim lost the orphan-probe compare-and-swap race');
-      observedContinuation = this.requireScheduledContinuationById(continuation.continuationId);
+  private hasPendingContinuationWork(goal: GoalRecord, request: ClaimScheduledContinuationRecordRequest): boolean {
+    const observation = request.liveness;
+    const tasks = (goal.trackedTasks ?? legacyTrackedTasks(goal.activeTaskIds))
+      .filter((task) => task.role === 'blocking_job');
+    if (observation === undefined) return tasks.length > 0;
+    if (parseIso(observation.observedAt, 'task liveness time') > parseIso(request.now, 'request time')) {
+      throw new GoalStateError('conflict', 'Task liveness observation cannot be from the future');
     }
-    const claimedGoal = this.requireById(goal.id);
-    this.recordRecurringRun(
-      observedContinuation,
-      runKey,
-      acquisition === 'orphan_recovered' ? 'orphan_recovered' : 'acquired',
-      request.now,
-      claimedGoal.leaseGeneration,
-      `Recurring watchdog acquired durable lease (${acquisition})`,
-    );
-    return {
-      outcome: 'recurring_acquired',
-      acquisition,
-      continuation: observedContinuation,
-      goal: claimedGoal,
-      runKey,
-    };
+    if (!observation.trustworthy || observation.liveFencedCallCount > 0) return true;
+    const states = observation.blockingTaskStates
+      ?? observation.activeTaskStates?.map((task) => ({ ...task, provider: 'legacy_auto' as const }))
+      ?? [];
+    return tasks.some((task) => !states.some((state) => state.taskId === task.taskId
+      && state.provider === task.provider && (state.state === 'absent' || state.state === 'terminal')));
   }
 
   private recurringRunState(
     continuationId: string,
     runKey: string,
-  ): { readonly outcome: string; readonly leaseGeneration: number | null } | undefined {
+  ): { readonly outcome: string } | undefined {
     const row = this.database.connection.prepare(`
-      SELECT outcome, lease_generation FROM goal_scheduled_continuation_runs
+      SELECT outcome FROM goal_scheduled_continuation_runs
       WHERE continuation_id = ? AND run_key = ?
-    `).get(continuationId, runKey) as { outcome: string; lease_generation: number | null } | undefined;
-    if (row === undefined) return undefined;
-    return { outcome: row.outcome, leaseGeneration: row.lease_generation };
-  }
-
-  private recurringRunExists(continuationId: string, runKey: string): boolean {
-    return this.recurringRunState(continuationId, runKey) !== undefined;
+    `).get(continuationId, runKey) as { outcome: string } | undefined;
+    return row;
   }
 
   private recordRecurringRun(
     continuation: ScheduledContinuationRecord,
     runKey: string,
-    outcome: 'acquired' | 'orphan_recovered' | 'worker_busy_noop' | 'orphan_probe_noop' | 'receipt_reconcile_required' | 'terminal_cleanup_required' | 'terminal_noop',
+    outcome: 'observed' | 'acquired' | 'terminal_cleanup_required',
     observedAt: string,
-    leaseGeneration: number | null,
     detail: string,
   ): void {
     if (continuation.nativeTaskId === undefined) throw corrupt('Recurring run requires native task identity');
     this.database.connection.prepare(`
       INSERT INTO goal_scheduled_continuation_runs (
         id, continuation_id, run_key, native_task_id, observed_at, outcome,
-        lease_generation, detail, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        detail, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(continuation_id, run_key) DO UPDATE SET
         observed_at = excluded.observed_at,
         outcome = excluded.outcome,
-        lease_generation = excluded.lease_generation,
         detail = excluded.detail,
         updated_at = excluded.updated_at
     `).run(
@@ -1733,47 +1369,21 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       continuation.nativeTaskId,
       observedAt,
       outcome,
-      leaseGeneration,
       detail,
       observedAt,
       observedAt,
     );
   }
 
-  private claimContinuationLease(
+  private recordOneTimeDelivery(
     request: ClaimScheduledContinuationRecordRequest,
     continuation: ScheduledContinuationRecord,
     goal: GoalRecord,
-    acquisition: 'normal' | 'expired_lease' | 'orphan_recovered',
   ): ClaimScheduledContinuationRecordResult {
-    const leaseExpiresAt = addSeconds(request.now, request.leaseSeconds);
-    const changedGoal = this.database.connection.prepare(`
-      UPDATE goals
-      SET lease_owner_client_id = ?, lease_owner_session_id = ?, lease_token_hash = ?, lease_duration_seconds = ?,
-          lease_generation = lease_generation + 1, lease_activity_seq = 0,
-          lease_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
-      WHERE id = ? AND status = 'active' AND revision = ? AND lease_generation = ? AND lease_activity_seq = ?
-    `).run(
-      request.ownerClientId,
-      request.ownerSessionId,
-      request.leaseTokenHash,
-      request.leaseSeconds,
-      request.now,
-      leaseExpiresAt,
-      request.now,
-      goal.id,
-      goal.revision,
-      goal.leaseGeneration,
-      goal.leaseActivitySeq,
-    );
-    if (Number(changedGoal.changes) !== 1) throw new GoalStateError('conflict', 'Scheduled continuation claim lost the goal lease CAS race');
-
     const changedContinuation = this.database.connection.prepare(`
       UPDATE goal_scheduled_continuations
       SET status = 'claimed', version = version + 1, updated_at = ?, claimed_at = ?, terminal_at = ?,
-          pending_due_at = NULL, reschedule_reason = NULL,
-          orphan_probe_started_at = NULL, orphan_probe_lease_generation = NULL, orphan_probe_activity_seq = NULL,
-          orphan_recovery_count = orphan_recovery_count + ?
+          pending_due_at = NULL, reschedule_reason = NULL
       WHERE id = ? AND version = ? AND status IN (
         'prepared','scheduled','create_uncertain',
         'reschedule_required','reschedule_failed','reschedule_uncertain'
@@ -1782,7 +1392,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       request.now,
       request.now,
       request.now,
-      acquisition === 'orphan_recovered' ? 1 : 0,
       request.continuationId,
       continuation.version,
     );
@@ -1791,11 +1400,11 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     }
     const claimedContinuation = this.requireScheduledContinuationById(request.continuationId);
     const claimedGoal = this.requireById(goal.id);
-    const prepared = this.prepareFreshClaimSuccessor(request, claimedContinuation, claimedGoal, true);
+    const prepared = this.prepareFreshClaimSuccessor(request, claimedContinuation, claimedGoal);
     const reservedGoal = this.requireById(goal.id);
     return {
       outcome: 'acquired',
-      acquisition,
+      acquisition: 'normal',
       continuation: claimedContinuation,
       successor: prepared.successor,
       successorDisposition: 'freshly_reserved',
@@ -1807,8 +1416,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     request: ClaimScheduledContinuationRecordRequest,
     continuation: ScheduledContinuationRecord,
     goal: GoalRecord,
-    requireLeaseCap: boolean,
-    validateLeaseAlignedDue = true,
   ): { readonly successor: ScheduledContinuationRecord; readonly disposition: ClaimSuccessorDisposition } {
     if (continuation.nativeTaskId === undefined || !isConfirmedNativeHostRunMode(continuation.confirmedRunsOn)) {
       throw new GoalStateError('corrupt', 'Claimed continuation is missing its confirmed native cloud task');
@@ -1829,7 +1436,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     if (existingRow !== undefined) {
       const existing = this.toScheduledContinuationRecord(existingRow);
       this.assertClaimSuccessorInvariant(request, continuation, goal, existing, successorRequestFingerprint);
-      const refreshed = this.refreshUnconfirmedClaimSuccessorIfStale(request, goal, existing, requireLeaseCap);
+      const refreshed = this.refreshUnconfirmedClaimSuccessorIfStale(request, existing);
       return {
         successor: refreshed.successor,
         disposition: refreshed.disposition,
@@ -1840,7 +1447,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     if (liveSuccessor !== undefined) {
       const existing = this.toScheduledContinuationRecord(liveSuccessor);
       this.assertClaimSuccessorInvariant(request, continuation, goal, existing, successorRequestFingerprint);
-      const refreshed = this.refreshUnconfirmedClaimSuccessorIfStale(request, goal, existing, requireLeaseCap);
+      const refreshed = this.refreshUnconfirmedClaimSuccessorIfStale(request, existing);
       return {
         successor: refreshed.successor,
         disposition: refreshed.disposition,
@@ -1856,28 +1463,16 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     if (successorDelaySeconds < CLAIM_SUCCESSOR_MIN_SECONDS || successorDelaySeconds > COLLISION_SUCCESSOR_MAX_SECONDS) {
       throw new GoalStateError('conflict', 'Claimed successor due time must be between 2 and 25 minutes after reservation');
     }
-    if (validateLeaseAlignedDue) {
-      const leaseAlignedMinutes = Math.min(
-        COLLISION_SUCCESSOR_MAX_SECONDS / 60,
-        Math.max(CLAIM_SUCCESSOR_MIN_SECONDS / 60, Math.ceil(request.leaseSeconds / 60)),
-      );
-      const expectedDueAt = addSeconds(request.now, leaseAlignedMinutes * 60);
-      if (successorDueAt !== expectedDueAt) {
-        throw new GoalStateError('conflict', 'Claimed successor due time does not match the lease-aligned adaptive deadline');
-      }
-    }
     this.database.connection.prepare(`
       INSERT INTO goal_scheduled_continuations (
         id, goal_id, source_session_id, generation, source_goal_revision, status, occurrence, destination,
         execution_preference, confirmed_runs_on, due_at, pending_due_at, native_task_id, request_fingerprint,
         version, reschedule_reason, reschedule_count, last_collision_at, last_rescheduled_at,
-        orphan_probe_started_at, orphan_probe_lease_generation, orphan_probe_activity_seq, orphan_recovery_count,
         last_detail, created_at, updated_at, claimed_at, terminal_at
       ) VALUES (
         ?, ?, ?, ?, ?, 'prepared', 'once', 'current_chat',
         'cloud', NULL, ?, NULL, NULL, ?,
         0, NULL, 0, NULL, NULL,
-        NULL, NULL, NULL, ?,
         'Successful wake claim atomically reserved the next one-time successor', ?, ?, NULL, NULL
       )
     `).run(
@@ -1888,11 +1483,9 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       goal.revision,
       successorDueAt,
       successorRequestFingerprint,
-      continuation.orphanRecoveryCount,
       request.now,
       request.now,
     );
-    this.capGoalLeaseAtClaimSuccessor(goal, successorDueAt, request.now, requireLeaseCap);
     return {
       successor: this.requireScheduledContinuationById(successorId),
       disposition: 'freshly_reserved',
@@ -1924,9 +1517,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
 
   private refreshUnconfirmedClaimSuccessorIfStale(
     request: ClaimScheduledContinuationRecordRequest,
-    goal: GoalRecord,
     successor: ScheduledContinuationRecord,
-    requireLeaseCap: boolean,
   ): {
     readonly successor: ScheduledContinuationRecord;
     readonly disposition: Extract<ClaimSuccessorDisposition, 'existing_unconfirmed' | 'retryable_failed_create' | 'refreshed_failed_create'>;
@@ -1934,7 +1525,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     const safelyRecreatable = successor.nativeTaskId === undefined && successor.status === 'create_failed';
     if (safelyRecreatable) {
       if (parseIso(successor.dueAt, 'claimed successor due_at') > parseIso(request.now, 'request time')) {
-        this.capGoalLeaseAtClaimSuccessor(goal, successor.dueAt, request.now, requireLeaseCap);
         return { successor, disposition: 'retryable_failed_create' };
       }
       const refreshedDueAt = request.claimSuccessorDueAt;
@@ -1951,71 +1541,37 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       if (Number(changed.changes) !== 1) {
         throw new GoalStateError('conflict', 'Claimed successor refresh lost the compare-and-swap race');
       }
-      this.capGoalLeaseAtClaimSuccessor(goal, refreshedDueAt, request.now, requireLeaseCap);
       return {
         successor: this.requireScheduledContinuationById(successor.continuationId),
         disposition: 'refreshed_failed_create',
       };
     }
-    this.capGoalLeaseAtClaimSuccessor(goal, successor.dueAt, request.now, requireLeaseCap);
     return { successor, disposition: 'existing_unconfirmed' };
-  }
-
-  private capGoalLeaseAtClaimSuccessor(
-    goal: GoalRecord,
-    successorDueAt: string,
-    now: string,
-    required: boolean,
-  ): void {
-    if (goal.leaseExpiresAt === undefined) {
-      if (required) throw corrupt('Active goal lease expiry is missing after scheduled claim');
-      return;
-    }
-    const leaseExpiresAt = minIso(goal.leaseExpiresAt, successorDueAt);
-    const cappedGoal = this.database.connection.prepare(`
-      UPDATE goals
-      SET lease_expires_at = ?, updated_at = ?
-      WHERE id = ? AND status = 'active' AND revision = ? AND lease_generation = ?
-    `).run(
-      leaseExpiresAt,
-      now,
-      goal.id,
-      goal.revision,
-      goal.leaseGeneration,
-    );
-    if (Number(cappedGoal.changes) !== 1) {
-      throw new GoalStateError('conflict', 'Claimed successor failed to cap the acquired goal lease');
-    }
   }
 
   private prepareFreshCollisionSuccessor(
     request: ClaimScheduledContinuationRecordRequest,
     continuation: ScheduledContinuationRecord,
     goal: GoalRecord,
-    probeStartedAt: string | undefined,
   ): ClaimScheduledContinuationRecordResult {
     if (continuation.nativeTaskId === undefined || !isConfirmedNativeHostRunMode(continuation.confirmedRunsOn)) {
       throw new GoalStateError('conflict', 'Collision recovery requires a confirmed firing cloud native task ID');
     }
 
-    const delaySeconds = adaptiveCollisionSuccessorSeconds(request, continuation, goal, probeStartedAt !== undefined);
+    const delaySeconds = adaptiveCollisionSuccessorSeconds(continuation);
     const successorDueAt = addSeconds(request.now, delaySeconds);
     const changed = this.database.connection.prepare(`
       UPDATE goal_scheduled_continuations
       SET status = 'superseded', pending_due_at = NULL, reschedule_reason = NULL,
           reschedule_count = reschedule_count + 1, last_collision_at = ?,
-          orphan_probe_started_at = ?, orphan_probe_lease_generation = ?, orphan_probe_activity_seq = ?,
           version = version + 1, updated_at = ?, terminal_at = ?,
-          last_detail = 'Firing one-time wake collided with an active or uncertain worker; retired it and reserved adaptive fresh successor coverage'
+          last_detail = 'Firing one-time wake found active or unresolved workspace work; retired it and reserved adaptive fresh successor coverage'
       WHERE id = ? AND version = ? AND status IN (
         'prepared','scheduled','create_uncertain',
         'reschedule_required','reschedule_failed','reschedule_uncertain'
       )
     `).run(
       request.now,
-      probeStartedAt ?? null,
-      probeStartedAt === undefined ? null : goal.leaseGeneration,
-      probeStartedAt === undefined ? null : goal.leaseActivitySeq,
       request.now,
       request.now,
       continuation.continuationId,
@@ -2030,21 +1586,15 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       { ...request, claimSuccessorDueAt: successorDueAt },
       retired,
       goal,
-      false,
-      false,
     );
     this.database.connection.prepare(`
       UPDATE goal_scheduled_continuations
       SET reschedule_count = ?, last_collision_at = ?,
-          orphan_probe_started_at = ?, orphan_probe_lease_generation = ?, orphan_probe_activity_seq = ?,
           last_detail = 'Adaptive collision successor reserved from consumed firing wake'
       WHERE id = ?
     `).run(
       retired.rescheduleCount,
       request.now,
-      probeStartedAt ?? null,
-      probeStartedAt === undefined ? null : goal.leaseGeneration,
-      probeStartedAt === undefined ? null : goal.leaseActivitySeq,
       prepared.successor.continuationId,
     );
     const successor = this.requireScheduledContinuationById(prepared.successor.continuationId);
@@ -2067,17 +1617,7 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       if (row.goal_id !== request.goalId) throw new GoalStateError('conflict', 'Scheduled continuation belongs to another goal');
       const goal = this.requireById(request.goalId);
       this.assertOwner(goal, request.ownerClientId);
-      this.assertMutableLease(
-        goal,
-        request.ownerClientId,
-        request.ownerSessionId,
-        request.leaseTokenHash,
-        request.expectedGoalRevision,
-        request.now,
-      );
-      if (goal.leaseGeneration !== request.expectedLeaseGeneration) {
-        throw new GoalStateError('conflict', 'Goal lease generation is stale');
-      }
+      this.assertActiveRevision(goal, request.expectedGoalRevision);
       if (row.version !== request.expectedContinuationVersion) {
         throw new GoalStateError('conflict', 'Scheduled continuation version is stale');
       }
@@ -2141,172 +1681,16 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     return row === undefined ? null : this.toScheduledContinuationRecord(row);
   }
 
-  public async getWorkspaceMutationFence(workspaceId: string): Promise<ScheduledContinuationMutationFence | null> {
-    const rows = this.database.connection.prepare(`
-      SELECT g.id AS goal_id, c.id AS continuation_id
-      FROM goals g
-      JOIN goal_scheduled_continuations c ON c.goal_id = g.id
-      WHERE g.workspace_id = ? AND g.status = 'active'
-        AND c.status IN (
-          'prepared','scheduled','create_uncertain',
-          'reschedule_required','reschedule_failed','reschedule_uncertain'
-        )
-      ORDER BY g.updated_at DESC, c.generation DESC, g.id DESC
-      LIMIT 2
-    `).all(workspaceId);
-    if (rows.length === 0) return null;
-    const normalized = rows.map((value) => {
-      if (!isRecord(value) || typeof value.goal_id !== 'string' || typeof value.continuation_id !== 'string') {
-        throw corrupt('Scheduled continuation mutation fence query is invalid');
-      }
-      return { goalId: value.goal_id, continuationId: value.continuation_id };
-    });
-    const distinctGoalIds = new Set(normalized.map((entry) => entry.goalId));
-    if (distinctGoalIds.size > 1) {
-      throw new GoalStateError('conflict', 'Workspace has multiple active scheduled-continuation mutation owners; reconcile stale goals before mutation');
-    }
-    const selected = normalized[0]!;
-    return {
-      goal: this.requireById(selected.goalId),
-      continuation: this.requireScheduledContinuationById(selected.continuationId),
-    };
-  }
-
-  public async beginGoalFencedMutation(
-    request: BeginGoalFencedMutationRequest,
-  ): Promise<GoalFencedMutationAdmission> {
-    return this.transaction(() => {
-      const goal = this.requireById(request.goalId);
-      if (goal.workspaceId !== request.workspaceId) throw new GoalStateError('conflict', 'Goal fence workspace does not match the request');
-      this.assertOwner(goal, request.ownerClientId);
-      if (goal.status !== 'active') throw new GoalStateError('terminal', 'Goal is already terminal');
-      if (goal.leaseTokenHash !== request.leaseTokenHash || goal.leaseGeneration !== request.leaseGeneration) {
-        throw new GoalStateError('lease_invalid', 'Goal lease token or generation is invalid');
-      }
-      if (goal.leaseExpiresAt === undefined || parseIso(goal.leaseExpiresAt, 'lease expiry') <= parseIso(request.startedAt, 'mutation start')) {
-        throw new GoalStateError('lease_invalid', 'Goal lease has expired');
-      }
-      const fence = this.selectMutationFenceContinuation(goal.id);
-      if (fence === undefined) {
-        throw new GoalStateError('conflict', `Goal ${goal.id} is not the active scheduled-continuation mutation owner for workspace ${request.workspaceId}`);
-      }
-      const effectiveDueAt = mutationFenceDueAt(fence);
-      if (effectiveDueAt !== undefined && parseIso(effectiveDueAt, 'scheduled continuation handoff') <= parseIso(request.startedAt, 'mutation start')) {
-        throw new GoalStateError('lease_invalid', 'Goal handoff deadline has passed');
-      }
-      const leaseDurationSeconds = goal.leaseDurationSeconds;
-      if (leaseDurationSeconds === undefined) throw corrupt('Active goal lease duration is missing');
-      const naturalLeaseExpiry = addSeconds(request.startedAt, leaseDurationSeconds);
-      const renewedLeaseExpiresAt = effectiveDueAt === undefined ? naturalLeaseExpiry : minIso(naturalLeaseExpiry, effectiveDueAt);
-
-      const changed = this.database.connection.prepare(`
-        UPDATE goals
-        SET lease_activity_seq = lease_activity_seq + 1, lease_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
-        WHERE id = ? AND status = 'active' AND lease_token_hash = ? AND lease_generation = ? AND lease_activity_seq = ?
-      `).run(
-        request.startedAt,
-        renewedLeaseExpiresAt,
-        request.startedAt,
-        goal.id,
-        request.leaseTokenHash,
-        request.leaseGeneration,
-        goal.leaseActivitySeq,
-      );
-      if (Number(changed.changes) !== 1) throw new GoalStateError('conflict', 'Goal mutation admission lost the lease CAS race');
-
-      this.database.connection.prepare(`
-        INSERT INTO goal_fenced_mutation_calls (
-          call_id, goal_id, lease_generation, started_at, heartbeat_at, expires_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL)
-      `).run(
-        request.callId,
-        goal.id,
-        request.leaseGeneration,
-        request.startedAt,
-        request.startedAt,
-        request.expiresAt,
-      );
-      return { goalId: goal.id, leaseGeneration: request.leaseGeneration };
-    });
-  }
-
-  public async heartbeatGoalFencedMutation(
-    callId: string,
-    leaseGeneration: number,
-    heartbeatAt: string,
-    expiresAt: string,
-  ): Promise<void> {
-    this.transaction(() => {
-      const call = this.database.connection.prepare(`
-        SELECT goal_id FROM goal_fenced_mutation_calls
-        WHERE call_id = ? AND lease_generation = ? AND completed_at IS NULL
-      `).get(callId, leaseGeneration);
-      if (!isRecord(call) || typeof call.goal_id !== 'string') {
-        throw new GoalStateError('conflict', 'Fenced mutation heartbeat no longer owns a live call');
-      }
-      const goal = this.requireById(call.goal_id);
-      if (goal.status !== 'active' || goal.leaseGeneration !== leaseGeneration) {
-        throw new GoalStateError('lease_invalid', 'Goal lease generation is no longer active');
-      }
-      if (goal.leaseExpiresAt === undefined || parseIso(goal.leaseExpiresAt, 'lease expiry') <= parseIso(heartbeatAt, 'mutation heartbeat')) {
-        throw new GoalStateError('lease_invalid', 'Goal lease has expired');
-      }
-      const leaseDurationSeconds = goal.leaseDurationSeconds;
-      if (leaseDurationSeconds === undefined) throw corrupt('Active goal lease duration is missing');
-      const fence = this.selectMutationFenceContinuation(goal.id);
-      if (fence === undefined) throw new GoalStateError('conflict', 'Goal has no live scheduled-continuation fence');
-      const effectiveDueAt = mutationFenceDueAt(fence);
-      if (effectiveDueAt !== undefined && parseIso(effectiveDueAt, 'scheduled continuation handoff') <= parseIso(heartbeatAt, 'mutation heartbeat')) {
-        throw new GoalStateError('lease_invalid', 'Goal handoff deadline has passed');
-      }
-      const naturalLeaseExpiry = addSeconds(heartbeatAt, leaseDurationSeconds);
-      const renewedLeaseExpiresAt = effectiveDueAt === undefined ? naturalLeaseExpiry : minIso(naturalLeaseExpiry, effectiveDueAt);
-
-      const changed = this.database.connection.prepare(`
-        UPDATE goal_fenced_mutation_calls
-        SET heartbeat_at = ?, expires_at = ?
-        WHERE call_id = ? AND lease_generation = ? AND completed_at IS NULL
-      `).run(heartbeatAt, expiresAt, callId, leaseGeneration);
-      if (Number(changed.changes) !== 1) throw new GoalStateError('conflict', 'Fenced mutation heartbeat no longer owns a live call');
-
-      const renewed = this.database.connection.prepare(`
-        UPDATE goals
-        SET lease_activity_seq = lease_activity_seq + 1, lease_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
-        WHERE id = ? AND status = 'active' AND lease_generation = ? AND lease_activity_seq = ?
-      `).run(
-        heartbeatAt,
-        renewedLeaseExpiresAt,
-        heartbeatAt,
-        goal.id,
-        leaseGeneration,
-        goal.leaseActivitySeq,
-      );
-      if (Number(renewed.changes) !== 1) throw new GoalStateError('conflict', 'Goal heartbeat lost the lease CAS race');
-    });
-  }
-
-  public async endGoalFencedMutation(callId: string, completedAt: string): Promise<void> {
-    this.transaction(() => {
-      this.database.connection.prepare(`
-        UPDATE goal_fenced_mutation_calls
-        SET completed_at = ?
-        WHERE call_id = ? AND completed_at IS NULL
-      `).run(completedAt, callId);
-    });
-  }
-
-  public async observeGoalFencedMutations(goalId: string, now: string): Promise<GoalFencedMutationObservation> {
+  public async observeGoalFencedMutations(goalId: string): Promise<GoalFencedMutationObservation> {
     const goal = this.requireById(goalId);
     const value = this.database.connection.prepare(`
       SELECT COUNT(*) AS live_count
       FROM goal_fenced_mutation_calls
-      WHERE goal_id = ? AND lease_generation = ? AND completed_at IS NULL AND expires_at > ?
-    `).get(goalId, goal.leaseGeneration, now);
+      WHERE goal_id = ? AND completed_at IS NULL
+    `).get(goalId);
     if (!isRecord(value) || typeof value.live_count !== 'number') throw corrupt('Fenced mutation observation is invalid');
     return {
       workspaceId: goal.workspaceId,
-      leaseGeneration: goal.leaseGeneration,
-      leaseActivitySeq: goal.leaseActivitySeq,
       liveFencedCallCount: value.live_count,
     };
   }
@@ -2373,15 +1757,9 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     );
   }
 
-  private assertMutableLease(goal: GoalRecord, ownerClientId: string, ownerSessionId: string, tokenHash: string, revision: number, now: string): void {
+  private assertActiveRevision(goal: GoalRecord, revision: number): void {
     if (goal.status !== 'active') throw new GoalStateError('terminal', 'Goal is already terminal');
     if (goal.revision !== revision) throw new GoalStateError('conflict', 'Goal revision is stale');
-    if (goal.leaseOwnerClientId !== ownerClientId || goal.leaseOwnerSessionId !== ownerSessionId || goal.leaseTokenHash !== tokenHash) {
-      throw new GoalStateError('lease_invalid', 'Goal lease token or session is invalid');
-    }
-    if (goal.leaseExpiresAt === undefined || parseIso(goal.leaseExpiresAt, 'lease expiry') <= parseIso(now, 'request time')) {
-      throw new GoalStateError('lease_invalid', 'Goal lease has expired');
-    }
   }
 
   private assertOwner(goal: GoalRecord, ownerClientId: string): void {
@@ -2488,7 +1866,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     });
     validateIso(row.created_at, 'goal created_at');
     validateIso(row.updated_at, 'goal updated_at');
-    validateLeaseState(row, status);
     validateTerminalState(row, status);
 
     return {
@@ -2512,14 +1889,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       activeTaskIds,
       trackedTasks,
       ...(row.ponytail_mode === null ? {} : { ponytailMode: parseGoalPonytailMode(row.ponytail_mode) }),
-      ...(row.lease_owner_client_id === null ? {} : { leaseOwnerClientId: row.lease_owner_client_id }),
-      ...(row.lease_owner_session_id === null ? {} : { leaseOwnerSessionId: row.lease_owner_session_id }),
-      ...(row.lease_token_hash === null ? {} : { leaseTokenHash: row.lease_token_hash }),
-      ...(row.lease_duration_seconds === null ? {} : { leaseDurationSeconds: row.lease_duration_seconds }),
-      leaseGeneration: row.lease_generation,
-      leaseActivitySeq: row.lease_activity_seq,
-      ...(row.lease_heartbeat_at === null ? {} : { leaseHeartbeatAt: row.lease_heartbeat_at }),
-      ...(row.lease_expires_at === null ? {} : { leaseExpiresAt: row.lease_expires_at }),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       ...(row.terminal_summary === null ? {} : { terminalSummary: row.terminal_summary }),
@@ -2553,11 +1922,8 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     if (!isRecord(value)) throw corrupt('Goal row is invalid');
     const requiredStrings = ['id','workspace_id','goal_key','owner_client_id','objective','plan_json','acceptance_criteria_json','iteration_policy_json','status','current_phase','next_action','blockers_json','active_task_ids_json','created_at','updated_at'];
     if (!requiredStrings.every((key) => typeof value[key] === 'string') || typeof value.revision !== 'number' || typeof value.user_intent_revision !== 'number') throw corrupt('Goal row fields are invalid');
-    const nullableStrings = ['workflow_json','engineering_metadata_json','current_context_capsule_id','tracked_tasks_json','ponytail_mode','lease_owner_client_id','lease_owner_session_id','lease_token_hash','lease_heartbeat_at','lease_expires_at','terminal_summary','terminal_evidence_json','terminal_at'];
+    const nullableStrings = ['workflow_json','engineering_metadata_json','current_context_capsule_id','tracked_tasks_json','ponytail_mode','terminal_summary','terminal_evidence_json','terminal_at'];
     if (!nullableStrings.every((key) => value[key] === null || typeof value[key] === 'string')) throw corrupt('Goal nullable fields are invalid');
-    if (value.lease_duration_seconds !== null && typeof value.lease_duration_seconds !== 'number') throw corrupt('Goal lease duration is invalid');
-    if (typeof value.lease_generation !== 'number' || !Number.isInteger(value.lease_generation) || value.lease_generation < 0) throw corrupt('Goal lease generation is invalid');
-    if (typeof value.lease_activity_seq !== 'number' || !Number.isInteger(value.lease_activity_seq) || value.lease_activity_seq < 0) throw corrupt('Goal lease activity sequence is invalid');
     return value as unknown as GoalRow;
   }
 
@@ -2622,28 +1988,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     return row === undefined ? undefined : this.requireScheduledContinuationRow(row);
   }
 
-  private selectActiveScheduledGoalId(workspaceId: string): string | undefined {
-    const value = this.database.connection.prepare(`
-      SELECT g.id AS goal_id
-      FROM goals g
-      WHERE g.workspace_id = ? AND g.status = 'active'
-        AND EXISTS (
-          SELECT 1 FROM goal_scheduled_continuations c
-          WHERE c.goal_id = g.id
-            AND c.status IN (
-              'prepared','scheduled','create_uncertain',
-              'reschedule_required','reschedule_failed','reschedule_uncertain',
-              'cancel_required','cancel_failed','cancel_uncertain'
-            )
-        )
-      ORDER BY g.updated_at DESC, g.id DESC
-      LIMIT 1
-    `).get(workspaceId);
-    if (value === undefined) return undefined;
-    if (!isRecord(value) || typeof value.goal_id !== 'string') throw corrupt('Active scheduled goal query is invalid');
-    return value.goal_id;
-  }
-
   private nextScheduledContinuationGeneration(goalId: string): number {
     const row = this.database.connection.prepare(`
       SELECT COALESCE(MAX(generation), 0) AS generation
@@ -2672,23 +2016,18 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     }
     const nullableStrings = [
       'confirmed_runs_on', 'native_task_id', 'last_detail', 'claimed_at', 'terminal_at',
-      'pending_due_at', 'reschedule_reason', 'last_collision_at', 'last_rescheduled_at', 'orphan_probe_started_at',
+      'pending_due_at', 'reschedule_reason', 'last_collision_at', 'last_rescheduled_at',
     ];
     if (!nullableStrings.every((key) => value[key] === null || typeof value[key] === 'string')) {
       throw corrupt('Scheduled continuation nullable fields are invalid');
     }
-    for (const key of ['generation', 'source_goal_revision', 'version', 'reschedule_count', 'orphan_recovery_count']) {
+    for (const key of ['generation', 'source_goal_revision', 'version', 'reschedule_count']) {
       if (typeof value[key] !== 'number' || !Number.isInteger(value[key]) || value[key] < 0) {
         throw corrupt(`Scheduled continuation ${key} is invalid`);
       }
     }
     if (value.interval_minutes !== null && (typeof value.interval_minutes !== 'number' || !Number.isInteger(value.interval_minutes) || value.interval_minutes <= 0)) {
       throw corrupt('Scheduled continuation interval_minutes is invalid');
-    }
-    for (const key of ['orphan_probe_lease_generation', 'orphan_probe_activity_seq']) {
-      if (value[key] !== null && (typeof value[key] !== 'number' || !Number.isInteger(value[key]) || value[key] < 0)) {
-        throw corrupt(`Scheduled continuation ${key} is invalid`);
-      }
     }
     return value as unknown as ScheduledContinuationRow;
   }
@@ -2714,7 +2053,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
     if (row.pending_due_at !== null) validateIso(row.pending_due_at, 'scheduled continuation pending_due_at');
     if (row.last_collision_at !== null) validateIso(row.last_collision_at, 'scheduled continuation last_collision_at');
     if (row.last_rescheduled_at !== null) validateIso(row.last_rescheduled_at, 'scheduled continuation last_rescheduled_at');
-    if (row.orphan_probe_started_at !== null) validateIso(row.orphan_probe_started_at, 'scheduled continuation orphan_probe_started_at');
     if (row.reschedule_reason !== null && !isScheduledRescheduleReason(row.reschedule_reason)) throw corrupt('Scheduled continuation reschedule reason is invalid');
     return {
       continuationId: row.id,
@@ -2734,10 +2072,6 @@ export class SqliteGoalRepository implements GoalRepository, ScheduledContinuati
       rescheduleCount: row.reschedule_count,
       ...(row.last_collision_at === null ? {} : { lastCollisionAt: row.last_collision_at }),
       ...(row.last_rescheduled_at === null ? {} : { lastRescheduledAt: row.last_rescheduled_at }),
-      ...(row.orphan_probe_started_at === null ? {} : { orphanProbeStartedAt: row.orphan_probe_started_at }),
-      ...(row.orphan_probe_lease_generation === null ? {} : { orphanProbeLeaseGeneration: row.orphan_probe_lease_generation }),
-      ...(row.orphan_probe_activity_seq === null ? {} : { orphanProbeActivitySeq: row.orphan_probe_activity_seq }),
-      orphanRecoveryCount: row.orphan_recovery_count,
       sourceSessionId: row.source_session_id,
       requestFingerprint: row.request_fingerprint,
       version: row.version,
@@ -2783,16 +2117,6 @@ function secondsUntilNextRecurringTick(continuation: ScheduledContinuationRecord
   return Math.max(1, Math.ceil((nextMs - nowMs) / 1000));
 }
 
-function mutationFenceDueAt(row: ScheduledContinuationRow): string | undefined {
-  // A recurring interval tick is a recovery probe, not a handoff deadline. Healthy workers
-  // retain their normal lease authority across ticks; takeover remains lease/liveness/CAS-based.
-  if (row.occurrence === 'interval') return undefined;
-  // A confirmed one-time reschedule failure means the host kept the original schedule;
-  // pending_due_at is only the attempted update and must not become a phantom fence.
-  if (row.status === 'reschedule_failed') return row.due_at;
-  return row.pending_due_at ?? row.due_at;
-}
-
 function isConfirmedNativeHostRunMode(value: string | undefined): boolean {
   // The native ChatGPT Scheduled Task host historically confirms task identity/schedule
   // without exposing whether execution is cloud or local. Preserve that truthful
@@ -2801,54 +2125,13 @@ function isConfirmedNativeHostRunMode(value: string | undefined): boolean {
   return value === 'cloud' || value === 'unverified';
 }
 
-function adaptiveCollisionSuccessorSeconds(
-  request: ClaimScheduledContinuationRecordRequest,
-  continuation: ScheduledContinuationRecord,
-  goal: GoalRecord,
-  orphanProbeActive: boolean,
-): number {
-  const earlyToleranceSeconds = request.earlyToleranceSeconds ?? 0;
+function adaptiveCollisionSuccessorSeconds(continuation: ScheduledContinuationRecord): number {
   const exponent = Math.min(Math.max(continuation.rescheduleCount, 0), 3);
-  const exponentialBackoff = Math.min(
-    COLLISION_SUCCESSOR_MAX_SECONDS,
-    COLLISION_SUCCESSOR_MIN_SECONDS * (2 ** exponent),
-  );
-  const orphanProbeFloor = orphanProbeActive
-    ? ORPHAN_PROBE_MIN_SECONDS + earlyToleranceSeconds
-    : 0;
-  const nowMs = parseIso(request.now, 'request time');
-  const remainingLeaseSeconds = goal.leaseExpiresAt === undefined
-    ? 0
-    : Math.max(0, Math.ceil((parseIso(goal.leaseExpiresAt, 'lease expiry') - nowMs) / 1000));
-  const leaseAlignedDelay = remainingLeaseSeconds > 0
-    ? remainingLeaseSeconds + earlyToleranceSeconds
-    : 0;
-  const adaptiveFloor = orphanProbeActive
-    ? Math.max(COLLISION_SUCCESSOR_MIN_SECONDS, exponentialBackoff, orphanProbeFloor)
-    : Math.max(COLLISION_SUCCESSOR_MIN_SECONDS, exponentialBackoff, leaseAlignedDelay);
-  return Math.min(COLLISION_SUCCESSOR_MAX_SECONDS, adaptiveFloor);
+  return Math.min(COLLISION_SUCCESSOR_MAX_SECONDS, COLLISION_SUCCESSOR_MIN_SECONDS * (2 ** exponent));
 }
 
 function secondsBetween(from: string, to: string): number {
   return Math.max(1, Math.ceil((parseIso(to, 'future due_at') - parseIso(from, 'request time')) / 1000));
-}
-
-function validateLeaseState(row: GoalRow, status: GoalStatus): void {
-  const fields = [
-    row.lease_owner_client_id,
-    row.lease_owner_session_id,
-    row.lease_token_hash,
-    row.lease_duration_seconds,
-    row.lease_heartbeat_at,
-    row.lease_expires_at,
-  ];
-  const present = fields.filter((value) => value !== null).length;
-  if (present !== 0 && present !== fields.length) throw corrupt('Goal lease state is partial');
-  if (status !== 'active' && present !== 0) throw corrupt('Terminal goal still holds a lease');
-  if (present === 0) return;
-  if (!Number.isInteger(row.lease_duration_seconds) || (row.lease_duration_seconds ?? 0) <= 0) throw corrupt('Goal lease duration is invalid');
-  validateIso(row.lease_heartbeat_at!, 'goal lease_heartbeat_at');
-  validateIso(row.lease_expires_at!, 'goal lease_expires_at');
 }
 
 function validateTerminalState(row: GoalRow, status: GoalStatus): void {
@@ -2981,41 +2264,6 @@ function validateTrackedTask(value: unknown, label = 'tracked task'): GoalTracke
   };
 }
 
-function assessStaleGoalLeaseRecovery(
-  goal: GoalRecord,
-  evidence: GoalLeaseRecoveryEvidence | undefined,
-  now: string,
-  hasLiveScheduledContinuation: boolean,
-): { readonly recover: boolean; readonly retryAfterSeconds?: number } {
-  if (evidence === undefined || !evidence.trustworthy) return { recover: false };
-  if (evidence.leaseGeneration !== goal.leaseGeneration || evidence.leaseActivitySeq !== goal.leaseActivitySeq) return { recover: false };
-  if (evidence.liveFencedCallCount !== 0) return { recover: false };
-  const nowMs = parseIso(now, 'request time');
-  const observedAtMs = parseIso(evidence.observedAt, 'worker liveness observation');
-  if (observedAtMs > nowMs) return { recover: false };
-  if (goal.leaseHeartbeatAt === undefined) return { recover: false };
-
-  const blockingTasks = (goal.trackedTasks ?? legacyTrackedTasks(goal.activeTaskIds)).filter((task) => task.role === 'blocking_job');
-  const stateByBinding = new Map(evidence.blockingTaskStates.map((entry) => [`${entry.provider}\0${entry.taskId}`, entry.state]));
-  const allBlockingInactive = blockingTasks.every((task) => {
-    const state = stateByBinding.get(`${task.provider}\0${task.taskId}`) ?? 'unknown';
-    return state === 'terminal' || state === 'absent';
-  });
-  if (!allBlockingInactive) return { recover: false };
-
-  // A lease without a live scheduled continuation has no rolling watchdog to
-  // protect. Trustworthy zero-worker evidence is enough to reclaim it now,
-  // rather than making the next real worker wait for an arbitrary lease TTL.
-  if (!hasLiveScheduledContinuation) return { recover: true };
-
-  // A live rolling watchdog may legitimately be between tool calls. Preserve
-  // the existing inactivity grace before rotating that worker's generation.
-  const heartbeatAgeSeconds = Math.floor((nowMs - parseIso(goal.leaseHeartbeatAt, 'goal lease heartbeat')) / 1000);
-  if (heartbeatAgeSeconds < RUN_GOAL_STALE_RECOVERY_GRACE_SECONDS) {
-    return { recover: false, retryAfterSeconds: RUN_GOAL_STALE_RECOVERY_GRACE_SECONDS - heartbeatAgeSeconds };
-  }
-  return { recover: true };
-}
 
 function legacyTrackedTask(taskId: string): GoalTrackedTask {
   return { taskId, provider: 'legacy_auto', role: 'blocking_job', cancelWithGoal: true };
@@ -3341,9 +2589,6 @@ function addSeconds(now: string, seconds: number): string {
   return new Date(parseIso(now, 'request time') + seconds * 1000).toISOString();
 }
 
-function minIso(left: string, right: string): string {
-  return parseIso(left, 'left time') <= parseIso(right, 'right time') ? left : right;
-}
 
 function sameScheduledInstant(left: string, right: string): boolean {
   return Math.abs(parseIso(left, 'host scheduled time') - parseIso(right, 'reserved scheduled time')) <= SCHEDULE_RECEIPT_TIME_TOLERANCE_MS;

@@ -27,6 +27,7 @@ import { WORKFLOW_METADATA_MIGRATION_SQL } from './migrations/workflow-metadata-
 import { CALL_OBSERVABILITY_MIGRATION_SQL } from './migrations/call-observability-migration.js';
 import { AUDIT_CALL_HISTORY_PAGING_MIGRATION_SQL } from './migrations/audit-call-history-paging-migration.js';
 import { GOAL_CONTRACT_COMPATIBILITY_MIGRATION_SQL, configureGoalContractConnection } from './goal-contract-compatibility.js';
+import { RETIRE_GOAL_WORKER_STATE_MIGRATION_ID, RETIRE_GOAL_WORKER_STATE_MIGRATION_SQL, retireGoalWorkerColumns } from './migrations/retire-goal-worker-state-migration.js';
 import { GOAL_EVENTS_MIGRATION_SQL } from './migrations/goal-events-migration.js';
 
 export interface SqliteDatabaseOptions {
@@ -119,6 +120,7 @@ export class SqliteDatabase {
       { id: '024_audit_call_history_paging', sql: AUDIT_CALL_HISTORY_PAGING_MIGRATION_SQL },
       { id: '025_goal_contract_compatibility', sql: GOAL_CONTRACT_COMPATIBILITY_MIGRATION_SQL },
       { id: '026_goal_events', sql: GOAL_EVENTS_MIGRATION_SQL },
+      { id: RETIRE_GOAL_WORKER_STATE_MIGRATION_ID, sql: RETIRE_GOAL_WORKER_STATE_MIGRATION_SQL },
     ]);
   }
 
@@ -241,6 +243,7 @@ export class SqliteDatabase {
         const savepoint = `migration_${index}`;
         this.connection.exec(`SAVEPOINT ${savepoint};`);
         try {
+          if (migration.id === RETIRE_GOAL_WORKER_STATE_MIGRATION_ID) retireGoalWorkerColumns(this.connection);
           this.connection.exec(migration.sql);
           this.connection.prepare('INSERT INTO schema_migrations (id) VALUES (?)').run(migration.id);
           this.connection.exec(`RELEASE SAVEPOINT ${savepoint};`);

@@ -38,6 +38,7 @@ const RELEASE_NOTES: readonly ReleaseNote[] = [
         items: [
           { id: 'native-tunnel-updates', titleKey: 'whatsNew.600.tunnel.title', descriptionKey: 'whatsNew.600.tunnel.description', badge: 'improved' },
           { id: 'windows-upgrade', titleKey: 'whatsNew.600.windowsUpgrade.title', descriptionKey: 'whatsNew.600.windowsUpgrade.description', badge: 'fixed' },
+          { id: 'durable-goals', titleKey: 'whatsNew.600.durableGoals.title', descriptionKey: 'whatsNew.600.durableGoals.description', badge: 'improved' },
         ],
       },
     ],

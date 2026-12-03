@@ -8,7 +8,17 @@ The canonical sequence starts with local verification on `dev`. Push `dev` and v
 
 ## Rust cutover status
 
-The published release is v5.9.7. The v6 source includes the original React renderer in Tauri and a Rust runtime shared by Desktop and direct STDIO. The Windows fixture verifies clean installation, 5.x profile preservation, startup, and rollback. Production packaging still requires retained renderer and MCP parity evidence. The tag workflow now routes v6 and later exclusively to `scripts/collect-native-release-assets.mjs` and the five `native-production-<target>-<main merge SHA>` bundles from the successful exact-main push CI. The legacy Electron collector explicitly rejects v6 and later; missing production artifacts fail publication without fallback. The native collector validates inventory, digest-bound provenance, parity and installed-acceptance receipts. It is a structural collector, not a producer of acceptance evidence or an independent attestation verifier. The exact-commit production job producers and full retained-contract acceptance are still missing; do not create the v6 tag until they actually pass.
+The published release is v5.9.7. The v6 source includes the original React renderer in Tauri and a Rust runtime shared by Desktop and direct STDIO. The Windows fixture verifies clean installation, 5.x profile preservation, startup, and rollback. The tag workflow consumes five `native-production-<target>-<main merge SHA>` bundles from the successful exact-main push CI. The native collector validates package inventory, digest-bound provenance, renderer and MCP parity, and installed acceptance. Missing native production artifacts fail publication. The exact-main CI still needs target jobs that perform full parity and installed acceptance and upload the resulting bundles before the v6 tag can be created.
+
+On a native runner in the protected main push CI job, stage a bundle after both receipts pass. Provide the actual binaries, the directory containing the exact tested packages, and the two receipts:
+
+```sh
+node scripts/collect-native-release-assets.mjs --stage-target \
+  --desktop "$DESKTOP" --runtime "$RUNTIME" --packages "$PACKAGES" \
+  --parity "$PARITY_RECEIPT" --acceptance "$INSTALLED_RECEIPT" --output "$BUNDLE"
+```
+
+The staging command reads the release build identity from the executable and binds the canonical packages and both receipts to the clean checkout, target, workflow run and attempt. The production upload must use that staging directory. The tag workflow verifies the published release and the native update feed after upload, including the downloaded-asset URLs, sizes and SHA-256 values reported by GitHub.
 
 The Native Rust Candidate workflow checks Windows x64, macOS x64 and arm64, and Linux x64 and arm64. It builds the Rust binaries, runs the native contract and 5.x migration tests, and records the original React first launch for the checked-out commit. The evidence artifact records candidate startup and hashes. The publication workflow uses its own exact-commit package and provenance gates. [Native candidate workflow](../../.github/workflows/native-rust-candidate.yml)
 
@@ -84,8 +94,45 @@ system is never evidence for another.
     those components and real target-native acceptance are verified.
 
 **v5.9.2 in-app install scope:** This release advertises an operator-confirmed install from inside the app for Windows x64 and Linux x64/arm64; macOS is withheld pending Issue #216. The version-locked `config/release-scope.json` records `installationMode: in-app` with `automaticUpdaterEnabled: false`, and `scripts/verify-manual-release-scope.mjs` requires every Desktop install path to be gated on a packaged operator confirmation with zero-click installation off. The app binds the downloaded package to the SHA-256 recorded at download time, waits for active work, stops the Tunnel, and hands off to the platform installer. Exact-main security/packaging tests, artifact provenance/hashes, and protected PRs remain mandatory. Signed zero-click installation, automatic rollback and authenticated update receipts remain mandatory before any **future release enables** unattended updates.
-**v6.0.0 native Windows one-click install:** The explicit version-badge click is the operator authorization, not an unattended update. The native updater selects only a newer stable official GitHub release and its exact Windows Setup asset with GitHub SHA-256, verifies length and digest, waits for profile-owned work to become idle, closes Desktop and its profile-owned services, and hands off to a separate worker using NSIS `/S /oneclick-update /D=...`. The worker verifies the registered target and restarts the verified active slot. Windows UAC remains available when required; there is no application confirmation or installer wizard. Unsupported package types retain the download-page fallback. This implementation does not enable zero-click background installation, waive release provenance or establish end-to-end release acceptance. Before advertising the completed one-click path, verify it against a real newer release and record successful restart, retained data/settings, failure recovery and restored Tunnel. Do not claim that isolated NSIS fixtures or component tests are a complete real-release upgrade.
+**v6.0.0 native one-click install:** The version-badge click authorizes the selected version. The updater checks the official GitHub release, exact package length and SHA-256, then waits for profile-owned work and shuts down Desktop and its services before the worker installs. Windows Setup uses NSIS `/S /oneclick-update /D=...` and retains OS elevation when required. Windows Portable and user-owned Linux AppImage use a worker with the original user permissions. The worker keeps a verified predecessor and starts the candidate against a copy of the profile. The Linux DEB and community macOS distributions open the corresponding release downloads for installation by the user. Installed acceptance must observe a genuinely newer version, a quiet installation, renderer health, retained profile, original Tunnel connectivity, and verified recovery after an injected failure. Background checks only look for a newer release.
 
+
+**Testing an update into v6.0.0 before publication:** The updater in the
+installed predecessor discovers and launches the target. On a disposable
+Windows runner, use a QA build of the tagged v5.9.7 Setup client configured
+for a private staging feed and serve the exact v6.0.0 candidate. Keep the
+release signature and integrity checks in the test. The v5.9.7 Windows Setup
+client expects `latest.yml`. Prepare it for staging with
+`node scripts/collect-native-release-assets.mjs --prepare-windows-feed --setup <Setup.exe> --sha256 <verified-sha256> --size <bytes> --output <staging/latest.yml>`.
+The release collector requires an installed acceptance receipt binding the
+same feed and Setup bytes before publishing the feed for v6.0.0. Keep the
+public feed and production client trust settings unchanged during the test.
+For Linux AppImage, exercise the tagged predecessor with the exact
+architecture's private feed. Prepare `latest-linux.yml` for x64 or
+`latest-linux-arm64.yml` for arm64 using `--prepare-appimage-feed --arch <arch>
+--appimage <AppImage> --sha256 <verified-sha256> --size <bytes> --output <feed>`
+with the same collector. Production staging checks each feed against its own
+installed acceptance receipt and checks the native successor updater separately.
+The installed v6.0.0 trial has already exercised Setup and first launch. To
+exercise the updater that ships inside v6.0.0 itself, use a separate native
+update pair with strictly increasing versions in the isolated test environment.
+
+Use the disposable runner to observe the actual update click, silent install,
+automatic app restart, retained profile, and reconnection using the original QA
+Tunnel identity. Repeat from a clean snapshot with a controlled post-install
+health failure and verify that the previous app and its Tunnel recover. Run
+macOS Intel/Apple Silicon and Linux ARM64 acceptance on the corresponding
+hosted runners. Validate the public updater feed after publication.
+
+For native Windows successors, the installed app stages the new Setup and
+the exact published predecessor Setup before shutdown. The predecessor's
+GitHub asset digest and the published Windows provenance must bind it to the
+installed runtime and Desktop bytes. The worker starts the candidate with an
+isolated profile copy and selects that copy after renderer readiness. If the
+candidate fails before selection, the previous profile stays active and the
+worker can reinstall the verified predecessor. An isolated renderer launch
+proves profile selection behavior. It does not prove the protected all-users
+service rollback or restored Tunnel across a real updater transaction.
 
 ## Post-publication documentation synchronization
 

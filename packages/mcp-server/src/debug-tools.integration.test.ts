@@ -1,7 +1,7 @@
 import { createServer, type Socket } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { appError, err, ok, type GoalLeaseProof } from '@lnwjud/domain';
+import { appError, err } from '@lnwjud/domain';
 import { WorkspaceInfoService, type FileActor } from '@lnwjud/application';
 import { permissionProfiles } from '@lnwjud/permissions';
 import type { WorkspaceRepository } from '@lnwjud/workspace';
@@ -12,7 +12,6 @@ import { ToolRegistry, type McpApplicationServices, type ToolRegistryOptions } f
 const actor: FileActor = { clientId: 'dap-client', clientName: 'DAP fixture', sessionId: 'dap-session' };
 const workspaceId = 'dap-workspace';
 const options: ToolRegistryOptions = { profileProvider: (): typeof permissionProfiles.full => permissionProfiles.full, authorizationModeProvider: () => 'full_bypass' };
-const proof: GoalLeaseProof = { goalId: 'dap-goal', leaseToken: 'current-proof', leaseGeneration: 7 };
 
 function workspaceInfo(): WorkspaceInfoService {
   const workspaces = new Map([workspaceId, 'foreign-workspace'].map((id) => [id, { id, displayName: id, rootPath: process.cwd(), realRootPath: process.cwd(), createdAt: new Date().toISOString() }]));
@@ -60,16 +59,6 @@ async function adapter(intercept?: (message: Record<string, unknown>, send: (val
 function attachedSession(response: Awaited<ReturnType<ToolRegistry['invoke']>>): string {
   expect(response.isError).not.toBe(true);
   return z.object({ session: z.object({ sessionId: z.string().uuid(), state: z.literal('ready') }) }).parse(response.structuredContent).session.sessionId;
-}
-
-function fence(): NonNullable<McpApplicationServices['goalMutationFence']> {
-  return {
-    inspectWorkspaceFence: vi.fn(async () => ok({ goalId: proof.goalId, leaseGeneration: proof.leaseGeneration })),
-    begin: vi.fn(async (_actor: FileActor, _workspace: string, _call: string, received: GoalLeaseProof) => received.leaseToken === proof.leaseToken
-      ? ok({ goalId: received.goalId, leaseGeneration: received.leaseGeneration }) : err(appError('CONFLICT', 'Stale fixture lease'))),
-    heartbeat: vi.fn(async () => undefined), end: vi.fn(async () => undefined),
-    observe: vi.fn(async () => { throw new Error('Unexpected fixture observe'); }),
-  } satisfies NonNullable<McpApplicationServices['goalMutationFence']>;
 }
 
 describe('DAP through registered tools', () => {
@@ -148,27 +137,6 @@ describe('DAP through registered tools', () => {
     } finally { debugSessions.close(); await setup.close(); }
   });
 
-  it('requires current rolling Goal proof under Full Bypass and denies stale generation/token before a frame', async () => {
-    const setup = await adapter();
-    const debugSessions = new DapSessionService();
-    const goalMutationFence = fence();
-    try {
-      const registry = new ToolRegistry({ debugSessions, workspaceInfo: workspaceInfo(), goalMutationFence }, actor, options);
-      const attach = { workspaceId, endpoint: setup.endpoint };
-      for (const goalLease of [undefined, { ...proof, leaseGeneration: 6 }, { ...proof, leaseToken: 'stale-token' }]) {
-        expect(await registry.invoke('debug_attach', { ...attach, ...(goalLease === undefined ? {} : { goalLease }) })).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
-      }
-      expect(setup.requests).toEqual([]);
-      const session = attachedSession(await registry.invoke('debug_attach', { ...attach, goalLease: proof }));
-      const before = setup.requests.length;
-      expect(await registry.invoke('debug_step', { workspaceId, session_id: session, action: 'continue', arguments: { threadId: 1 } })).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT' } } });
-      expect(setup.requests).toHaveLength(before);
-      expect((await registry.invoke('debug_step', { workspaceId, session_id: session, action: 'continue', arguments: { threadId: 1 }, goalLease: proof })).isError).not.toBe(true);
-      expect(goalMutationFence.begin).toHaveBeenCalledTimes(3);
-      expect(goalMutationFence.end).toHaveBeenCalledTimes(2);
-    } finally { debugSessions.close(); await setup.close(); }
-  });
-
   it('requires Safe profile confirmation and rejects a missing registered workspace before connecting', async () => {
     const setup = await adapter();
     const debugSessions = new DapSessionService();
@@ -214,7 +182,7 @@ describe('DAP through registered tools', () => {
     const debugSessions = new DapSessionService();
     const unavailable = async (): Promise<ReturnType<typeof err>> => err(appError('INTERNAL_ERROR', 'Unexpected Goal operation'));
     const goals: NonNullable<McpApplicationServices['goals']> = {
-      runGoal: unavailable, getGoal: unavailable, validateGoalLease: unavailable, updateGoalPlan: unavailable,
+      runGoal: unavailable, getGoal: unavailable, updateGoalPlan: unavailable,
       updateGoalAcceptance: unavailable, reviseGoalIntent: unavailable, createContextCapsule: unavailable,
       getContextCapsule: unavailable, listContextCapsules: unavailable, recordDeliveryReceipt: unavailable,
       listDeliveryReceipts: unavailable, advanceGoalIteration: unavailable, checkpointGoal: unavailable,

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -10,7 +10,7 @@ import { prepareInstalledLayout } from '../../scripts/update-trust/prepare-insta
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = path.resolve(import.meta.dirname, '..', '..');
-const version = JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8')).version as string;
+const version = '5.9.7';
 const commit = '0123456789abcdef0123456789abcdef01234567';
 const signedSidecarNames = ['BASELINE-win32-x64.json', 'ARTIFACT-win32-x64.bundle.json',
   'PROVENANCE-win32-x64.bundle.json', 'INSTALL-LAYOUT-win32-x64.json'];
@@ -42,16 +42,10 @@ describe('release asset collector', () => {
         await writeFile(path.join(dependencyDirectory, 'SHA256SUMS.txt'), 'unrelated dependency checksums\n');
       }));
 
-      await execFileAsync(process.execPath, [path.join(repositoryRoot, 'scripts', 'collect-release-assets.mjs')], {
-        cwd: repositoryRoot,
-        env: {
-          ...process.env,
-          LNWJUD_RELEASE_STAGING_DIRECTORY: stagingDirectory,
-          LNWJUD_RELEASE_ASSETS_DIRECTORY: assetsDirectory,
-          LNWJUD_RELEASE_COMMIT: commit,
-          LNWJUD_SIGNED_WINDOWS_SIDECARS: sidecarsDirectory,
-        },
-        windowsHide: true,
+      await collectLegacyAssets(temporaryRoot, {
+        LNWJUD_RELEASE_STAGING_DIRECTORY: stagingDirectory,
+        LNWJUD_RELEASE_ASSETS_DIRECTORY: assetsDirectory,
+        LNWJUD_SIGNED_WINDOWS_SIDECARS: sidecarsDirectory,
       });
 
       const assetNames = new Set(await readdir(assetsDirectory));
@@ -127,15 +121,9 @@ describe('release asset collector', () => {
       await mkdir(path.join(installerDirectory, 'nested'));
       await writeFile(path.join(installerDirectory, 'nested', 'SHA256SUMS.txt'), sums);
       await rm(path.join(installerDirectory, 'SHA256SUMS.txt'));
-      await expect(execFileAsync(process.execPath, [path.join(repositoryRoot, 'scripts', 'collect-release-assets.mjs')], {
-        cwd: repositoryRoot,
-        env: {
-          ...process.env,
-          LNWJUD_RELEASE_STAGING_DIRECTORY: stagingDirectory,
-          LNWJUD_RELEASE_ASSETS_DIRECTORY: path.join(temporaryRoot, 'assets'),
-          LNWJUD_RELEASE_COMMIT: commit,
-        },
-        windowsHide: true,
+      await expect(collectLegacyAssets(temporaryRoot, {
+        LNWJUD_RELEASE_STAGING_DIRECTORY: stagingDirectory,
+        LNWJUD_RELEASE_ASSETS_DIRECTORY: path.join(temporaryRoot, 'assets'),
       })).rejects.toThrow(/ENOENT.*SHA256SUMS\.txt/s);
     } finally {
       await rm(temporaryRoot, { recursive: true, force: true });
@@ -167,11 +155,10 @@ describe('release asset collector', () => {
           await symlink(source, baselinePath, 'junction');
         }
       }
-      await expect(execFileAsync(process.execPath, [path.join(repositoryRoot, 'scripts', 'collect-release-assets.mjs')], {
-        cwd: repositoryRoot,
-        env: { ...process.env, LNWJUD_RELEASE_STAGING_DIRECTORY: stagingDirectory, LNWJUD_RELEASE_ASSETS_DIRECTORY: assetsDirectory,
-          LNWJUD_RELEASE_COMMIT: commit, LNWJUD_SIGNED_WINDOWS_SIDECARS: sidecarsDirectory },
-        windowsHide: true,
+      await expect(collectLegacyAssets(temporaryRoot, {
+        LNWJUD_RELEASE_STAGING_DIRECTORY: stagingDirectory,
+        LNWJUD_RELEASE_ASSETS_DIRECTORY: assetsDirectory,
+        LNWJUD_SIGNED_WINDOWS_SIDECARS: sidecarsDirectory,
       })).rejects.toThrow(/sidecar|non-regular|RELEASE_INPUT_INVALID|RELEASE_JSON_INVALID/i);
       expect(await readdir(assetsDirectory)).toEqual([]);
     } finally {
@@ -179,6 +166,33 @@ describe('release asset collector', () => {
     }
   });
 });
+
+async function collectLegacyAssets(temporaryRoot: string, environment: NodeJS.ProcessEnv): Promise<void> {
+  const fixtureRoot = path.join(temporaryRoot, 'legacy-repository');
+  // Run the exact collector with 5.x inputs. Its entry point deliberately refuses the repository's v6 version.
+  await Promise.all([
+    'scripts/collect-release-assets.mjs',
+    'scripts/update-trust/prepare-installed-layout.mjs',
+    'scripts/update-trust/pinned-verifier.mjs',
+    'scripts/update-trust/release-envelope.mjs',
+    'scripts/update-trust/verify-build-evidence.mjs',
+    'apps/desktop/scripts/windows-update-layout.mjs',
+    'packages/capabilities/src/containment-integrity.generated.ts',
+    'config/update-release-schema.json',
+  ].map(async (name) => {
+    const destination = path.join(fixtureRoot, name);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await copyFile(path.join(repositoryRoot, name), destination);
+  }));
+  const scope = JSON.parse(await readFile(path.join(repositoryRoot, 'config', 'release-scope.json'), 'utf8')) as object;
+  await writeFile(path.join(fixtureRoot, 'package.json'), JSON.stringify({ version, type: 'module' }));
+  await writeFile(path.join(fixtureRoot, 'config', 'release-scope.json'), JSON.stringify({ ...scope, version }));
+  await execFileAsync(process.execPath, [path.join(fixtureRoot, 'scripts', 'collect-release-assets.mjs')], {
+    cwd: fixtureRoot,
+    env: { ...process.env, LNWJUD_SIGNED_WINDOWS_SIDECARS: '', ...environment, LNWJUD_RELEASE_COMMIT: commit },
+    windowsHide: true,
+  });
+}
 
 async function writeTargetFixture(
   stagingDirectory: string,

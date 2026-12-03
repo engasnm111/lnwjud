@@ -40,7 +40,7 @@ impl IpcError {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn is_conflict(&self) -> bool {
         self.code == "CONFLICT"
     }

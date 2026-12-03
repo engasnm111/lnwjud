@@ -1,3 +1,5 @@
+export const DEFAULT_ONE_TIME_SUCCESSOR_DELAY_MINUTES = 10;
+
 import type {
   GoalCheckpointResumeContext,
   GoalEvidence,
@@ -116,10 +118,6 @@ export interface ScheduledContinuationSnapshot {
   readonly rescheduleCount: number;
   readonly lastCollisionAt?: string;
   readonly lastRescheduledAt?: string;
-  readonly orphanProbeStartedAt?: string;
-  readonly orphanProbeLeaseGeneration?: number;
-  readonly orphanProbeActivitySeq?: number;
-  readonly orphanRecoveryCount: number;
   readonly version: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -140,7 +138,6 @@ export interface PrepareScheduledContinuationRecordRequest {
   readonly goalId: string;
   readonly ownerClientId: string;
   readonly ownerSessionId: string;
-  readonly leaseTokenHash: string;
   readonly expectedRevision: number;
   readonly plan: GoalPlan;
   readonly currentPhase: string;
@@ -206,8 +203,6 @@ export interface CancelScheduledContinuationRecordResult {
 export interface ScheduledContinuationWorkerLiveness {
   readonly trustworthy: boolean;
   readonly observedAt: string;
-  readonly leaseGeneration: number;
-  readonly leaseActivitySeq: number;
   readonly liveFencedCallCount: number;
   readonly blockingTaskStates?: readonly {
     readonly taskId: string;
@@ -229,8 +224,6 @@ export interface ClaimScheduledContinuationRecordRequest {
   readonly continuationId: string;
   readonly ownerClientId: string;
   readonly ownerSessionId: string;
-  readonly leaseTokenHash: string;
-  readonly leaseSeconds: number;
   readonly earlyToleranceSeconds?: number;
   readonly liveness: ScheduledContinuationWorkerLiveness;
   /** Deterministic identity for the fresh one-time successor reserved with a successful claim. */
@@ -240,7 +233,7 @@ export interface ClaimScheduledContinuationRecordRequest {
   readonly now: string;
 }
 
-export type ScheduledContinuationAcquisition = 'normal' | 'expired_lease' | 'orphan_recovered';
+export type ScheduledContinuationAcquisition = 'normal';
 
 export type ClaimSuccessorDisposition = 'freshly_reserved' | 'existing_unconfirmed' | 'retryable_failed_create' | 'refreshed_failed_create';
 
@@ -263,7 +256,7 @@ export type ClaimScheduledContinuationRecordResult =
       readonly runKey: string;
     }
   | {
-      readonly outcome: 'worker_busy_noop' | 'orphan_probe_noop';
+      readonly outcome: 'workspace_busy_noop';
       readonly goal: GoalRecord;
       readonly continuation: ScheduledContinuationRecord;
       readonly runKey: string;
@@ -315,8 +308,6 @@ export interface ExpediteScheduledContinuationRecordRequest {
   readonly continuationId: string;
   readonly ownerClientId: string;
   readonly ownerSessionId: string;
-  readonly leaseTokenHash: string;
-  readonly expectedLeaseGeneration: number;
   readonly expectedGoalRevision: number;
   readonly expectedContinuationVersion: number;
   readonly reason: ScheduledContinuationExpediteReason;
@@ -345,31 +336,8 @@ export interface GoalScheduledContinuationFinishResult {
   readonly continuation: ScheduledContinuationRecord | null;
 }
 
-export interface ScheduledContinuationMutationFence {
-  readonly goal: GoalRecord;
-  readonly continuation: ScheduledContinuationRecord;
-}
-
-export interface BeginGoalFencedMutationRequest {
-  readonly callId: string;
-  readonly goalId: string;
-  readonly workspaceId: string;
-  readonly ownerClientId: string;
-  readonly leaseTokenHash: string;
-  readonly leaseGeneration: number;
-  readonly startedAt: string;
-  readonly expiresAt: string;
-}
-
-export interface GoalFencedMutationAdmission {
-  readonly goalId: string;
-  readonly leaseGeneration: number;
-}
-
 export interface GoalFencedMutationObservation {
   readonly workspaceId: string;
-  readonly leaseGeneration: number;
-  readonly leaseActivitySeq: number;
   readonly liveFencedCallCount: number;
 }
 
@@ -381,10 +349,6 @@ export interface ScheduledContinuationRepository {
   expediteScheduledContinuation(request: ExpediteScheduledContinuationRecordRequest): Promise<ExpediteScheduledContinuationRecordResult>;
   getScheduledContinuation(request: GetScheduledContinuationRecordRequest): Promise<ScheduledContinuationRecord | null>;
   getLiveScheduledContinuation(goalId: string): Promise<ScheduledContinuationRecord | null>;
-  getWorkspaceMutationFence(workspaceId: string): Promise<ScheduledContinuationMutationFence | null>;
-  beginGoalFencedMutation(request: BeginGoalFencedMutationRequest): Promise<GoalFencedMutationAdmission>;
-  heartbeatGoalFencedMutation(callId: string, leaseGeneration: number, heartbeatAt: string, expiresAt: string): Promise<void>;
-  endGoalFencedMutation(callId: string, completedAt: string): Promise<void>;
-  observeGoalFencedMutations(goalId: string, now: string): Promise<GoalFencedMutationObservation>;
+  observeGoalFencedMutations(goalId: string): Promise<GoalFencedMutationObservation>;
   markGoalFinishedForScheduledContinuation(goalId: string, now: string): Promise<GoalScheduledContinuationFinishResult>;
 }

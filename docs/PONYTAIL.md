@@ -15,7 +15,7 @@ This is the **lnwjud** integration of [DietrichGebert/ponytail](https://github.c
 
 The native policy defaults to **OFF** unless configured. Mode precedence is **Current Goal > Workspace > Global**. Available modes are `off`, `lite`, `full` and `ultra`; changing or reading a skill document alone does not silently enable a persistent mode. Local workspace configuration is in `.lnwjud/project-profile.json` and is not a repository deliverable.
 
-When Ponytail is active for a coding mutation, the gateway requires exact bundled `bundled:agent-skills/ponytail` activation scoped to the current session, workspace and Goal as applicable. A similarly named workspace or user skill, a catalog listing, or a matcher hit cannot impersonate the bundled skill. Goal-fenced mutations retain their current `goalLease`. FULL and ULTRA durable coding-goal completion requires a fresh exact bundled `ponytail-review` and an up-to-date `review_changes` observation after the latest code mutation.
+When Ponytail is active for a coding mutation, the gateway requires exact bundled `bundled:agent-skills/ponytail` activation scoped to the current session, workspace and Goal as applicable. A similarly named workspace or user skill, a catalog listing, or a matcher hit cannot impersonate the bundled skill. Engineering mutations retain their current `engineeringTask` binding. FULL and ULTRA durable coding-goal completion requires a fresh exact bundled `ponytail-review` and an up-to-date `review_changes` observation after the latest code mutation.
 
 No upstream code-executing hooks, band UI, telemetry, plugin setup scripts or shell activation helpers are installed as part of the six document-only skills. Upstream benchmark figures are **not** measured lnwjud results.
 

@@ -45,6 +45,7 @@ mod git_tools;
 mod logs;
 mod policy;
 mod workspace_files;
+mod writer;
 
 const MAX_ACTIVE_CALLS: u32 = 8;
 
@@ -255,11 +256,11 @@ impl McpHost {
         Ok(())
     }
 
-    fn verify_development_mutation(
-        &self,
-        proof: Option<&crate::goals::GoalLeaseProof>,
-    ) -> Result<()> {
-        self.verify_goal_mutation(proof)?;
+    fn verify_development_mutation(&self) -> Result<()> {
+        crate::migration::verify_migrated_writes_settled(
+            &*self.store.connection()?,
+            &self.files.workspace().id,
+        )?;
         if self
             .store
             .desktop_processes
@@ -280,20 +281,6 @@ impl McpHost {
         Ok(())
     }
 
-    fn verify_goal_mutation(&self, proof: Option<&crate::goals::GoalLeaseProof>) -> Result<()> {
-        let mut database = self.store.connection()?;
-        let transaction =
-            database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        crate::goals::verify_file_mutation_lease(
-            &transaction,
-            &self.files.workspace().id,
-            self.actor,
-            proof,
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -305,7 +292,7 @@ impl McpHost {
     pub(crate) async fn invoke(
         &self,
         name: String,
-        arguments: Map<String, Value>,
+        mut arguments: Map<String, Value>,
     ) -> CallToolResult {
         if *self.store.update_shutdown.borrow() {
             return tool_error(RuntimeError::Conflict(
@@ -316,30 +303,12 @@ impl McpHost {
             Ok(permit) => permit,
             Err(error) => return tool_error(error),
         };
-        // Manual lease transfer is exclusive across all hosts using this profile,
-        // including distinct STDIO sessions. Ordinary calls retain parallelism.
-        let handoff = if name == "run_goal"
-            && arguments
-                .get("resumeLease")
-                .is_some_and(|value| !value.is_null())
-        {
-            match self.store.mcp_handoff.clone().try_write_owned() {
-                Ok(guard) => (Some(guard), None),
-                Err(_) => {
-                    return tool_error(RuntimeError::Conflict(
-                        "Other MCP calls are still running; retry resume after they finish"
-                            .to_owned(),
-                    ));
-                }
-            }
-        } else {
-            match self.store.mcp_handoff.clone().try_read_owned() {
-                Ok(guard) => (None, Some(guard)),
-                Err(_) => {
-                    return tool_error(RuntimeError::Conflict(
-                        "A manual Goal handoff is in progress".to_owned(),
-                    ));
-                }
+        let handoff = match self.store.mcp_handoff.clone().try_read_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return tool_error(RuntimeError::Conflict(
+                    "An exclusive Desktop operation is in progress".to_owned(),
+                ));
             }
         };
         if *self.store.update_shutdown.borrow() {
@@ -417,11 +386,21 @@ impl McpHost {
             let _handoff = handoff;
             let (scoped, policy) = host.admit(&name, &arguments)?;
             let workspace = scoped.files.workspace().id.clone();
+            let proof = writer::file_proof(&name, &mut arguments)?;
             let _mutation = if policy::starts_workspace_mutation(&name, &arguments) {
                 // Refresh locally completed managed processes before attempting
                 // the cross-process lock, which those processes may still own.
                 scoped.verify_idle_workspace()?;
-                let guard = scoped.store.enter_unleased_mutation(&workspace)?;
+                let guard = match proof.as_ref() {
+                    Some(proof) => crate::writer_lease::enter_file_mutation(
+                        &scoped.store,
+                        &workspace,
+                        scoped.actor,
+                        scoped.session_id(),
+                        proof,
+                    )?,
+                    None => scoped.store.enter_unleased_mutation(&workspace)?,
+                };
                 scoped.verify_idle_workspace()?;
                 Some(guard)
             } else {
@@ -518,6 +497,10 @@ impl McpHost {
             return logs::invoke(self, name, arguments);
         }
         match name {
+            "workspace_writer_lease_acquire"
+            | "workspace_writer_lease_status"
+            | "workspace_writer_lease_renew"
+            | "workspace_writer_lease_release" => writer::invoke(self, name, arguments),
             "permission_profile" => {
                 let _: Empty = decode(arguments)?;
                 Ok(policy.summary())
@@ -541,7 +524,7 @@ impl McpHost {
             "shell" => {
                 let request: ShellRequest = decode(arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
-                self.verify_development_mutation(request.goal_lease.as_ref())?;
+                self.verify_development_mutation()?;
                 output(shell::invoke(&self.files, request)?)
             }
             "write_file" => {
@@ -603,14 +586,6 @@ impl McpHost {
             "run_goal" => {
                 let request: RunGoal = decode(arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
-                let _mutation = if request.resume_lease.is_some() {
-                    self.verify_idle_workspace()?;
-                    let guard = self.store.enter_unleased_mutation(workspace)?;
-                    self.verify_idle_workspace()?;
-                    Some(guard)
-                } else {
-                    None
-                };
                 self.store.run_goal(workspace, self.actor, request)
             }
             "get_goal" => {
@@ -695,32 +670,13 @@ impl McpHost {
             .iter()
             .any(|tool| tool.name == name.as_str())
             || name == "read_many_files";
-        let host = match self.scoped_for_call(&name, &input) {
-            Ok(host) => host,
-            Err(error) => {
-                let mut preview = policy.preview(&name, &input, known, false);
-                preview["decision"] = json!("deny");
-                preview["reason"] = json!(error.to_string());
-                return Ok(preview);
-            }
-        };
-        let rolling_fence = if matches!(
-            name.as_str(),
-            "write_file" | "edit_file" | "restore_checkpoint"
-        ) {
-            let database = host.store.connection()?;
-            match crate::goals::require_no_rolling_mutation_owner(
-                &database,
-                &host.files.workspace().id,
-            ) {
-                Ok(()) => false,
-                Err(RuntimeError::Conflict(_)) => true,
-                Err(error) => return Err(error),
-            }
-        } else {
-            false
-        };
-        Ok(policy.preview(&name, &input, known, rolling_fence))
+        if let Err(error) = self.scoped_for_call(&name, &input) {
+            let mut preview = policy.preview(&name, &input, known);
+            preview["decision"] = json!("deny");
+            preview["reason"] = json!(error.to_string());
+            return Ok(preview);
+        }
+        Ok(policy.preview(&name, &input, known))
     }
 
     fn check_workspace(&self, requested: Option<&str>) -> Result<()> {
@@ -992,16 +948,16 @@ pub(crate) fn catalog() -> &'static Vec<Tool> {
             ),
             schema_tool::<StartTask>(
                 "engineering_start_task",
-                "Start or resume a prepared Engineering task under its durable Goal lease.",
+                "Start or resume a prepared Engineering task and read its durable Goal.",
             ),
             schema_tool::<TaskStatus>(
                 "engineering_get_status",
                 "Read an Engineering task's persisted gates, steps and readiness.",
             ),
-            schema_tool::<InspectDiff>("engineering_inspect_diff", "Record host-verified Git and source evidence for the exact Engineering Goal lease."),
+            schema_tool::<InspectDiff>("engineering_inspect_diff", "Record host-verified Git and source evidence against the current Engineering Goal revision."),
             schema_tool::<RunGoal>(
                 "run_goal",
-                "Start or resume a durable Goal. If the user explicitly directs a handoff from an abandoned chat, use resumeLease with the current revision and lease generation; active work and scheduled ownership still block unsafe transfers.",
+                "Create or reopen a durable Goal by its stable workspace key.",
             ),
             schema_tool::<GetGoal>(
                 "get_goal",
@@ -1021,7 +977,7 @@ pub(crate) fn catalog() -> &'static Vec<Tool> {
             ),
             schema_tool::<ClaimContinuation>(
                 "claim_scheduled_continuation",
-                "Claim the Goal lease for an existing confirmed hourly Native ChatGPT task. This call retains the native task and its cadence.",
+                "Observe an existing confirmed hourly Native ChatGPT wake for the exact Goal. Preserve the native task and its cadence.",
             ),
             schema_tool::<PrepareContinuation>(
                 "prepare_scheduled_continuation",
@@ -1033,19 +989,19 @@ pub(crate) fn catalog() -> &'static Vec<Tool> {
             ),
             schema_tool::<CheckpointGoal>(
                 "checkpoint_goal",
-                "Record a checkpoint using the current Goal lease and revision.",
+                "Record a checkpoint for the authenticated owner using the current Goal revision.",
             ),
             schema_tool::<UpdateAcceptance>(
                 "update_goal_acceptance",
-                "Update acceptance criteria using the current Goal lease and revision.",
+                "Update acceptance criteria using the current Goal revision.",
             ),
             schema_tool::<ReviseIntent>(
                 "revise_goal_intent",
-                "Record accepted user steering and mark the affected Engineering gates stale under the current lease.",
+                "Record accepted user steering and mark the affected Engineering gates stale using the current Goal revision.",
             ),
             schema_tool::<FinishGoal>(
                 "finish_goal",
-                "Close the durable Goal using the current lease and revision.",
+                "Close the durable Goal using the current revision and verified completion evidence.",
             ),
         ];
         tools.extend(workspace_files::tools());
@@ -1055,6 +1011,10 @@ pub(crate) fn catalog() -> &'static Vec<Tool> {
         tools.extend(logs::tools());
         tools.extend(optional_tools::tools());
         tools.extend(workspace_files::office_tools());
+        tools.extend(writer::tools());
+        for tool in &mut tools {
+            writer::advertise_file_proof(tool);
+        }
         tools
     })
 }
@@ -1200,7 +1160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn development_mutations_require_rolling_lease_and_process_handles_are_connection_scoped()
+    async fn development_mutations_need_no_worker_lease_and_process_handles_are_connection_scoped()
     -> Result<()> {
         let profile = tempfile::tempdir()?;
         let project = tempfile::tempdir()?;
@@ -1264,15 +1224,7 @@ mod tests {
                 [goal["goalId"].as_str().unwrap()],
             )?;
         }
-        let denied = call("shell", json!({"command":"echo verified > marker.txt"})).await;
-        assert!(denied.is_error.unwrap_or_default());
-        assert!(!project.path().join("marker.txt").exists());
-        let proof = json!({"goalId":goal["goalId"],"leaseToken":goal["leaseToken"],"leaseGeneration":goal["leaseGeneration"]});
-        let allowed = call(
-            "shell",
-            json!({"command":"echo verified > marker.txt","goalLease":proof}),
-        )
-        .await;
+        let allowed = call("shell", json!({"command":"echo verified > marker.txt"})).await;
         assert!(!allowed.is_error.unwrap_or_default(), "{allowed:?}");
         assert_eq!(allowed.structured_content.unwrap()["exitCode"], 0);
         assert!(std::fs::read_to_string(project.path().join("marker.txt"))?.contains("verified"));
@@ -1392,6 +1344,111 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(project.path().join("marker.txt"))?,
             "marker"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workspace_writer_mcp_release_requires_exact_owner_and_returns_receipt() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let workspace = store.register_workspace(project.path())?;
+        write_setting(&*store.connection()?, "stdio_permission_profile", "full")?;
+        let host = McpHost::new(
+            WorkspaceFiles::open(workspace.clone())?,
+            store.clone(),
+            crate::profile_ipc::STDIO_ACTOR,
+        );
+        let foreign = host.clone().with_new_session();
+        let request = |args: Value| args.as_object().unwrap().clone();
+        let call = |name: &str, args: Value| host.invoke(name.to_owned(), request(args));
+        let scope = json!({"workspaceId": workspace.id});
+        let acquire = call("workspace_writer_lease_acquire", scope.clone()).await;
+        let lease = acquire.structured_content.unwrap();
+        let proof = json!({"leaseId": lease["leaseId"], "leaseToken": lease["leaseToken"], "generation": lease["generation"]});
+        let owned = json!({"workspaceId": workspace.id, "writerLease": proof});
+        let status = call("workspace_writer_lease_status", scope.clone())
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(status["state"], "active");
+        assert!(status.get("leaseToken").is_none());
+        assert!(status.get("ownerSessionId").is_none());
+        let write = json!({"workspaceId": workspace.id, "path": "owner.txt", "content": "owner"});
+        let result = call("write_file", write.clone())
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(result["error"]["code"], "CONFLICT");
+        let mut proven_write = request(write);
+        proven_write.insert("writerLease".to_owned(), proof);
+        let result = foreign
+            .invoke("write_file".to_owned(), proven_write.clone())
+            .await;
+        assert_eq!(
+            result.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert!(!project.path().join("owner.txt").exists());
+        let result = foreign
+            .invoke(
+                "workspace_writer_lease_release".to_owned(),
+                request(owned.clone()),
+            )
+            .await;
+        assert_eq!(
+            result.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        assert!(
+            call("workspace_writer_lease_renew", owned.clone())
+                .await
+                .structured_content
+                .unwrap()["expiresAt"]
+                .is_string()
+        );
+        assert!(
+            host.invoke("write_file".to_owned(), proven_write)
+                .await
+                .is_error
+                != Some(true)
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("owner.txt"))?,
+            "owner"
+        );
+
+        let lock = store.mutation_gate.enter(&workspace.id)?;
+        let busy = call("workspace_writer_lease_release", owned.clone()).await;
+        assert_eq!(
+            busy.structured_content.unwrap()["error"]["code"],
+            "CONFLICT"
+        );
+        drop(lock);
+        let released = call("workspace_writer_lease_release", owned.clone()).await;
+        assert_eq!(
+            released.structured_content.unwrap(),
+            json!({"workspaceId": workspace.id, "released": true, "generation": lease["generation"]})
+        );
+        assert_eq!(
+            call("workspace_writer_lease_status", scope.clone())
+                .await
+                .structured_content
+                .unwrap()["state"],
+            "unleased"
+        );
+        let second = call("workspace_writer_lease_acquire", scope)
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(second["generation"], 2);
+        assert_eq!(
+            call("workspace_writer_lease_release", owned)
+                .await
+                .structured_content
+                .unwrap()["error"]["code"],
+            "CONFLICT"
         );
         Ok(())
     }

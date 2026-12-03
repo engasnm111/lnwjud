@@ -280,7 +280,7 @@ async function verifySchedulePreparation(profile, workspace) {
       goalKey, objective: 'Validate a new hourly Goal', scheduledContinuation,
     });
     const preparedInput = (goal, input = {}) => ({
-      goalId: goal.goalId, leaseToken: goal.leaseToken, expectedRevision: goal.revision,
+      goalId: goal.goalId, expectedRevision: goal.revision,
       currentPhase: 'Validation', summary: 'Prepared known work', nextAction: 'Continue private validation',
       blockers: [], stepUpdates: [], evidence: [], activeTaskIds: [], ...input,
     });
@@ -397,12 +397,10 @@ async function verifyContainedJob(send, profile, workspace, workspaceId) {
     goalKey: 'contained-test-fixture',
     workspaceId,
     objective: 'Refactor database migration and verify restart persistence',
-    leaseSeconds: 120,
   });
   assert.equal(goal.acquired, true);
   const access = {
     goalId: goal.goalId,
-    leaseToken: goal.leaseToken,
     expectedRevision: goal.revision,
     expectedUserIntentRevision: goal.userIntentRevision,
   };
@@ -716,6 +714,22 @@ async function verifyTools(request) {
       assert.equal(result.isError, false, JSON.stringify(result));
       return result.structuredContent;
     });
+  const releaseContract = listing.tools.find((tool) => tool.name === 'workspace_writer_lease_release');
+  assert.deepEqual(releaseContract?.outputSchema?.required, ['workspaceId', 'released', 'generation']);
+  assert.equal(releaseContract.outputSchema.properties.released.const, true);
+  const scope = { workspaceId: workspace.id };
+  const { leaseId, leaseToken, generation } = await observe('workspace_writer_lease_acquire', scope);
+  const statusBeforeRelease = await observe('workspace_writer_lease_status', scope);
+  assert.equal(statusBeforeRelease.state, 'active');
+  assert.equal(statusBeforeRelease.generation, generation);
+  assert.ok(!JSON.stringify(statusBeforeRelease).includes(leaseToken));
+  const owned = { ...scope, writerLease: { leaseId, leaseToken, generation } };
+  const renewed = await observe('workspace_writer_lease_renew', owned);
+  assert.ok(Number.isFinite(Date.parse(renewed.expiresAt)));
+  const released = await observe('workspace_writer_lease_release', owned);
+  assert.deepEqual(released, { ...scope, released: true, generation });
+  assert.equal((await observe('workspace_writer_lease_status', scope)).state, 'unleased');
+  observeTools('workspace_writer_lease_acquire', 'workspace_writer_lease_status', 'workspace_writer_lease_renew', 'workspace_writer_lease_release');
   const available = await observe('tool_search', { query: 'read_file', topK: 3, reranker: 'local' });
   assert.equal(available.rankedCandidates[0].name, 'read_file');
   assert.equal(available.rankedCandidates[0].permissionMetadata.authorization, 'not_granted_by_ranking');
@@ -727,7 +741,6 @@ async function verifyTools(request) {
   const permission = await observe('permission_check', { tool: 'read_file', input: { path: 'fixture.txt' } });
   assert.equal(permission.decision, 'allow');
   assert.equal(permission.sideEffectsStarted, false);
-  assert.equal((await observe('permission_profile')).goalLeaseFenceRemains, true);
   const failedRead = await observe('live_logs_query', {
     workspaceId: workspace.id, toolName: 'read_file', phase: 'completed',
     resultCode: 'PATH_OUTSIDE_WORKSPACE', limit: 10,
@@ -767,21 +780,13 @@ async function verifyGoal(request, workspaceId) {
   const goal = await read('run_goal', draft);
   assert.equal(goal.acquired, true);
   assert.equal(goal.revision, 0);
-  const inUse = await read('run_goal', draft);
-  assert.equal(inUse.acquired, false);
-  assert.equal(inUse.leaseToken, undefined);
-
-  const resumed = await read('run_goal', {
-    workspaceId, goalKey,
-    resumeLease: { expectedRevision: goal.revision, expectedLeaseGeneration: goal.leaseGeneration, userConfirmed: true },
-  });
-  assert.equal(resumed.acquired, true);
+  const resumed = await read('run_goal', { workspaceId, goalKey });
   assert.equal(resumed.goalId, goal.goalId);
   assert.equal(resumed.revision, goal.revision);
-  assert.equal(resumed.leaseGeneration, goal.leaseGeneration + 1);
-  const lease = { goalId: goal.goalId, leaseToken: resumed.leaseToken, expectedRevision: 0 };
+  assert.equal('leaseToken' in resumed, false);
+  const access = { goalId: goal.goalId, expectedRevision: goal.revision };
   const checkpoint = {
-    ...lease,
+    ...access,
     currentPhase: 'Verification',
     summary: 'Read scoped data through the native host',
     nextAction: 'Review acceptance',
@@ -790,23 +795,20 @@ async function verifyGoal(request, workspaceId) {
     evidence: [{ kind: 'note', value: 'Native MCP fixture read passed' }],
     resumeContext: { changedFiles: ['fixture.txt'] },
   };
-  assert.equal((await call('checkpoint_goal', { ...checkpoint, leaseToken: goal.leaseToken })).isError, true);
-  const invalidLease = await call('checkpoint_goal', { ...checkpoint, leaseToken: 'invalid' });
-  assert.equal(invalidLease.isError, true);
   const updated = await read('checkpoint_goal', checkpoint);
   assert.equal(updated.revision, 1);
   assert.equal(updated.completedSteps[0].id, 'probe');
   assert.deepEqual(updated.lastCheckpoint.resumeContext.changedFiles, ['fixture.txt']);
   assert.equal((await call('checkpoint_goal', checkpoint)).isError, true);
-  assert.equal((await call('finish_goal', { ...lease, expectedRevision: 1, status: 'completed', summary: 'Done' })).isError, true);
+  assert.equal((await call('finish_goal', { ...access, expectedRevision: 1, status: 'completed', summary: 'Done' })).isError, true);
 
   const accepted = await read('update_goal_acceptance', {
-    ...lease,
+    ...access,
     expectedRevision: 1,
     updates: [{ criterionId: 'verified', status: 'completed' }],
   });
   assert.equal(accepted.revision, 2);
-  const finished = await read('finish_goal', { ...lease, expectedRevision: 2, status: 'completed', summary: 'Done' });
+  const finished = await read('finish_goal', { ...access, expectedRevision: 2, status: 'completed', summary: 'Done' });
   const persisted = await read('get_goal', { goalId: goal.goalId });
   assert.equal(finished.status, 'completed');
   assert.equal(persisted.revision, 3);

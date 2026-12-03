@@ -26,9 +26,7 @@ CREATE TABLE IF NOT EXISTS goal_scheduled_continuations (
     reschedule_count INTEGER NOT NULL DEFAULT 0 CHECK(reschedule_count >= 0),
     last_collision_at TEXT,
     last_rescheduled_at TEXT,
-    orphan_probe_started_at TEXT,
-    orphan_probe_lease_generation INTEGER,
-    orphan_probe_activity_seq INTEGER,
+    -- Retained only to preserve the historical count when upgrading older schedules.
     orphan_recovery_count INTEGER NOT NULL DEFAULT 0 CHECK(orphan_recovery_count >= 0),
     last_detail TEXT,
     created_at TEXT NOT NULL,
@@ -54,12 +52,16 @@ CREATE TABLE IF NOT EXISTS goal_scheduled_continuation_runs (
     native_task_id TEXT NOT NULL,
     observed_at TEXT NOT NULL,
     outcome TEXT NOT NULL CHECK(outcome IN (
-        'acquired','orphan_recovered','worker_busy_noop','orphan_probe_noop',
+        'observed','acquired','workspace_busy_noop','orphan_recovered','worker_busy_noop','orphan_probe_noop',
         'receipt_reconcile_required','terminal_cleanup_required','terminal_noop'
     )),
+    -- The old run evidence is retained during upgrade. New runs leave this null.
     lease_generation INTEGER CHECK(lease_generation IS NULL OR lease_generation >= 0),
     detail TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(continuation_id, run_key)
 );
+
+CREATE INDEX IF NOT EXISTS idx_goal_scheduled_continuation_runs_continuation
+ON goal_scheduled_continuation_runs(continuation_id, observed_at DESC);

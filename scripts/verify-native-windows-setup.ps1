@@ -8,10 +8,14 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+$')][string] $LegacyVersion = '5.9.7',
     [switch] $FlatLegacy,
     [switch] $CleanInstall,
-    [switch] $ExerciseRunningGuard
+    [switch] $ExerciseRunningGuard,
+    [switch] $ExerciseLegacyUpdater
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ExerciseLegacyUpdater -and (-not $DesktopDirectory -or -not $ExerciseDesktop -or $CleanInstall)) {
+    throw 'The legacy updater fixture requires a native Desktop upgrade and renderer observation.'
+}
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $runtime = (Resolve-Path -LiteralPath $RuntimeExe).Path
 $desktopArguments = if ($DesktopDirectory) { @{ DesktopDirectory = $DesktopDirectory } } else { @{ DesktopExe = $DesktopExe } }
@@ -46,6 +50,32 @@ function Require([bool] $Condition, [string] $Reason) {
 function Run-Installer([string] $Executable) {
     $run = Start-Process -FilePath $Executable -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
     Require ($run.ExitCode -eq 0) "Installer exited $($run.ExitCode): $Executable"
+}
+
+function Verify-LegacyUpdaterLaunch([string] $Setup, [string] $Desktop) {
+    $ready = Join-Path $evidence 'legacy-updater-ready'
+    $setupRun = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '--updated /S --force-run' -Wait -PassThru
+    $desktopRun = $null
+    try {
+        Require ($setupRun.ExitCode -eq 0) "Legacy updater Setup returned $($setupRun.ExitCode)."
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(60)
+        do {
+            $desktopRun = Get-Process -Name lnwjud -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -ieq $Desktop } | Select-Object -First 1
+            if ($desktopRun -and (Test-Path -LiteralPath $ready -PathType Leaf)) { break }
+            Start-Sleep -Milliseconds 150
+        } until ([DateTimeOffset]::UtcNow -gt $deadline)
+        Require ($desktopRun -and (Test-Path -LiteralPath $ready -PathType Leaf)) 'Legacy Setup did not restart the installed Desktop and reach renderer readiness.'
+        Require ((Get-Content -LiteralPath $ready -Raw) -ceq 'ready') 'The Desktop launcher did not produce a valid readiness receipt.'
+    } finally {
+        # The executable is under this fixture's unique installation root.
+        Get-Process -Name lnwjud -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -ieq $Desktop } | ForEach-Object {
+                $fixtureProcess = $_
+                if ($fixtureProcess.CloseMainWindow() -and $fixtureProcess.WaitForExit(10000)) { return }
+                if (-not $fixtureProcess.HasExited) { $fixtureProcess.Kill(); $fixtureProcess.WaitForExit() }
+            }
+    }
 }
 
 function Build-FixturePackage {
@@ -301,11 +331,17 @@ try {
         Verify-RunningInstallationGuard $package.setup
         Verify-RunningInstallationGuard $package.setup -Late
     }
-    Run-Installer $package.setup
     $release = Join-Path $install "native/releases/$($package.releaseId)"
+    $desktopPath = Join-Path $release $desktopEntry
+    if ($ExerciseLegacyUpdater) { Verify-LegacyUpdaterLaunch $package.setup $desktopPath }
+    else { Run-Installer $package.setup }
     $installedRuntime = Join-Path $release 'lnwjud-runtime.exe'
-    $installedDesktop = (Resolve-Path -LiteralPath (Join-Path $release $desktopEntry)).Path
+    $installedDesktop = (Resolve-Path -LiteralPath $desktopPath).Path
     Verify-InstalledPayload $package $release
+    if ($ExerciseLegacyUpdater) {
+        $unexpectedLegacy = Start-Process -FilePath $package.setup -WindowStyle Hidden -ArgumentList '--updated /S --force-run' -Wait -PassThru
+        Require ($unexpectedLegacy.ExitCode -eq 5) "A legacy updater invocation accepted the already-native install (exit $($unexpectedLegacy.ExitCode))."
+    }
     Require ($shell.CreateShortcut($shortcut).TargetPath -ieq $installedDesktop) 'The Start menu did not switch to the native application.'
     Require ($shell.CreateShortcut($desktopShortcut).TargetPath -ieq $installedDesktop) 'The Desktop shortcut did not switch to the native application.'
     Run-Installer $package.setup
@@ -469,6 +505,7 @@ try {
         exercisedExistingMcpLauncher = $true
         restoredOriginalRegistry = $true
         exercisedDesktopFirstLaunch = [bool]$ExerciseDesktop
+        exercisedLegacyUpdaterRelaunch = [bool]$ExerciseLegacyUpdater
         deferredWhileOwnedMcpWasRunning = [bool]$ExerciseRunningGuard
         deferredWhenOwnedMcpStartedDuringActivation = [bool]$ExerciseRunningGuard
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'verified.json') -Encoding utf8

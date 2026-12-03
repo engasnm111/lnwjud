@@ -11,6 +11,16 @@
         "description": "Desktop uses the lnwjud 5.9.7 interface and icon in the system WebView. Rust manages the window, profile startup, and tool downloads."
       }
     },
+    "durableGoals": {
+      "th": {
+        "title": "ติดตาม Durable Goal ได้โดยไม่ต้องถือ Worker Lease",
+        "description": "Rust runtime เก็บแผน งาน Checkpoint และข้อมูลสำหรับทำงานต่อจากโปรไฟล์เดิม การอัปเดต Goal ใช้บัญชีเจ้าของและ revision ปัจจุบัน ส่วนการทำงานใน Workspace ยังคงตรวจสิทธิ์และป้องกันการชนกับ process ที่ทำงานอยู่"
+      },
+      "en": {
+        "title": "Durable Goals without Worker Leases",
+        "description": "The Rust runtime preserves existing plans, tasks, checkpoints, and resume context. Goal updates use the authenticated owner and current revision. Workspace operations continue to enforce permissions and protect running processes."
+      }
+    },
     "tunnel": {
       "th": {
         "title": "Tunnel อัปเดตแยกจากตัวแอป",
@@ -24,11 +34,11 @@
     "windowsUpgrade": {
       "th": {
         "title": "ปรับปรุงการลงทับบน Windows",
-        "description": "Setup เก็บกวาดไฟล์ดาวน์โหลดอัปเดต 5.x ที่ตรงกับแฮชของรุ่นทางการ บริการจัดการงานแยกประวัติงานที่จบแล้วจากงานที่ยังค้าง และระบบอัปเดตต้องได้รับการยืนยันว่า runtime หยุดบริการสำเร็จก่อนเริ่ม Setup"
+        "description": "Setup เก็บกวาดไฟล์ดาวน์โหลดอัปเดต 5.x ที่ตรงกับแฮชของรุ่นทางการ หน้าอัปเดตแสดงความคืบหน้าขณะดาวน์โหลด ตรวจ SHA-256 ก่อนแสดง 100% และรอให้ runtime หยุดบริการสำเร็จก่อนเริ่ม Setup"
       },
       "en": {
         "title": "Safer Windows upgrades",
-        "description": "Setup removes cached 5.x downloads that match official release hashes. The Windows service separates finished attempt history from active work. App updates require confirmed runtime shutdown before Setup."
+        "description": "Setup removes cached 5.x downloads that match official release hashes. The updater shows download progress, verifies SHA-256 before reporting 100%, and waits for confirmed runtime shutdown before Setup."
       }
     },
     "extensions": {

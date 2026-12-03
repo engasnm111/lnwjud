@@ -185,7 +185,7 @@ impl Broker {
                     process_store.mcp_processes.refresh_all();
                     process_store.desktop_processes.refresh_all();
                     if let Ok(mut host) = desktop.host.try_lock() {
-                        host.maintain_remote_mcp().await;
+                        host.maintain_desktop_services().await;
                     }
                 }
             })

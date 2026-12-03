@@ -3,6 +3,10 @@ Unicode true
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 
+!ifdef DESKTOP_PAYLOAD
+  !addplugindir /x86-unicode "${SHELL_PLUGIN_DIRECTORY}"
+!endif
+
 !ifdef FIXTURE_INSTALL_DIR
   !ifndef PRODUCT_ID
     !error "The isolated fixture requires its own registration ID"
@@ -78,6 +82,7 @@ Var AttemptReceipt
 Var FailureStep
 Var SetupLog
 Var UpdateRoot
+Var LegacyUpdaterRelaunch
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -182,6 +187,7 @@ Function .onInit
   StrCpy $RegistryView "64"
   ; Capture /D before either the fixture or registry can change $INSTDIR.
   StrCpy $UpdateRoot ""
+  StrCpy $LegacyUpdaterRelaunch "no"
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/oneclick-update" $1
@@ -228,6 +234,29 @@ Function .onInit
   ${If} $LegacyPath != ""
     StrCpy $INSTDIR "$LegacyPath"
   ${EndIf}
+  !ifdef DESKTOP_PAYLOAD
+    Push "updated"
+    StdUtils::TestParameter /NOUNLOAD
+    Pop $0
+    ${If} $0 == "true"
+      ; The electron-updater handoff is an upgrade of an existing 5.x install.
+      StrCpy $0 $LegacyVersion 2
+      ${If} $LegacyPath == ""
+      ${OrIf} $0 != "5."
+        SetErrorLevel 5
+        Abort
+      ${EndIf}
+      IfSilent +3
+      SetErrorLevel 5
+      Abort
+      Push "force-run"
+      StdUtils::TestParameter /NOUNLOAD
+      Pop $0
+      ${If} $0 == "true"
+        StrCpy $LegacyUpdaterRelaunch "yes"
+      ${EndIf}
+    ${EndIf}
+  !endif
 FunctionEnd
 
 !ifdef DESKTOP_PAYLOAD
@@ -626,6 +655,25 @@ Section "Install lnwjud"
         DetailPrint "Checking verified lnwjud 5.x updater downloads"
         nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --clean-windows-legacy-update-cache'
         Pop $0
+      ${EndIf}
+    !endif
+    !ifdef DESKTOP_PAYLOAD
+      ${If} $LegacyUpdaterRelaunch == "yes"
+        StrCpy $1 "--legacy-update-launch"
+        !ifdef FIXTURE_INSTALL_DIR
+          ${GetParent} "$INSTDIR" $2
+          StrCpy $1 '$1 --data-root $\"$2\native profile$\" --legacy-profile $\"$2\legacy profile$\" --ready-file $\"$2\legacy-updater-ready$\"'
+        !endif
+        ; Use the interactive shell rather than inheriting the installer's token.
+        Push "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}"
+        Push "open"
+        Push "$1"
+        StdUtils::ExecShellAsUser /NOUNLOAD
+        Pop $0
+        ${If} $0 != "ok"
+          !insertmacro SetupTrace "Installed ${RELEASE_ID}; the interactive Desktop launch was not confirmed: $0"
+          SetErrorLevel 7
+        ${EndIf}
       ${EndIf}
     !endif
 SectionEnd

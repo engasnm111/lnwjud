@@ -162,7 +162,6 @@ impl Policy {
             "bypassApplicationAuthorization": self.bypass,
             "invocationGuard": "ready",
             "operatingSystemAndRemotePolicyRemain": true,
-            "goalLeaseFenceRemains": true,
         })
     }
 
@@ -171,14 +170,12 @@ impl Policy {
         name: &str,
         arguments: &Map<String, Value>,
         available: bool,
-        rolling_fence: bool,
     ) -> Value {
         let mut result = json!({
             "tool": name,
             "profile": self.profile,
             "authorizationMode": if self.bypass { "full_bypass" } else { "standard" },
             "hostApprovalRequired": false,
-            "goalLeaseRequired": false,
             "sideEffectsStarted": false,
             "advisory": true,
         });
@@ -188,21 +185,6 @@ impl Policy {
             return result;
         };
         let write = matches!(name, "write_file" | "edit_file" | "restore_checkpoint");
-        let development_mutation = matches!(
-            name,
-            "shell"
-                | "process_start"
-                | "process_stop"
-                | "project_test"
-                | "project_build"
-                | "project_lint"
-                | "project_typecheck"
-        ) || (name == "git"
-            && !arguments
-                .get("operation")
-                .and_then(Value::as_str)
-                .is_some_and(|op| op.trim().eq_ignore_ascii_case("status")));
-        let goal_lease_required = (write || development_mutation) && rolling_fence;
         let protected = arguments
             .get("path")
             .and_then(Value::as_str)
@@ -214,14 +196,6 @@ impl Policy {
                 || decision == Decision::Ask);
         let (outcome, reason) = match decision {
             Decision::Deny => ("deny", "Denied by the active permission profile"),
-            _ if goal_lease_required && !arguments.contains_key("goalLease") => (
-                "deny",
-                "This rolling scheduled goal requires the current goalLease proof before workspace mutation",
-            ),
-            _ if goal_lease_required => (
-                "unknown",
-                "The exact Goal lease is checked at mutation dispatch",
-            ),
             Decision::Ask if !has_native_approval(name) => {
                 ("deny", "Host approval is unavailable for this operation")
             }
@@ -234,7 +208,6 @@ impl Policy {
         result["decision"] = json!(outcome);
         result["reason"] = json!(reason);
         result["hostApprovalRequired"] = json!(approval);
-        result["goalLeaseRequired"] = json!(goal_lease_required);
         result["mutationKind"] = json!(permission.mutation_kind());
         result
     }
@@ -307,6 +280,7 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
     Some(match name {
         "workspace_list"
         | "workspace_info"
+        | "workspace_writer_lease_status"
         | "workspace_tree"
         | "git_status"
         | "git_diff"
@@ -350,6 +324,9 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
         "write_file"
         | "edit_file"
         | "restore_checkpoint"
+        | "workspace_writer_lease_acquire"
+        | "workspace_writer_lease_renew"
+        | "workspace_writer_lease_release"
         | "engineering_start_task"
         | "engineering_inspect_diff"
         | "run_goal"

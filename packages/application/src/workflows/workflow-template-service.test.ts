@@ -47,16 +47,15 @@ describe('WorkflowTemplateService', () => {
   });
 });
 describe('WorkflowStartService', () => {
-  it('revalidates host draft and returns only acquired lease, no schedule or raw idempotency key', async () => {
+  it('revalidates the host draft and returns its Goal without enabling a schedule', async () => {
     const { root, templates } = await fixture();
     const prepared = await templates.prepare(actor, { workspaceId: 'ws', templateId: 'project-check', inputs: { projectPath: root, focus: 'build' } });
     if (!prepared.ok) throw new Error('prepare failed');
-    const runGoal = vi.fn().mockResolvedValue({ ok: true, value: { acquired: true, goalId: 'goal-1', leaseToken: 'token-1', leaseGeneration: 2 } });
+    const runGoal = vi.fn().mockResolvedValue({ ok: true, value: { acquired: true, goalId: 'goal-1' } });
     const goals = { getGoal: vi.fn().mockResolvedValue({ ok: false }), runGoal } as unknown as GoalContinuationService;
     const service = new WorkflowStartService(templates, goals);
     expect(await service.start(actor, { draft: prepared.value, idempotencyKey: 'private-key' })).toEqual({
-      ok: true, value: { goalId: 'goal-1', reused: false, workerState: 'attached', scheduledContinuation: 'off',
-        goalLease: { goalId: 'goal-1', leaseToken: 'token-1', leaseGeneration: 2 } },
+      ok: true, value: { goalId: 'goal-1', reused: false, scheduledContinuation: 'off' },
     });
     const invocation = JSON.stringify(runGoal.mock.calls[0]);
     expect(invocation).toContain('workflow:project-check:');

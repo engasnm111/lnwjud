@@ -20,7 +20,7 @@ import {
   ResourceSnapshotService,
   GoalRequestCancellationService,
   GoalTaskCancellationService,
-  GoalMutationFenceService,
+  GoalTaskLivenessService,
   ScheduledContinuationService,
   ProcessService,
   ProjectService,
@@ -225,7 +225,7 @@ export function createStdioMcpRuntime(
     { provider: 'shell', cancelForGoal: capabilityRuntime.shell.cancelForGoal.bind(capabilityRuntime.shell) },
   ]);
   const requestCancellation = new GoalRequestCancellationService();
-  const goalMutationFence = new GoalMutationFenceService(goalRepository, {
+  const goalTaskLiveness = new GoalTaskLivenessService(goalRepository, {
     taskStateReader: new RuntimeGoalManagedTaskStateReader({
       process: processService,
       codex: codexService,
@@ -255,7 +255,7 @@ export function createStdioMcpRuntime(
       ],
     }),
     scheduledContinuations: goalRepository,
-    workerLiveness: goalMutationFence,
+    workerLiveness: goalTaskLiveness,
     taskCancellation,
     requestCancellation,
   });
@@ -268,7 +268,7 @@ export function createStdioMcpRuntime(
     cloudflareToken,
   });
   const scheduledContinuationService = new ScheduledContinuationService(goalRepository, {
-    workerLiveness: goalMutationFence,
+    workerLiveness: goalTaskLiveness,
     automationResumes: automationRepository,
     workspaceWriterFence: workspaceWriterLease,
   });
@@ -351,7 +351,6 @@ export function createStdioMcpRuntime(
     workflowStart: new WorkflowStartService(new WorkflowTemplateService(workspaceRepository), goalService),
     goalRequestCancellation: requestCancellation,
     scheduledContinuations: scheduledContinuationService,
-    goalMutationFence,
     search: new SearchService(workspaceRepository),
     workspaceIndex,
     git: gitService,

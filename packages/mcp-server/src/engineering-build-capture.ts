@@ -12,7 +12,7 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const engineeringCaptureHandleSchema = z.object({
   workspaceId: identifier,
   observationId: identifier,
-  goalLease: z.object({ goalId: identifier, leaseToken: z.string().min(1).max(1024), leaseGeneration: z.number().int().nonnegative() }).strict(),
+  goalId: identifier,
   expectedRevision: z.number().int().nonnegative(),
   expectedUserIntentRevision: z.number().int().nonnegative(),
   userConfirmed: z.boolean().optional(),
@@ -36,8 +36,13 @@ const receiptSchema = z.object({
   artifactPath: z.string().min(1).max(4096), artifactRole: z.enum(['worker_bundle', 'static_manifest', 'container_digest', 'library_archive', 'desktop_installer', 'none']),
   completedAt: z.iso.datetime(), provider: z.enum(['local', 'cloudflare_worker']), worker: workerTarget.optional(),
 }).strict().transform(({ worker, ...receipt }): EngineeringBuildReceipt => ({ ...receipt, ...(worker === undefined ? {} : { worker }) }));
-const signedPayloadSchema = z.object({ schemaVersion: z.literal(1), goalId: identifier, userIntentRevision: z.number().int().nonnegative(), leaseGeneration: z.number().int().nonnegative(), commandDigest: digest, processId: identifier, receipt: receiptSchema }).strict();
+const signedPayloadSchema = z.object({ schemaVersion: z.literal(1), goalId: identifier, userIntentRevision: z.number().int().nonnegative(), commandDigest: digest, processId: identifier, receipt: receiptSchema }).strict();
 type SignedPayload = z.infer<typeof signedPayloadSchema>;
+// Verify the original signed bytes before projecting older evidence onto the current schema.
+const storedPayloadSchema = signedPayloadSchema.extend({ leaseGeneration: z.number().int().nonnegative().optional() }).transform((payload): SignedPayload => {
+  delete payload.leaseGeneration;
+  return payload;
+});
 const envelopeSchema = z.object({ payload: z.string().max(16_384), signature: digest }).strict();
 const moduleName = z.string().min(1).max(256).refine((value) => value !== 'metadata' && !value.includes('\\') && !value.startsWith('/') && value.split('/').every((part) => part !== '' && part !== '.' && part !== '..') && [...value].every((character) => character.charCodeAt(0) >= 32 && character.charCodeAt(0) !== 127 && character !== '"'));
 const bundleSchema = z.object({
@@ -47,7 +52,7 @@ const bundleSchema = z.object({
 }).strict();
 
 export interface EngineeringBuildCaptureOptions {
-  readonly goals: Pick<GoalContinuationService, 'validateGoalLease'>;
+  readonly goals: Pick<GoalContinuationService, 'requireActiveGoal'>;
   readonly receipts: Pick<GoalRepository, 'recordDeliveryReceipt' | 'getDeliveryReceipt' | 'getById'>;
   readonly process: Pick<ProcessService, 'start' | 'status'>;
   readonly workspaceRoot: (workspaceId: string) => string | undefined | Promise<string | undefined>;
@@ -59,7 +64,6 @@ interface BuildAttempt {
   readonly goalId: string;
   readonly workspaceId: string;
   readonly userIntentRevision: number;
-  readonly leaseGeneration: number;
   readonly contractDigest: string;
   readonly sourceDigest: string;
   readonly commandDigest: string;
@@ -88,14 +92,14 @@ export class EngineeringBuildCaptureService {
       if (!inside(root, cwd)) throw new CaptureFailure('INVALID_INPUT', 'Build working directory must remain inside the workspace');
       const command = { executable: request.executable, args: request.args, cwd, ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }) };
       const commandDigest = hash(JSON.stringify(command));
-      const binding = { goalId: request.goalLease.goalId, workspaceId: request.workspaceId, userIntentRevision: request.expectedUserIntentRevision, leaseGeneration: request.goalLease.leaseGeneration, commandDigest, sourceDigest: contract.sourceDigest, contractDigest: contract.digest, artifactPath };
+      const binding = { goalId: request.goalId, workspaceId: request.workspaceId, userIntentRevision: request.expectedUserIntentRevision, commandDigest, sourceDigest: contract.sourceDigest, contractDigest: contract.digest, artifactPath };
       await this.persist(actor, request, 'reserved', JSON.stringify(binding), true);
       await this.persist(actor, request, 'attempted_unresolved', JSON.stringify(binding));
       const started = await this.options.process.start(actor, request.workspaceId, { ...command, ...(request.userConfirmed === undefined ? {} : { userConfirmed: request.userConfirmed }) }, signal, authorization);
       if (!started.ok) throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', `Build did not start (${started.error.code}); this observation ID is reserved and cannot be replayed`);
       const sourceDigest = contract.sourceDigest;
       if (sourceDigest === undefined) throw new CaptureFailure('ENGINEERING_SOURCE_CHANGED', 'Source snapshot is unavailable');
-      this.attempts.set(request.observationId, { goalId: request.goalLease.goalId, workspaceId: request.workspaceId, userIntentRevision: request.expectedUserIntentRevision, leaseGeneration: request.goalLease.leaseGeneration, contractDigest: contract.digest, sourceDigest, commandDigest, artifactPath, processId: started.value.processId });
+      this.attempts.set(request.observationId, { goalId: request.goalId, workspaceId: request.workspaceId, userIntentRevision: request.expectedUserIntentRevision, contractDigest: contract.digest, sourceDigest, commandDigest, artifactPath, processId: started.value.processId });
       await this.persist(actor, request, 'dispatched_unresolved', JSON.stringify({ ...binding, processId: started.value.processId }));
       return { observationId: request.observationId, processId: started.value.processId };
     });
@@ -106,13 +110,13 @@ export class EngineeringBuildCaptureService {
       const request = engineeringCaptureHandleSchema.parse(raw);
       const { root, contract } = await this.current(actor, request);
       const completed = await this.readSigned(request.workspaceId, request.observationId);
-      if (completed !== undefined && completed.goalId === request.goalLease.goalId && completed.receipt.provider === 'local') {
+      if (completed !== undefined && completed.goalId === request.goalId && completed.receipt.provider === 'local') {
         this.matches(completed.receipt, contract);
         if (hash(await artifactBytes(root, completed.receipt.artifactPath)) !== completed.receipt.artifactDigest) throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', 'Artifact changed since the captured build');
         return completed.receipt;
       }
       const attempt = this.attempts.get(request.observationId);
-      if (attempt === undefined || attempt.goalId !== request.goalLease.goalId || attempt.workspaceId !== request.workspaceId || attempt.userIntentRevision !== request.expectedUserIntentRevision || attempt.leaseGeneration !== request.goalLease.leaseGeneration || attempt.contractDigest !== contract.digest || attempt.sourceDigest !== contract.sourceDigest) throw new CaptureFailure('CONFLICT', 'Build attempt is unavailable or stale; unknown attempts cannot be replayed or adopted after restart');
+      if (attempt === undefined || attempt.goalId !== request.goalId || attempt.workspaceId !== request.workspaceId || attempt.userIntentRevision !== request.expectedUserIntentRevision || attempt.contractDigest !== contract.digest || attempt.sourceDigest !== contract.sourceDigest) throw new CaptureFailure('CONFLICT', 'Build attempt is unavailable or stale; unknown attempts cannot be replayed or adopted after restart');
       const status = await this.options.process.status(actor, request.workspaceId, attempt.processId);
       if (!status.ok || status.value.state !== 'exited' || status.value.exitCode !== 0 || status.value.finishedAt === undefined) throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', 'Build must have host-verified successful terminal process status before completion');
       const bytes = await artifactBytes(root, attempt.artifactPath);
@@ -120,7 +124,7 @@ export class EngineeringBuildCaptureService {
       if (contract.artifactRole === 'unresolved' || contract.artifactRole === 'none') throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', 'A supported artifact role is required');
       const receipt: EngineeringBuildReceipt = { id: request.observationId, workspaceId: request.workspaceId, sourceDigest: attempt.sourceDigest, artifactDigest: hash(bytes), contractDigest: contract.digest, artifactPath: attempt.artifactPath, artifactRole: contract.artifactRole, completedAt: status.value.finishedAt, provider: 'local' };
       await this.current(actor, request);
-      await this.signAndPersist(actor, request, { schemaVersion: 1, goalId: attempt.goalId, userIntentRevision: attempt.userIntentRevision, leaseGeneration: attempt.leaseGeneration, commandDigest: attempt.commandDigest, processId: attempt.processId, receipt });
+      await this.signAndPersist(actor, request, { schemaVersion: 1, goalId: attempt.goalId, userIntentRevision: attempt.userIntentRevision, commandDigest: attempt.commandDigest, processId: attempt.processId, receipt });
       this.attempts.delete(request.observationId);
       return receipt;
     });
@@ -131,7 +135,7 @@ export class EngineeringBuildCaptureService {
       const request = engineeringUploadWorkerSchema.parse(raw);
       const { root, contract } = await this.current(actor, request);
       const build = await this.readSigned(request.workspaceId, request.buildObservationId);
-      if (build === undefined || build.goalId !== request.goalLease.goalId || build.receipt.provider !== 'local') throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', 'A signed local build receipt from this Goal is required');
+      if (build === undefined || build.goalId !== request.goalId || build.receipt.provider !== 'local') throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', 'A signed local build receipt from this Goal is required');
       this.matches(build.receipt, contract);
       const target = contract.workerTarget;
       if (contract.artifactRole !== 'worker_bundle' || target === undefined) throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', 'The current contract must specify a Cloudflare Worker target');
@@ -141,7 +145,7 @@ export class EngineeringBuildCaptureService {
       const token = await this.options.cloudflareToken();
       if (token === undefined || token.length === 0) throw new CaptureFailure('UNSUPPORTED_PLATFORM', 'Configure CLOUDFLARE_API_TOKEN in the host before uploading a Worker version');
       const completed = await this.readSigned(request.workspaceId, request.observationId);
-      if (completed !== undefined && completed.goalId === request.goalLease.goalId && completed.receipt.provider === 'cloudflare_worker') {
+      if (completed !== undefined && completed.goalId === request.goalId && completed.receipt.provider === 'cloudflare_worker') {
         this.matches(completed.receipt, contract);
         if (completed.receipt.artifactDigest !== build.receipt.artifactDigest || completed.commandDigest !== build.commandDigest || completed.processId !== build.processId) throw new CaptureFailure('CONFLICT', 'Upload observation is already bound to another captured build');
         return completed.receipt;
@@ -160,7 +164,7 @@ export class EngineeringBuildCaptureService {
       const receipt: EngineeringBuildReceipt = { ...build.receipt, id: request.observationId, completedAt: new Date().toISOString(), provider: 'cloudflare_worker', worker: { ...target, versionId: version.id, scriptEtag: version.resources.script.etag } };
       await this.current(actor, request);
       if (hash(await artifactBytes(root, receipt.artifactPath)) !== receipt.artifactDigest) throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', 'Artifact changed during upload; inspect the reserved attempt before starting new work');
-      await this.signAndPersist(actor, request, { ...build, leaseGeneration: request.goalLease.leaseGeneration, receipt });
+      await this.signAndPersist(actor, request, { ...build, receipt });
       return receipt;
     });
   }
@@ -177,7 +181,7 @@ export class EngineeringBuildCaptureService {
       const actual = createHmac('sha256', await this.key()).update(envelope.payload).digest();
       const supplied = Buffer.from(envelope.signature, 'hex');
       if (!timingSafeEqual(actual, supplied)) return undefined;
-      const payload = signedPayloadSchema.parse(JSON.parse(envelope.payload));
+      const payload = storedPayloadSchema.parse(JSON.parse(envelope.payload));
       const goal = await this.options.receipts.getById(row.goalId);
       if (payload.goalId !== row.goalId || row.id !== observationId || payload.receipt.id !== observationId || payload.receipt.workspaceId !== workspaceId || goal?.workspaceId !== workspaceId || payload.userIntentRevision !== row.basedOnUserIntentRevision || goal.userIntentRevision !== payload.userIntentRevision || goal.engineering?.contract?.digest !== payload.receipt.contractDigest) return undefined;
       return payload;
@@ -185,10 +189,10 @@ export class EngineeringBuildCaptureService {
   }
 
   private async current(actor: FileActor, request: CaptureHandle): Promise<{ root: string; contract: EngineeringDeliveryContract }> {
-    const validated = await this.options.goals.validateGoalLease(actor, { goalId: request.goalLease.goalId, leaseToken: request.goalLease.leaseToken });
-    if (!validated.ok) throw new CaptureFailure('CONFLICT', 'Goal lease is invalid; reacquire the current lease before retrying');
+    const validated = await this.options.goals.requireActiveGoal(actor, request.goalId);
+    if (!validated.ok) throw new CaptureFailure('CONFLICT', validated.error.message);
     const goal = validated.value;
-    if (goal.status !== 'active' || goal.workspaceId !== request.workspaceId || goal.revision !== request.expectedRevision || goal.userIntentRevision !== request.expectedUserIntentRevision || goal.leaseGeneration !== request.goalLease.leaseGeneration) throw new CaptureFailure('CONFLICT', 'Goal generation, revision, or user intent changed');
+    if (goal.status !== 'active' || goal.workspaceId !== request.workspaceId || goal.revision !== request.expectedRevision || goal.userIntentRevision !== request.expectedUserIntentRevision) throw new CaptureFailure('CONFLICT', 'Goal revision or user intent changed');
     const contract = goal.engineering?.contract;
     const configuredRoot = await this.options.workspaceRoot(request.workspaceId);
     if (contract === undefined || contract.sourceDigest === undefined || configuredRoot === undefined) throw new CaptureFailure('ENGINEERING_EVIDENCE_REJECTED', 'Prepare an Engineering delivery contract with a readable source snapshot first');
@@ -206,10 +210,10 @@ export class EngineeringBuildCaptureService {
     await this.current(actor, request);
     const write = this.options.receipts.recordDeliveryReceipt;
     if (write === undefined) throw new CaptureFailure('UNSUPPORTED_PLATFORM', 'Durable Goal receipt storage is unavailable');
-    const goal = await this.options.receipts.getById(request.goalLease.goalId);
-    if (goal?.leaseOwnerSessionId === undefined) throw new CaptureFailure('CONFLICT', 'Goal lease ownership is unavailable');
-    await write.call(this.options.receipts, { id: request.observationId, goalId: request.goalLease.goalId, channel: CHANNEL, state, basedOnUserIntentRevision: request.expectedUserIntentRevision, now: new Date().toISOString(), createOnly,
-      mutationFence: { ownerClientId: goal.ownerClientId, ownerSessionId: goal.leaseOwnerSessionId, leaseTokenHash: hash(request.goalLease.leaseToken), leaseGeneration: request.goalLease.leaseGeneration, expectedRevision: request.expectedRevision },
+    const goal = await this.options.receipts.getById(request.goalId);
+    if (goal === null) throw new CaptureFailure('CONFLICT', 'Goal no longer exists');
+    await write.call(this.options.receipts, { id: request.observationId, goalId: request.goalId, channel: CHANNEL, state, basedOnUserIntentRevision: request.expectedUserIntentRevision, now: new Date().toISOString(), createOnly,
+      goalRevision: { ownerClientId: goal.ownerClientId, expectedRevision: request.expectedRevision },
       ...(detail === undefined ? {} : { detail }) });
   }
 

@@ -16,7 +16,7 @@ use crate::{
     Result, RuntimeError,
     file_checkpoints::{self, RestoreCheckpoint},
     files::WorkspaceFiles,
-    goals::{GoalLeaseProof, require_no_rolling_mutation_owner, verify_file_mutation_lease},
+    migration::verify_migrated_writes_settled,
     store::Store,
 };
 
@@ -35,7 +35,6 @@ pub(crate) struct WriteFile {
     expected_sha256: Option<String>,
     #[schemars(length(min = 36, max = 36))]
     approval_id: Option<String>,
-    goal_lease: Option<GoalLeaseProof>,
     #[serde(skip)]
     #[schemars(skip)]
     require_approval: bool,
@@ -54,7 +53,6 @@ pub(crate) struct EditFile {
     _user_confirmed: bool,
     #[schemars(length(min = 36, max = 36))]
     approval_id: Option<String>,
-    goal_lease: Option<GoalLeaseProof>,
 }
 
 #[derive(Serialize)]
@@ -123,7 +121,6 @@ pub(crate) fn edit(
             _user_confirmed: request._user_confirmed,
             expected_sha256: Some(hex::encode(Sha256::digest(before.as_bytes()))),
             approval_id: request.approval_id,
-            goal_lease: request.goal_lease,
             require_approval: false,
         },
     )?;
@@ -166,7 +163,6 @@ pub(crate) fn restore(
             _user_confirmed: false,
             expected_sha256: Some(checkpoint.replacement_sha256),
             approval_id: request.approval_id,
-            goal_lease: request.goal_lease,
             require_approval: true,
         },
     )
@@ -199,7 +195,6 @@ pub(crate) fn restore_confirmed(
             _user_confirmed: true,
             expected_sha256: Some(checkpoint.replacement_sha256),
             approval_id: None,
-            goal_lease: None,
             require_approval: false,
         },
     )
@@ -293,7 +288,7 @@ pub(crate) fn write(
     let id = &files.workspace().id;
     let mut database = store.connection()?;
     let tx = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    verify_file_mutation_lease(&tx, id, actor, request.goal_lease.as_ref())?;
+    verify_migrated_writes_settled(&tx, id)?;
     if store.desktop_processes.blocks_workspace_mutation(id) {
         return Err(RuntimeError::Conflict(
             "A Desktop managed process is still active in this workspace".to_owned(),
@@ -349,12 +344,7 @@ pub(crate) fn write(
             .as_ref()
             .map(|file| file.sha256.as_str())
             .unwrap_or("missing");
-        let mut binding = Sha256::new();
-        binding.update(format!("{digest}:{before}"));
-        if let Some(lease) = &request.goal_lease {
-            binding.update(format!("\0{}\0{}", lease.goal_id, lease.lease_generation));
-        }
-        let binding = hex::encode(binding.finalize());
+        let binding = hex::encode(Sha256::digest(format!("{digest}:{before}")));
         let approval = request
             .approval_id
             .as_deref()
@@ -479,7 +469,7 @@ pub(crate) fn authorize_action(
         .map_err(|_| RuntimeError::Input("Invalid approval ID".to_owned()))?;
     let mut connection = store.connection()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    require_no_rolling_mutation_owner(&transaction, workspace)?;
+    verify_migrated_writes_settled(&transaction, workspace)?;
     if store.legacy_writer_is_active(workspace)? {
         return Err(RuntimeError::Conflict(
             "A writer from the previous profile still owns this workspace".to_owned(),
@@ -649,7 +639,6 @@ mod tests {
             expected_sha256: None,
             require_approval: false,
             approval_id: approval_id.map(|id| id.to_string()),
-            goal_lease: None,
         };
         let Err(RuntimeError::ApprovalRequired(id)) =
             write(&store, &files, "owner", request("สวัสดี", None))
@@ -692,123 +681,49 @@ mod tests {
     }
 
     #[test]
-    fn rolling_write_requires_the_exact_goal_generation_even_with_full_permissions() -> Result<()> {
+    fn scheduled_goal_does_not_require_worker_credentials_for_file_edit() -> Result<()> {
         use crate::profile_ipc::STDIO_ACTOR;
-        use serde_json::{Value, json};
-
+        use serde_json::json;
         let project = tempfile::tempdir()?;
         let profile = tempfile::tempdir()?;
         let store = Store::open(profile.path())?;
         let workspace = store.register_workspace(project.path())?;
         let files = WorkspaceFiles::open(workspace.clone())?;
-        let new_goal = |key: &str| {
-            let input =
-                serde_json::from_value(json!({ "goalKey": key, "objective": "Edit fixture" }))
-                    .unwrap();
-            store.run_goal(&workspace.id, STDIO_ACTOR, input)
-        };
-        let goal = new_goal("mutation-owner")?;
-        let other = new_goal("different-goal")?;
-        let id = goal["goalId"].as_str().expect("goal ID");
-        let proof = |goal: &Value| {
-            json!({
-                "goalId": goal["goalId"], "leaseToken": goal["leaseToken"],
-                "leaseGeneration": goal["leaseGeneration"]
-            })
-        };
-        let database = store.connection()?;
-        database.execute_batch(
-            "CREATE TABLE goal_scheduled_continuations (goal_id TEXT NOT NULL, status TEXT NOT NULL);
-             CREATE TABLE goal_fenced_mutation_calls (goal_id TEXT NOT NULL, completed_at TEXT);
-             INSERT INTO settings VALUES ('stdio_permission_profile', 'full');"
+        let goal = store.run_goal(
+            &workspace.id,
+            STDIO_ACTOR,
+            serde_json::from_value(json!({"goalKey":"scheduled","objective":"Edit fixture"}))
+                .unwrap(),
         )?;
-        database.execute(
-            "INSERT INTO goal_scheduled_continuations VALUES (?1, 'scheduled')",
+        let id = goal["goalId"].as_str().unwrap();
+        let db = store.connection()?;
+        db.execute_batch("CREATE TABLE goal_scheduled_continuations (goal_id TEXT NOT NULL,status TEXT NOT NULL);
+            CREATE TABLE goal_fenced_mutation_calls (goal_id TEXT NOT NULL, completed_at TEXT);
+            INSERT INTO settings VALUES ('stdio_permission_profile','full');")?;
+        db.execute(
+            "INSERT INTO goal_scheduled_continuations VALUES (?1,'scheduled')",
             [id],
         )?;
-        drop(database);
-
-        let call = |file: &str, lease: Option<Value>, approval: Option<String>| {
-            let request = serde_json::from_value(json!({
-                "path": file, "content": "verified write", "userConfirmed": true,
-                "goalLease": lease, "approvalId": approval,
-            }))
-            .unwrap();
-            write(&store, &files, STDIO_ACTOR, request)
+        drop(db);
+        let call = |path: &str| {
+            write(
+                &store,
+                &files,
+                STDIO_ACTOR,
+                serde_json::from_value(
+                    json!({"path":path,"content":"verified write","userConfirmed":true}),
+                )
+                .unwrap(),
+            )
         };
-        assert!(matches!(
-            call("new.md", None, None),
-            Err(RuntimeError::Conflict(_))
-        ));
-        assert!(matches!(
-            call("new.md", Some(proof(&other)), None),
-            Err(RuntimeError::Conflict(_))
-        ));
-        let mut wrong = proof(&goal);
-        wrong["leaseToken"] = "a-different-token".into();
-        assert!(matches!(
-            call("new.md", Some(wrong), None),
-            Err(RuntimeError::Conflict(_))
-        ));
-        assert!(call("new.md", Some(proof(&goal)), None)?.created);
-        assert_eq!(
-            std::fs::read_to_string(project.path().join("new.md"))?,
-            "verified write"
-        );
-
-        let database = store.connection()?;
-        database.execute(
-            "INSERT INTO goal_fenced_mutation_calls VALUES (?1, NULL)",
-            [id],
-        )?;
-        drop(database);
-        assert!(matches!(
-            call("blocked.md", Some(proof(&goal)), None),
-            Err(RuntimeError::Conflict(_))
-        ));
-        assert!(!project.path().join("blocked.md").exists());
-        let database = store.connection()?;
-        database.execute_batch(
-            "UPDATE goal_fenced_mutation_calls SET completed_at = '2026-11-30T00:00:00Z';
-             DELETE FROM settings WHERE key = 'stdio_permission_profile';",
-        )?;
-        drop(database);
-        let Err(RuntimeError::ApprovalRequired(approval)) =
-            call("queued.md", Some(proof(&goal)), None)
-        else {
-            panic!("expected a generation-bound local approval");
-        };
-        decide(&store, Uuid::parse_str(&approval).unwrap(), true)?;
-        let replacement = "the replacement fixture goal lease token";
-        let replacement_hash = hex::encode(Sha256::digest(replacement));
+        assert!(call("new.md")?.created);
+        // Real unresolved migrated mutations remain fenced, not a timer.
         store.connection()?.execute(
-            "UPDATE goals SET lease_generation = lease_generation + 1, lease_token_hash = ?2 WHERE id = ?1",
-            (id, replacement_hash),
+            "INSERT INTO goal_fenced_mutation_calls VALUES (?1,NULL)",
+            [id],
         )?;
-        assert!(matches!(
-            call("queued.md", Some(proof(&goal)), Some(approval.clone())),
-            Err(RuntimeError::Conflict(_))
-        ));
-        let mut current = proof(&goal);
-        current["leaseGeneration"] = (goal["leaseGeneration"].as_i64().unwrap() + 1).into();
-        current["leaseToken"] = replacement.into();
-        assert!(matches!(
-            call("queued.md", Some(current.clone()), Some(approval)),
-            Err(RuntimeError::Denied(_))
-        ));
-        assert!(!project.path().join("queued.md").exists());
-
-        let checkpoint = serde_json::from_value(json!({
-            "goalId": id, "leaseToken": replacement, "expectedRevision": goal["revision"],
-            "currentPhase": "Validated", "nextAction": "Resume this Goal", "summary": "Hand off verified work",
-            "blockers": [], "evidence": [], "stepUpdates": [], "releaseLease": true,
-        })).unwrap();
-        let state = store.checkpoint_goal(&workspace.id, STDIO_ACTOR, checkpoint)?;
-        assert_eq!(state["currentPhase"], "Validated");
-        assert!(matches!(
-            call("queued.md", Some(current), None),
-            Err(RuntimeError::Conflict(_))
-        ));
+        assert!(matches!(call("blocked.md"), Err(RuntimeError::Conflict(_))));
+        assert!(!project.path().join("blocked.md").exists());
         Ok(())
     }
 
@@ -829,7 +744,6 @@ mod tests {
             expected_sha256: None,
             require_approval: false,
             approval_id: None,
-            goal_lease: None,
         };
         {
             let connection = store.connection()?;

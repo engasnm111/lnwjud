@@ -17,7 +17,6 @@ interface IntegrationFixture {
   readonly goals: GoalContinuationService;
   readonly service: AutomationService;
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly runId: string;
 }
 
@@ -144,9 +143,9 @@ async function fixture(input: {
   });
   const started = await goals.runGoal(actor, {
     workspaceId: 'workspace-a', goalKey: 'automation-goal-integration', objective: 'Run automation safely.',
-    plan: { steps: [{ id: 'goal-build', title: 'Build' }] }, leaseSeconds: 600,
+    plan: { steps: [{ id: 'goal-build', title: 'Build' }] },
   });
-  if (!started.ok || started.value.leaseToken === undefined) throw new Error('failed to start goal');
+  if (!started.ok) throw new Error('failed to start goal');
   const dispatch: AutomationDispatchPort = {
     launch: vi.fn(async () => ok({ presence: 'found', state: 'running', observedAt: now })),
     observe: vi.fn(async () => ok({ presence: 'found', state: 'completed', terminalState: 'completed:0', observedAt: now })),
@@ -171,7 +170,7 @@ async function fixture(input: {
     now: (): Date => new Date(now), idFactory: (): string => 'run-a',
   });
   const created = await service.createRun(actor, {
-    workspaceId: 'workspace-a', goalId: started.value.goalId, leaseToken: started.value.leaseToken,
+    workspaceId: 'workspace-a', goalId: started.value.goalId,
     plan: { milestones: input.milestones },
   });
   if (!created.ok) throw new Error(created.error.message);
@@ -180,14 +179,13 @@ async function fixture(input: {
     goals,
     service,
     goalId: started.value.goalId,
-    leaseToken: started.value.leaseToken,
     runId: created.value.run.id,
   };
 }
 
 function mutation(f: IntegrationFixture, expectedRevision: number): MutateAutomationRunRequest {
   return {
-    workspaceId: 'workspace-a', runId: f.runId, leaseToken: f.leaseToken, expectedRevision, userConfirmed: true,
+    workspaceId: 'workspace-a', runId: f.runId, expectedRevision, userConfirmed: true,
   } as const;
 }
 

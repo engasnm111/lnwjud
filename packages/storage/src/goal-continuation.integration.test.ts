@@ -1,12 +1,10 @@
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { GoalContinuationService } from '@lnwjud/application';
 import { ScheduledContinuationService } from '@lnwjud/application';
 import type { FileActor, GoalRequestCancellationPort, GoalTaskCancellationPort } from '@lnwjud/application';
-import type { ScheduledContinuationWorkerLiveness } from '@lnwjud/domain';
 import type { Workspace } from '@lnwjud/workspace';
 import { SqliteDatabase } from './database.js';
 import { SqliteGoalRepository } from './goal-repository.js';
@@ -78,7 +76,6 @@ const createRequest = {
       { id: 'verify', title: 'Run verification' },
     ],
   },
-  leaseSeconds: 60,
 } as const;
 
 describe('engineering platform persistence', () => {
@@ -158,10 +155,10 @@ describe('workflow metadata compatibility', () => {
     const request = { ...createRequest, goalKey: 'workflow:project-check:abc123', workflow };
     const created = await runtime.service.runGoal(actor('workflow-test'), request);
     expect(created.ok).toBe(true);
-    if (!created.ok || !created.value.leaseToken) throw new Error('expected acquired workflow Goal');
+    if (!created.ok) throw new Error('expected acquired workflow Goal');
     expect((await runtime.repository.getById(created.value.goalId))?.workflow).toEqual(workflow);
     const replay = await runtime.service.runGoal(actor('workflow-test'), request);
-    expect(replay).toMatchObject({ ok: true, value: { acquired: false, goalId: created.value.goalId } });
+    expect(replay).toMatchObject({ ok: true, value: { acquired: true, goalId: created.value.goalId } });
     const changed = await runtime.service.runGoal(actor('workflow-test'), {
       ...request, workflow: { ...workflow, inputDigest: 'c'.repeat(64) },
     });
@@ -170,7 +167,7 @@ describe('workflow metadata compatibility', () => {
     runtime.database.connection.prepare('UPDATE goals SET workflow_json = ? WHERE id = ?')
       .run(JSON.stringify(future), created.value.goalId);
     const checkpointed = await runtime.service.checkpointGoal(actor('workflow-test'), {
-      goalId: created.value.goalId, leaseToken: created.value.leaseToken,
+      goalId: created.value.goalId,
       expectedRevision: created.value.revision, currentPhase: 'verify',
       summary: 'Preserve future metadata', stepUpdates: [], nextAction: 'continue',
       blockers: [], evidence: [], activeTaskIds: [],
@@ -184,6 +181,60 @@ describe('workflow metadata compatibility', () => {
 });
 
 describe('durable goal continuation persistence', () => {
+  it('upgrades a profile with an old worker record and retains Goal, checkpoint and tracked task data', async () => {
+    const { filename, workspace } = await fixture();
+    const now = (): Date => new Date('2026-08-26T00:00:00.000Z');
+    const prior = await open(filename, workspace, now);
+    const started = await prior.service.runGoal(actor('session-a'), createRequest);
+    if (!started.ok) throw new Error(started.error.message);
+    const goalId = started.value.goalId;
+    const saved = await prior.service.checkpointGoal(actor('session-a'), {
+      goalId, expectedRevision: 0, currentPhase: 'validation', summary: 'Saved the running check',
+      blockers: [], evidence: [], nextAction: 'Read the terminal result', stepUpdates: [],
+      trackedTasks: [{ taskId: 'test-process', provider: 'process', role: 'blocking_job', cancelWithGoal: true }],
+    });
+    if (!saved.ok) throw new Error(saved.error.message);
+    prior.database.connection.exec(`
+      ALTER TABLE goals ADD COLUMN lease_owner_client_id TEXT;
+      ALTER TABLE goals ADD COLUMN lease_owner_session_id TEXT;
+      ALTER TABLE goals ADD COLUMN lease_token_hash TEXT;
+      ALTER TABLE goals ADD COLUMN lease_duration_seconds INTEGER;
+      ALTER TABLE goals ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE goals ADD COLUMN lease_activity_seq INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE goals ADD COLUMN lease_heartbeat_at TEXT;
+      ALTER TABLE goals ADD COLUMN lease_expires_at TEXT;
+      ALTER TABLE goal_scheduled_continuations ADD COLUMN orphan_probe_started_at TEXT;
+      ALTER TABLE goal_scheduled_continuations ADD COLUMN orphan_probe_lease_generation INTEGER;
+      ALTER TABLE goal_scheduled_continuations ADD COLUMN orphan_probe_activity_seq INTEGER;
+      UPDATE goals SET lease_token_hash = 'historical-fixture', lease_expires_at = '2099-01-01T00:00:00Z';
+      DELETE FROM schema_migrations WHERE id = '027_retire_goal_worker_state';
+      UPDATE runtime_compatibility SET minimum_reader = 3 WHERE scope = 'goal_contract';
+    `);
+    prior.database.close();
+
+    const upgraded = await open(filename, workspace, now);
+    try {
+      expect(upgraded.database.connection.prepare(
+        "SELECT name FROM pragma_table_info('goals') WHERE name GLOB 'lease_*'",
+      ).all()).toEqual([]);
+      expect(upgraded.database.connection.prepare(
+        "SELECT name FROM pragma_table_info('goal_scheduled_continuations') WHERE name GLOB 'orphan_probe_*'",
+      ).all()).toEqual([]);
+      const actual = await upgraded.service.getGoal(actor('session-b'), { goalId });
+      expect(actual).toMatchObject({ ok: true, value: {
+        revision: 1, trackedTasks: saved.value.trackedTasks,
+        lastCheckpoint: { summary: 'Saved the running check' },
+      } });
+      const resumed = await upgraded.service.checkpointGoal(actor('session-b'), {
+        goalId, expectedRevision: 1, currentPhase: 'validation', summary: 'Resumed after upgrade',
+        blockers: [], evidence: [], nextAction: 'Read the terminal result', stepUpdates: [],
+      });
+      expect(resumed).toMatchObject({ ok: true, value: { revision: 2, trackedTasks: saved.value.trackedTasks } });
+    } finally {
+      upgraded.database.close();
+    }
+  });
+
   it('creates once, is idempotent by workspace + goalKey, and resumes after a runtime/database restart', async () => {
     const { filename, workspace } = await fixture();
     let now = new Date('2026-08-26T00:00:00.000Z');
@@ -192,23 +243,22 @@ describe('durable goal continuation persistence', () => {
     expect(created).toMatchObject({ ok: true, value: { acquired: true, goalKey: createRequest.goalKey, revision: 0 } });
     if (!created.ok) throw new Error('goal create failed');
     const goalId = created.value.goalId;
-    const leaseToken = created.value.leaseToken;
-    expect(leaseToken).toEqual(expect.any(String));
+    expect('leaseToken' in created.value).toBe(false);
 
     const duplicate = await first.service.runGoal(actor('session-a'), createRequest);
-    expect(duplicate).toMatchObject({ ok: true, value: { acquired: false, goalId, retryAfterSeconds: expect.any(Number) } });
+    expect(duplicate).toMatchObject({ ok: true, value: { acquired: true, goalId, revision: 0 } });
     expect((await first.repository.list({ ownerClientId: actor('session-a').clientId, workspaceId: workspace.id, limit: 20 }))).toHaveLength(1);
     first.database.close();
 
     now = new Date('2026-08-26T00:01:01.000Z');
     const second = await open(filename, workspace, () => now);
-    const resumed = await second.service.runGoal(actor('session-b'), { workspaceId: workspace.id, goalKey: createRequest.goalKey, leaseSeconds: 60 });
+    const resumed = await second.service.runGoal(actor('session-b'), { workspaceId: workspace.id, goalKey: createRequest.goalKey });
     expect(resumed).toMatchObject({ ok: true, value: { acquired: true, goalId, revision: 0 } });
-    expect(resumed.ok && resumed.value.leaseToken).not.toBe(leaseToken);
+    expect(resumed.ok && 'leaseToken' in resumed.value).toBe(false);
     second.database.close();
   });
 
-  it('reports an unfinished completion precondition instead of a false stale-CAS conflict after runGoal reacquires the lease', async () => {
+  it('reports an unfinished completion precondition instead of a false stale-CAS conflict after reopening the Goal', async () => {
     const { filename, workspace } = await fixture();
     const now = new Date('2026-08-26T00:00:00.000Z');
     const runtime = await open(filename, workspace, () => now);
@@ -217,11 +267,10 @@ describe('durable goal continuation persistence', () => {
         ...createRequest,
         acceptanceCriteria: [{ id: 'release-ready', title: 'Release evidence is complete' }],
       });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+      if (!created.ok) throw new Error('goal create failed');
 
       const checkpointed = await runtime.service.checkpointGoal(actor('session-a'), {
         goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
         expectedRevision: created.value.revision,
         currentPhase: 'completed',
         summary: 'Plan steps are complete, but the explicit release acceptance criterion is still pending.',
@@ -233,7 +282,6 @@ describe('durable goal continuation persistence', () => {
         blockers: [],
         evidence: [],
         activeTaskIds: [],
-        releaseLease: true,
       });
       if (!checkpointed.ok) throw new Error('checkpoint failed');
 
@@ -245,14 +293,13 @@ describe('durable goal continuation persistence', () => {
         ok: true,
         value: { acquired: true, revision: checkpointed.value.revision },
       });
-      if (!resumed.ok || resumed.value.leaseToken === undefined) throw new Error('goal resume failed');
+      if (!resumed.ok) throw new Error('goal resume failed');
 
       const finished = await runtime.service.finishGoal(actor('session-a'), {
         goalId: resumed.value.goalId,
-        leaseToken: resumed.value.leaseToken,
         expectedRevision: resumed.value.revision,
         status: 'completed',
-        summary: 'Attempt completion using the exact lease and revision returned by runGoal.',
+        summary: 'Attempt completion using the exact revision returned by runGoal.',
         evidence: [],
       });
 
@@ -272,13 +319,13 @@ describe('durable goal continuation persistence', () => {
     }
   });
 
-  it('persists a goal Ponytail override across restart and changes it only through leased checkpoint CAS', async () => {
+  it('persists a goal Ponytail override across restart and changes it only through checkpoint CAS', async () => {
     const { filename, workspace } = await fixture();
     let now = new Date('2026-08-26T00:00:00.000Z');
     const first = await open(filename, workspace, () => now);
     const created = await first.service.runGoal(actor('session-a'), { ...createRequest, ponytailMode: 'full' });
     expect(created).toMatchObject({ ok: true, value: { acquired: true, revision: 0, ponytailMode: 'full' } });
-    if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+    if (!created.ok) throw new Error('goal create failed');
     const goalId = created.value.goalId;
     first.database.close();
 
@@ -301,11 +348,10 @@ describe('durable goal continuation persistence', () => {
       goalKey: createRequest.goalKey,
     });
     expect(resumed).toMatchObject({ ok: true, value: { acquired: true, ponytailMode: 'full' } });
-    if (!resumed.ok || resumed.value.leaseToken === undefined) throw new Error('goal resume failed');
+    if (!resumed.ok) throw new Error('goal resume failed');
 
     const inherited = await second.service.checkpointGoal(actor('session-b'), {
       goalId,
-      leaseToken: resumed.value.leaseToken,
       expectedRevision: resumed.value.revision,
       currentPhase: 'policy',
       summary: 'Return the goal to inherited Ponytail policy.',
@@ -315,7 +361,6 @@ describe('durable goal continuation persistence', () => {
       evidence: [],
       activeTaskIds: [],
       ponytailMode: 'inherit',
-      releaseLease: true,
     });
     expect(inherited).toMatchObject({ ok: true, value: { revision: 1, ponytailMode: 'inherit' } });
     expect(second.database.connection.prepare('SELECT ponytail_mode FROM goals WHERE id = ?').get(goalId))
@@ -354,244 +399,49 @@ describe('durable goal continuation persistence', () => {
     runtime.database.close();
   });
 
-  it('allows only one concurrent lease winner and permits takeover only after expiry', async () => {
+  it('allows two authenticated sessions to resume the same goal and commits only one checkpoint per revision', async () => {
     const { filename, workspace } = await fixture();
-    let now = new Date('2026-08-26T00:00:00.000Z');
-    const first = await open(filename, workspace, () => now);
-    const initial = await first.service.runGoal(actor('creator'), createRequest);
-    if (!initial.ok || initial.value.leaseToken === undefined) throw new Error('goal create failed');
-    await first.service.checkpointGoal(actor('creator'), {
-      goalId: initial.value.goalId,
-      leaseToken: initial.value.leaseToken,
-      expectedRevision: initial.value.revision,
-      currentPhase: 'ready',
-      summary: 'Ready for the next scheduled turn.',
-      stepUpdates: [],
-      nextAction: 'Acquire the next lease.',
-      blockers: [],
-      evidence: [],
-      activeTaskIds: [],
-      releaseLease: true,
-    });
-
-    const second = await open(filename, workspace, () => now);
-    const [left, right] = await Promise.all([
-      first.service.runGoal(actor('scheduled-a'), { workspaceId: workspace.id, goalKey: createRequest.goalKey, leaseSeconds: 30 }),
-      second.service.runGoal(actor('scheduled-b'), { workspaceId: workspace.id, goalKey: createRequest.goalKey, leaseSeconds: 30 }),
-    ]);
-    const winners = [left, right].filter((entry) => entry.ok && entry.value.acquired);
-    expect(winners).toHaveLength(1);
-    expect([left, right].filter((entry) => entry.ok && !entry.value.acquired)).toHaveLength(1);
-
-    const held = await first.service.runGoal(actor('scheduled-c'), { workspaceId: workspace.id, goalKey: createRequest.goalKey, leaseSeconds: 30 });
-    expect(held).toMatchObject({ ok: true, value: { acquired: false, retryAfterSeconds: expect.any(Number) } });
-    now = new Date('2026-08-26T00:00:31.000Z');
-    const takeover = await first.service.runGoal(actor('scheduled-d'), { workspaceId: workspace.id, goalKey: createRequest.goalKey, leaseSeconds: 30 });
-    expect(takeover).toMatchObject({ ok: true, value: { acquired: true } });
-    first.database.close();
-    second.database.close();
-  });
-
-  it('recovers a stale rolling-worker lease after one minute of trustworthy inactivity and invalidates the old worker generation', async () => {
-    const { filename, workspace } = await fixture();
-    let now = new Date('2026-08-26T00:00:00.000Z');
-    const runtime = await open(filename, workspace, () => now);
+    const now = (): Date => new Date('2026-08-26T00:00:00.000Z');
+    const first = await open(filename, workspace, now);
+    const second = await open(filename, workspace, now);
     try {
-      const created = await runtime.service.runGoal(actor('session-a'), { ...createRequest, leaseSeconds: 600 });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
-      const prepared = await runtime.scheduledService.prepareScheduledContinuation(actor('session-a'), {
-        goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
-        expectedRevision: created.value.revision,
-        currentPhase: 'rolling-work',
-        summary: 'Rolling work has one native watchdog.',
-        stepUpdates: [],
-        nextAction: 'Resume safely if this worker disappears.',
-        blockers: [],
-        evidence: [],
-        activeTaskIds: [],
-        successorDelayMinutes: 25,
-        executionPreference: 'cloud',
-      });
-      if (!prepared.ok) throw new Error('successor prepare failed');
-      const scheduled = await runtime.scheduledService.recordScheduledContinuationReceipt(actor('session-a'), {
-        continuationId: prepared.value.continuation.continuationId,
-        expectedVersion: prepared.value.continuation.version,
-        outcome: 'created',
-        nativeTaskId: 'native-stale-lease-recovery',
-        dueAt: prepared.value.continuation.dueAt,
-        runsOn: 'cloud',
-      });
-      expect(scheduled).toMatchObject({ ok: true, value: { status: 'scheduled' } });
+      const opened = await Promise.all([
+        first.service.runGoal(actor('session-a'), createRequest),
+        second.service.runGoal(actor('session-b'), createRequest),
+      ]);
+      const [left, right] = opened;
+      if (!left?.ok || !right?.ok) throw new Error('Expected both clients to read the owned Goal');
+      expect(right.value.goalId).toBe(left.value.goalId);
+      expect(right.value.revision).toBe(left.value.revision);
 
-      const recoveryService = new GoalContinuationService(runtime.workspaces, runtime.repository, {
-        now: (): Date => now,
-        scheduledContinuations: runtime.repository,
-        workerLiveness: {
-          observe: async (goalId, trackedTasks): Promise<ScheduledContinuationWorkerLiveness> => {
-            const goal = await runtime.repository.getById(goalId);
-            if (goal === null) throw new Error('goal missing during liveness probe');
-            return {
-              trustworthy: true,
-              observedAt: now.toISOString(),
-              leaseGeneration: goal.leaseGeneration,
-              leaseActivitySeq: goal.leaseActivitySeq,
-              liveFencedCallCount: 0,
-              blockingTaskStates: trackedTasks
-                .filter((task) => task.role === 'blocking_job')
-                .map((task) => ({ taskId: task.taskId, provider: task.provider, state: 'terminal' as const })),
-            };
-          },
-        },
-      });
-
-      now = new Date('2026-08-26T00:00:30.000Z');
-      const tooSoon = await recoveryService.runGoal(actor('session-b'), { workspaceId: workspace.id, goalKey: createRequest.goalKey, leaseSeconds: 600 });
-      expect(tooSoon).toMatchObject({ ok: true, value: { acquired: false, retryAfterSeconds: 30 } });
-
-      now = new Date('2026-08-26T00:01:01.000Z');
-      const recovered = await recoveryService.runGoal(actor('session-c'), { workspaceId: workspace.id, goalKey: createRequest.goalKey, leaseSeconds: 600 });
-      expect(recovered).toMatchObject({
-        ok: true,
-        value: {
-          acquired: true,
-          leaseRecovery: 'stale_worker_recovered',
-          goalId: created.value.goalId,
-          leaseGeneration: prepared.value.goal.leaseGeneration + 1,
-        },
-      });
-
-      const staleWorker = await runtime.service.checkpointGoal(actor('session-a'), {
-        goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
-        expectedRevision: prepared.value.goal.revision,
-        currentPhase: 'stale-worker',
-        summary: 'This worker must no longer own the goal.',
-        stepUpdates: [],
-        nextAction: 'Must fail.',
-        blockers: [],
-        evidence: [],
-        activeTaskIds: [],
-      });
-      expect(staleWorker).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+      const checkpoint = {
+        goalId: left.value.goalId, expectedRevision: left.value.revision,
+        currentPhase: 'validate', summary: 'Verified the pending work', nextAction: 'Continue validation',
+        blockers: [], evidence: [], stepUpdates: [],
+      };
+      const results = await Promise.all([
+        first.service.checkpointGoal(actor('session-a'), checkpoint),
+        second.service.checkpointGoal(actor('session-b'), checkpoint),
+      ]);
+      expect(results.filter((result) => result.ok)).toHaveLength(1);
+      expect(results.find((result) => !result.ok)).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+      expect((await first.repository.getById(left.value.goalId))?.checkpoints).toHaveLength(1);
     } finally {
-      runtime.database.close();
+      second.database.close();
+      first.database.close();
     }
   });
 
-  it('immediately recovers an orphaned foreground lease when trustworthy liveness proves no worker exists', async () => {
-    const { filename, workspace } = await fixture();
-    const now = new Date('2026-08-26T00:00:00.000Z');
-    const runtime = await open(filename, workspace, () => now);
-    try {
-      const created = await runtime.service.runGoal(actor('foreground-a'), { ...createRequest, leaseSeconds: 600 });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
-
-      const recoveryService = new GoalContinuationService(runtime.workspaces, runtime.repository, {
-        now: (): Date => now,
-        workerLiveness: {
-          observe: async (goalId, trackedTasks): Promise<ScheduledContinuationWorkerLiveness> => {
-            const goal = await runtime.repository.getById(goalId);
-            if (goal === null) throw new Error('goal missing during liveness probe');
-            return {
-              trustworthy: true,
-              observedAt: now.toISOString(),
-              leaseGeneration: goal.leaseGeneration,
-              leaseActivitySeq: goal.leaseActivitySeq,
-              liveFencedCallCount: 0,
-              blockingTaskStates: trackedTasks
-                .filter((task) => task.role === 'blocking_job')
-                .map((task) => ({ taskId: task.taskId, provider: task.provider, state: 'absent' as const })),
-            };
-          },
-        },
-      });
-
-      const recovered = await recoveryService.runGoal(actor('foreground-b'), {
-        workspaceId: workspace.id,
-        goalKey: createRequest.goalKey,
-        leaseSeconds: 600,
-      });
-      expect(recovered).toMatchObject({
-        ok: true,
-        value: {
-          acquired: true,
-          leaseRecovery: 'stale_worker_recovered',
-          goalId: created.value.goalId,
-          leaseGeneration: created.value.leaseGeneration + 1,
-        },
-      });
-
-      const staleWorker = await runtime.service.checkpointGoal(actor('foreground-a'), {
-        goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
-        expectedRevision: created.value.revision,
-        currentPhase: 'stale-foreground-worker',
-        summary: 'The orphaned foreground lease must no longer be valid.',
-        stepUpdates: [],
-        nextAction: 'Must fail.',
-        blockers: [],
-        evidence: [],
-        activeTaskIds: [],
-      });
-      expect(staleWorker).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
-    } finally {
-      runtime.database.close();
-    }
-  });
-
-  it('does not reclaim an unexpired foreground lease while trustworthy liveness still sees a fenced worker call', async () => {
-    const { filename, workspace } = await fixture();
-    const now = new Date('2026-08-26T00:00:00.000Z');
-    const runtime = await open(filename, workspace, () => now);
-    try {
-      const created = await runtime.service.runGoal(actor('foreground-a'), { ...createRequest, leaseSeconds: 600 });
-      if (!created.ok) throw new Error('goal create failed');
-
-      const recoveryService = new GoalContinuationService(runtime.workspaces, runtime.repository, {
-        now: (): Date => now,
-        scheduledContinuations: runtime.repository,
-        workerLiveness: {
-          observe: async (goalId): Promise<ScheduledContinuationWorkerLiveness> => {
-            const goal = await runtime.repository.getById(goalId);
-            if (goal === null) throw new Error('goal missing during liveness probe');
-            return {
-              trustworthy: true,
-              observedAt: now.toISOString(),
-              leaseGeneration: goal.leaseGeneration,
-              leaseActivitySeq: goal.leaseActivitySeq,
-              liveFencedCallCount: 1,
-              blockingTaskStates: [],
-            };
-          },
-        },
-      });
-
-      const held = await recoveryService.runGoal(actor('foreground-b'), {
-        workspaceId: workspace.id,
-        goalKey: createRequest.goalKey,
-        leaseSeconds: 600,
-      });
-      expect(held).toMatchObject({
-        ok: true,
-        value: { acquired: false, goalId: created.value.goalId, retryAfterSeconds: 600 },
-      });
-    } finally {
-      runtime.database.close();
-    }
-  });
-
-  it('enforces CAS revisions, renews the lease, and persists append-only checkpoint history plus active task IDs across restart', async () => {
+  it('enforces CAS revisions and persists append-only checkpoint history plus active task IDs across restart', async () => {
     const { filename, workspace } = await fixture();
     let now = new Date('2026-08-26T00:00:00.000Z');
     const first = await open(filename, workspace, () => now);
     const created = await first.service.runGoal(actor('session-a'), createRequest);
-    if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+    if (!created.ok) throw new Error('goal create failed');
 
     now = new Date('2026-08-26T00:00:20.000Z');
     const checkpointed = await first.service.checkpointGoal(actor('session-a'), {
       goalId: created.value.goalId,
-      leaseToken: created.value.leaseToken,
       expectedRevision: 0,
       currentPhase: 'implementation',
       summary: 'Repository migration is implemented.',
@@ -613,12 +463,11 @@ describe('durable goal continuation persistence', () => {
     });
     expect(checkpointed).toMatchObject({
       ok: true,
-      value: { revision: 1, activeTaskIds: ['durable-task-123'], leaseExpiresAt: '2026-08-26T00:01:20.000Z' },
+      value: { revision: 1, activeTaskIds: ['durable-task-123'] },
     });
 
     await expect(first.service.checkpointGoal(actor('session-a'), {
       goalId: created.value.goalId,
-      leaseToken: created.value.leaseToken,
       expectedRevision: 0,
       currentPhase: 'stale',
       summary: 'This stale turn must not win.',
@@ -659,125 +508,13 @@ describe('durable goal continuation persistence', () => {
     second.database.close();
   });
 
-  it('keeps one rolling worker lease alive across repeated milestone checkpoints and releases it only at handoff', async () => {
-    const { filename, workspace } = await fixture();
-    let now = new Date('2026-08-26T00:00:00.000Z');
-    const runtime = await open(filename, workspace, () => now);
-    try {
-      const created = await runtime.service.runGoal(actor('rolling-session'), { ...createRequest, leaseSeconds: 600 });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
-      const prepared = await runtime.scheduledService.prepareScheduledContinuation(actor('rolling-session'), {
-        goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
-        expectedRevision: created.value.revision,
-        currentPhase: 'rolling-work',
-        summary: 'Keep one recurring watchdog while the same worker continues.',
-        stepUpdates: [],
-        nextAction: 'Continue useful work after each milestone.',
-        blockers: [],
-        evidence: [],
-        activeTaskIds: [],
-        executionPreference: 'cloud',
-      });
-      if (!prepared.ok) throw new Error('watchdog prepare failed');
-      const receipt = await runtime.scheduledService.recordScheduledContinuationReceipt(actor('rolling-session'), {
-        continuationId: prepared.value.continuation.continuationId,
-        expectedVersion: prepared.value.continuation.version,
-        outcome: 'created',
-        nativeTaskId: 'native-work-conservation',
-        dueAt: prepared.value.continuation.dueAt,
-        runsOn: 'cloud',
-      });
-      expect(receipt).toMatchObject({ ok: true, value: { occurrence: 'interval', intervalMinutes: 60, status: 'scheduled' } });
-
-      let revision = prepared.value.goal.revision;
-      const generation = prepared.value.goal.leaseGeneration;
-      for (const [minute, expectedExpiry] of [
-        [9, '2026-08-26T00:19:00.000Z'],
-        [18, '2026-08-26T00:28:00.000Z'],
-        [27, '2026-08-26T00:37:00.000Z'],
-        [36, '2026-08-26T00:46:00.000Z'],
-      ] as const) {
-        now = new Date(`2026-08-26T00:${String(minute).padStart(2, '0')}:00.000Z`);
-        const checkpoint = await runtime.service.checkpointGoal(actor('rolling-session'), {
-          goalId: created.value.goalId,
-          leaseToken: created.value.leaseToken,
-          expectedRevision: revision,
-          currentPhase: 'rolling-work',
-          summary: `Milestone at minute ${minute}; keep working.`,
-          stepUpdates: [],
-          nextAction: 'Execute the next safe action in this same worker turn.',
-          blockers: [],
-          evidence: [{ kind: 'note', value: `minute-${minute}` }],
-          activeTaskIds: [],
-          releaseLease: false,
-        });
-        expect(checkpoint).toMatchObject({
-          ok: true,
-          value: {
-            status: 'active',
-            leaseGeneration: generation,
-            leaseExpiresAt: expectedExpiry,
-          },
-        });
-        if (!checkpoint.ok) throw new Error(`checkpoint ${minute} failed`);
-        revision = checkpoint.value.revision;
-      }
-
-      now = new Date('2026-08-26T00:36:30.000Z');
-      const handoff = await runtime.service.checkpointGoal(actor('rolling-session'), {
-        goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
-        expectedRevision: revision,
-        currentPhase: 'handoff',
-        summary: 'Host boundary requires durable handoff.',
-        stepUpdates: [],
-        nextAction: 'Next worker resumes from this checkpoint.',
-        blockers: [],
-        evidence: [],
-        activeTaskIds: [],
-        releaseLease: true,
-        resumeContext: {
-          changedFiles: [],
-          commands: [],
-          decisions: ['Ordinary milestone checkpoints kept the same worker lease.'],
-          failedAttempts: [],
-          pendingValidation: ['Resume useful work on the next worker.'],
-          resumePrerequisites: ['Claim the same durable goal before mutation.'],
-          stateFacts: [{ kind: 'note', value: 'minute-36-handoff' }],
-          artifacts: [],
-        },
-      });
-      expect(handoff).toMatchObject({ ok: true, value: { status: 'active', leaseGeneration: generation } });
-      if (!handoff.ok) throw new Error('handoff checkpoint failed');
-      expect(handoff.value.leaseExpiresAt).toBeUndefined();
-
-      const staleMutation = await runtime.service.checkpointGoal(actor('rolling-session'), {
-        goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
-        expectedRevision: handoff.value.revision,
-        currentPhase: 'stale-worker',
-        summary: 'Released worker must not mutate.',
-        stepUpdates: [],
-        nextAction: 'none',
-        blockers: [],
-        evidence: [],
-        activeTaskIds: [],
-      });
-      expect(staleMutation).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
-    } finally {
-      runtime.database.close();
-    }
-  });
-
   it('keeps terminal goals terminal and never reopens them through runGoal', async () => {
     const { filename, workspace } = await fixture();
     const runtime = await open(filename, workspace, () => new Date('2026-08-26T00:00:00.000Z'));
     const created = await runtime.service.runGoal(actor('session-a'), createRequest);
-    if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+    if (!created.ok) throw new Error('goal create failed');
     const accepted = await runtime.service.checkpointGoal(actor('session-a'), {
       goalId: created.value.goalId,
-      leaseToken: created.value.leaseToken,
       expectedRevision: created.value.revision,
       currentPhase: 'acceptance',
       summary: 'All durable work and verification steps passed.',
@@ -793,7 +530,6 @@ describe('durable goal continuation persistence', () => {
     if (!accepted.ok) throw new Error('acceptance checkpoint failed');
     const finished = await runtime.service.finishGoal(actor('session-a'), {
       goalId: created.value.goalId,
-      leaseToken: created.value.leaseToken,
       expectedRevision: accepted.value.revision,
       status: 'completed',
       summary: 'All acceptance criteria passed.',
@@ -833,10 +569,9 @@ describe('durable goal continuation persistence', () => {
     const runtime = await open(filename, workspace, () => now, taskCancellation, requestCancellation);
     try {
       const created = await runtime.service.runGoal(actor('session-a'), createRequest);
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+      if (!created.ok) throw new Error('goal create failed');
       const checkpointed = await runtime.service.checkpointGoal(actor('session-a'), {
         goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
         expectedRevision: created.value.revision,
         currentPhase: 'acceptance',
         summary: 'Acceptance complete; only a goal-owned supporting worker remains.',
@@ -853,7 +588,6 @@ describe('durable goal continuation persistence', () => {
 
       const finished = await runtime.service.finishGoal(actor('session-a'), {
         goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
         expectedRevision: checkpointed.value.revision,
         status: 'completed',
         summary: 'All acceptance criteria passed.',
@@ -878,19 +612,15 @@ describe('durable goal continuation persistence', () => {
     }
   });
 
-  it('fails closed on corrupted authoritative state and never stores raw lease tokens or sensitive checkpoint text', async () => {
+  it('fails closed on corrupted authoritative state and redacts sensitive checkpoint text', async () => {
     const { filename, workspace } = await fixture();
     const runtime = await open(filename, workspace, () => new Date('2026-08-26T00:00:00.000Z'));
     const created = await runtime.service.runGoal(actor('session-a'), createRequest);
-    if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+    if (!created.ok) throw new Error('goal create failed');
     const secret = 'sk-test-SUPERSECRET0123456789';
-    const leaseRow = runtime.database.connection.prepare('SELECT lease_token_hash FROM goals WHERE id = ?').get(created.value.goalId);
-    expect(JSON.stringify(leaseRow)).not.toContain(created.value.leaseToken);
-    expect(JSON.stringify(leaseRow)).toMatch(/[a-f0-9]{64}/);
 
     const checkpointed = await runtime.service.checkpointGoal(actor('session-a'), {
       goalId: created.value.goalId,
-      leaseToken: created.value.leaseToken,
       expectedRevision: created.value.revision,
       currentPhase: 'verification',
       summary: `Verification key ${secret} must never persist.`,
@@ -912,17 +642,16 @@ describe('durable goal continuation persistence', () => {
     runtime.database.close();
   }, 20_000);
 
-  it('simulates a dead turn and resumes the same active task after lease expiry without repeating the mutation', async () => {
+  it('simulates a dead turn and resumes the same active task from the latest checkpoint', async () => {
     const { filename, workspace } = await fixture();
     let now = new Date('2026-08-26T00:00:00.000Z');
     let mutationCount = 0;
     const first = await open(filename, workspace, () => now);
-    const created = await first.service.runGoal(actor('timed-out-session'), { ...createRequest, leaseSeconds: 30 });
-    if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+    const created = await first.service.runGoal(actor('timed-out-session'), { ...createRequest });
+    if (!created.ok) throw new Error('goal create failed');
     if (!created.value.activeTaskIds.includes('task-long-1')) mutationCount += 1;
     const checkpointed = await first.service.checkpointGoal(actor('timed-out-session'), {
       goalId: created.value.goalId,
-      leaseToken: created.value.leaseToken,
       expectedRevision: 0,
       currentPhase: 'long-test',
       summary: 'Started one durable verification task before the turn expired.',
@@ -937,7 +666,7 @@ describe('durable goal continuation persistence', () => {
 
     now = new Date('2026-08-26T00:00:31.000Z');
     const second = await open(filename, workspace, () => now);
-    const resumed = await second.service.runGoal(actor('scheduled-next-session'), { workspaceId: workspace.id, goalKey: createRequest.goalKey, leaseSeconds: 30 });
+    const resumed = await second.service.runGoal(actor('scheduled-next-session'), { workspaceId: workspace.id, goalKey: createRequest.goalKey });
     expect(resumed).toMatchObject({
       ok: true,
       value: {
@@ -960,14 +689,13 @@ describe('durable goal continuation persistence', () => {
     const now = new Date('2026-08-26T00:00:00.000Z');
     const first = await open(filename, workspace, () => now);
     const created = await first.service.runGoal(actor('session-a'), createRequest);
-    if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+    if (!created.ok) throw new Error('goal create failed');
     const trackedTasks = [
       { taskId: 'verification-job', provider: 'shell' as const, role: 'blocking_job' as const, cancelWithGoal: true },
       { taskId: 'xampp-mariadb', provider: 'process' as const, role: 'supporting_service' as const, cancelWithGoal: false },
     ];
     const checkpointed = await first.service.checkpointGoal(actor('session-a'), {
       goalId: created.value.goalId,
-      leaseToken: created.value.leaseToken,
       expectedRevision: 0,
       currentPhase: 'verification',
       summary: 'Track the bounded job separately from the shared database service.',
@@ -1012,10 +740,9 @@ describe('durable goal continuation persistence', () => {
     const runtime = await open(filename, workspace, () => now, taskCancellation);
     try {
       const created = await runtime.service.runGoal(actor('session-a'), createRequest);
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+      if (!created.ok) throw new Error('goal create failed');
       await runtime.service.checkpointGoal(actor('session-a'), {
         goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
         expectedRevision: 0,
         currentPhase: 'verification',
         summary: 'Keep the shared database service alive.',
@@ -1061,7 +788,7 @@ describe('durable goal continuation persistence', () => {
     }
   });
 
-  it('cancels an active goal after lease expiry and stops every legacy-tracked task across session boundaries', async () => {
+  it('cancels an active goal from a new session and stops every legacy-tracked task across session boundaries', async () => {
     const { filename, workspace } = await fixture();
     let now = new Date('2026-08-26T00:00:00.000Z');
     const calls: Array<{ ownerClientId: string; workspaceId: string; taskId: string }> = [];
@@ -1083,11 +810,10 @@ describe('durable goal continuation persistence', () => {
     };
     const runtime = await open(filename, workspace, () => now, taskCancellation, requestCancellation);
     try {
-      const created = await runtime.service.runGoal(actor('session-a'), { ...createRequest, leaseSeconds: 30 });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+      const created = await runtime.service.runGoal(actor('session-a'), { ...createRequest });
+      if (!created.ok) throw new Error('goal create failed');
       const checkpointed = await runtime.service.checkpointGoal(actor('session-a'), {
       goalId: created.value.goalId,
-      leaseToken: created.value.leaseToken,
       expectedRevision: created.value.revision,
       currentPhase: 'running',
       summary: 'Three managed tasks are still tracked.',
@@ -1151,11 +877,10 @@ describe('durable goal continuation persistence', () => {
     let now = new Date('2026-08-26T00:00:00.000Z');
     const runtime = await open(filename, workspace, () => now);
     try {
-      const created = await runtime.service.runGoal(actor('session-a'), { ...createRequest, leaseSeconds: 600 });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('goal create failed');
+      const created = await runtime.service.runGoal(actor('session-a'), { ...createRequest });
+      if (!created.ok) throw new Error('goal create failed');
       const prepared = await runtime.scheduledService.prepareScheduledContinuation(actor('session-a'), {
         goalId: created.value.goalId,
-        leaseToken: created.value.leaseToken,
         expectedRevision: created.value.revision,
         currentPhase: 'running',
         summary: 'A successor is armed while work continues.',
@@ -1178,17 +903,11 @@ describe('durable goal continuation persistence', () => {
         runsOn: 'cloud',
       });
       expect(scheduled).toMatchObject({ ok: true, value: { status: 'scheduled' } });
-      await runtime.repository.beginGoalFencedMutation({
-        callId: 'live-call-before-cancel',
-        goalId: created.value.goalId,
-        workspaceId: workspace.id,
-        ownerClientId: 'chatgpt-web-client',
-        leaseTokenHash: createHash('sha256').update(created.value.leaseToken).digest('hex'),
-        leaseGeneration: prepared.value.goal.leaseGeneration,
-        startedAt: '2026-08-26T00:00:05.000Z',
-        expiresAt: '2026-08-26T00:01:05.000Z',
-      });
-      expect((await runtime.repository.observeGoalFencedMutations(created.value.goalId, '2026-08-26T00:00:06.000Z')).liveFencedCallCount).toBe(1);
+      const oldWrite = '2026-08-26T00:00:05.000Z';
+      runtime.database.connection.prepare(`INSERT INTO goal_fenced_mutation_calls
+        (call_id, goal_id, lease_generation, started_at, heartbeat_at, expires_at)
+        VALUES (?, ?, 7, ?, ?, ?)`).run('live-call-before-cancel', created.value.goalId, oldWrite, oldWrite, oldWrite);
+      expect((await runtime.repository.observeGoalFencedMutations(created.value.goalId)).liveFencedCallCount).toBe(1);
 
       now = new Date('2026-08-26T00:00:05.000Z');
       const cancelled = await runtime.service.cancelGoal(actor('session-b'), {
@@ -1209,7 +928,7 @@ describe('durable goal continuation persistence', () => {
           },
         },
       });
-      expect((await runtime.repository.observeGoalFencedMutations(created.value.goalId, '2026-08-26T00:00:06.000Z')).liveFencedCallCount).toBe(0);
+      expect((await runtime.repository.observeGoalFencedMutations(created.value.goalId)).liveFencedCallCount).toBe(1);
 
       const lateWake = await runtime.scheduledService.claimScheduledContinuation(actor('session-c'), {
         continuationId: prepared.value.continuation.continuationId,
@@ -1271,14 +990,12 @@ describe('durable goal continuation persistence', () => {
         workspaceId: workspace.id,
         goalKey: 'engineering-metadata-restart',
         objective: createRequest.objective,
-        leaseSeconds: 60,
       });
       expect(resumed).toMatchObject({ ok: true, value: { acquired: true, goalId, engineering } });
-      if (!resumed.ok || resumed.value.leaseToken === undefined) throw new Error('engineering goal resume failed');
+      if (!resumed.ok) throw new Error('engineering goal resume failed');
 
       const revised = await second.service.reviseGoalIntent(actor('engineering-session-b'), {
         goalId,
-        leaseToken: resumed.value.leaseToken,
         expectedRevision: resumed.value.revision,
         expectedUserIntentRevision: 0,
         steering: 'Also preserve the new web-session requirement.',
@@ -1302,7 +1019,6 @@ describe('durable goal continuation persistence', () => {
 
       const unknownGate = await second.service.reviseGoalIntent(actor('engineering-session-b'), {
         goalId,
-        leaseToken: resumed.value.leaseToken,
         expectedRevision: revised.value.revision,
         expectedUserIntentRevision: 1,
         steering: 'This invalid gate id must not mutate state.',
@@ -1324,7 +1040,6 @@ describe('durable goal continuation persistence', () => {
         goalKey: 'engineering-dod',
         objective: 'Fix local behavior safely.',
         plan: { steps: [{ id: 'implement', title: 'Implement the change' }] },
-        leaseSeconds: 60,
         engineering: {
           schemaVersion: 1,
           primaryTaskKind: 'bugfix',
@@ -1339,11 +1054,11 @@ describe('durable goal continuation persistence', () => {
         },
       });
       expect(created).toMatchObject({ ok: true, value: { acquired: true } });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('engineering DoD goal create failed');
-      const { goalId, leaseToken } = created.value;
+      if (!created.ok) throw new Error('engineering DoD goal create failed');
+      const { goalId } = created.value;
 
       const planOnly = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 0, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 0, expectedUserIntentRevision: 0,
         currentPhase: 'validate', summary: 'Implementation is complete.',
         stepUpdates: [{ stepId: 'implement', status: 'completed', summary: 'Implemented.' }],
         nextAction: 'Record validation evidence.', blockers: [], evidence: [],
@@ -1351,19 +1066,19 @@ describe('durable goal continuation persistence', () => {
       expect(planOnly).toMatchObject({ ok: true, value: { revision: 1 } });
 
       const pendingGateFinish = await runtime.service.finishGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 1, status: 'completed', summary: 'Not ready.', evidence: [],
+        goalId, expectedRevision: 1, status: 'completed', summary: 'Not ready.', evidence: [],
       });
       expect(pendingGateFinish).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
 
       const dismissedRequiredGate = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 1, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 1, expectedUserIntentRevision: 0,
         currentPhase: 'validate', summary: 'Attempt to dismiss required diff gate.', stepUpdates: [], nextAction: 'Validate.', blockers: [], evidence: [],
         engineeringGateUpdates: [{ gateId: 'diff', status: 'not_applicable', reason: 'Skip this check.' }],
       });
       expect(dismissedRequiredGate).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
 
       const wrongArchitectureCommand = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 1, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 1, expectedUserIntentRevision: 0,
         currentPhase: 'validate', summary: 'Try an unrelated architecture check.', stepUpdates: [], nextAction: 'Run the declared command.', blockers: [], evidence: [],
         resumeContext: { changedFiles: [], commands: [{ command: 'pnpm test', status: 'passed', exitCode: 0, result: 'passed' }], decisions: [], failedAttempts: [], pendingValidation: [], resumePrerequisites: [], stateFacts: [], artifacts: [] },
         engineeringGateUpdates: [{ gateId: 'architecture', status: 'passed', evidence: { source: 'host_observed', observedAt: now.toISOString(), workspaceId: workspace.id, command: 'pnpm test', runId: 'host-task-1', exitCode: 0 } }],
@@ -1371,7 +1086,7 @@ describe('durable goal continuation persistence', () => {
       expect(wrongArchitectureCommand).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
 
       const unmatchedObservation = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 1, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 1, expectedUserIntentRevision: 0,
         currentPhase: 'validate', summary: 'Try unmatched observation.', stepUpdates: [], nextAction: 'Validate.', blockers: [], evidence: [],
         resumeContext: {
           changedFiles: ['src/example.ts'], commands: [], decisions: [], failedAttempts: [], pendingValidation: [], resumePrerequisites: [], stateFacts: [], artifacts: [],
@@ -1384,7 +1099,7 @@ describe('durable goal continuation persistence', () => {
       expect(unmatchedObservation).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
 
       const runIdOnlyObservation = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 1, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 1, expectedUserIntentRevision: 0,
         currentPhase: 'validate', summary: 'Reject unverified run-id-only evidence.', stepUpdates: [], nextAction: 'Validate.', blockers: [], evidence: [],
         resumeContext: {
           changedFiles: ['src/example.ts'], commands: [], decisions: [], failedAttempts: [], pendingValidation: [], resumePrerequisites: [], stateFacts: [{ kind: 'task', value: 'run-123' }], artifacts: [],
@@ -1397,7 +1112,7 @@ describe('durable goal continuation persistence', () => {
       expect(runIdOnlyObservation).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
 
       const userAttested = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 1, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 1, expectedUserIntentRevision: 0,
         currentPhase: 'validate', summary: 'Record user-attested diff evidence.', stepUpdates: [], nextAction: 'Replace with host observation.', blockers: [], evidence: [],
         engineeringGateUpdates: [
           { gateId: 'diff', status: 'passed', evidence: { source: 'user_attested', observedAt: now.toISOString(), workspaceId: workspace.id } },
@@ -1406,12 +1121,12 @@ describe('durable goal continuation persistence', () => {
       });
       expect(userAttested).toMatchObject({ ok: true, value: { revision: 2 } });
       const userAttestedFinish = await runtime.service.finishGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 2, status: 'completed', summary: 'Still not ready.', evidence: [],
+        goalId, expectedRevision: 2, status: 'completed', summary: 'Still not ready.', evidence: [],
       });
       expect(userAttestedFinish).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
 
       const observed = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 2, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 2, expectedUserIntentRevision: 0,
         currentPhase: 'review', summary: 'Validated exact diff.', stepUpdates: [], nextAction: 'Finish.', blockers: [], evidence: [],
         resumeContext: {
           changedFiles: ['src/example.ts'],
@@ -1429,25 +1144,25 @@ describe('durable goal continuation persistence', () => {
       expect(observed).toMatchObject({ ok: true, value: { revision: 3, engineering: { gates: [{ id: 'diff', status: 'passed' }, { id: 'docs_impact', status: 'not_applicable' }, { id: 'architecture', status: 'passed', checkCommand: 'pnpm lint:arch' }] } } });
 
       const reviewFinding = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 3, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 3, expectedUserIntentRevision: 0,
         currentPhase: 'review', summary: 'Independent review found a blocking issue.', stepUpdates: [], nextAction: 'Resolve review finding.', blockers: [], evidence: [],
         engineeringReviewFindings: [{ id: 'review-1', title: 'Potential regression', severity: 'blocking', state: 'validated', reason: 'Reviewer reproduced a behavioral regression.', source: 'independent-review' }],
       });
       expect(reviewFinding).toMatchObject({ ok: true, value: { revision: 4, engineering: { reviewFindings: [{ id: 'review-1', state: 'validated' }] } } });
       const blockedByReview = await runtime.service.finishGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 4, status: 'completed', summary: 'Blocked by review.', evidence: [],
+        goalId, expectedRevision: 4, status: 'completed', summary: 'Blocked by review.', evidence: [],
       });
       expect(blockedByReview).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
 
       const rejectedFinding = await runtime.service.checkpointGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 4, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 4, expectedUserIntentRevision: 0,
         currentPhase: 'review', summary: 'Review finding was verified as a false positive.', stepUpdates: [], nextAction: 'Finish.', blockers: [], evidence: [],
         engineeringReviewFindings: [{ id: 'review-1', title: 'Potential regression', severity: 'blocking', state: 'rejected', reason: 'The reported path is unreachable under the verified contract.', source: 'independent-review' }],
       });
       expect(rejectedFinding).toMatchObject({ ok: true, value: { revision: 5, engineering: { reviewFindings: [{ id: 'review-1', state: 'rejected' }] } } });
 
       const finished = await runtime.service.finishGoal(actor('engineering-dod'), {
-        goalId, leaseToken, expectedRevision: 5, status: 'completed', summary: 'Engineering DoD satisfied.', evidence: [{ kind: 'note', value: 'Focused local verification complete.' }],
+        goalId, expectedRevision: 5, status: 'completed', summary: 'Engineering DoD satisfied.', evidence: [{ kind: 'note', value: 'Focused local verification complete.' }],
       });
       expect(finished).toMatchObject({ ok: true, value: { status: 'completed', completionState: 'completed' } });
     } finally {
@@ -1475,8 +1190,8 @@ describe('durable goal continuation persistence', () => {
           iterationPolicy: { mode: 'iterate', maxIterations: 2, currentIteration: 0, stopOnNoNewEvidence: true },
         },
       });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('v5 goal create failed');
-      const { goalId, leaseToken } = created.value;
+      if (!created.ok) throw new Error('v5 goal create failed');
+      const { goalId } = created.value;
 
       for (const state of ['reserved', 'attempted_unresolved', 'dispatched_unresolved'] as const) {
         const receipt = await runtime.service.recordDeliveryReceipt(actor('session-v5'), {
@@ -1486,7 +1201,7 @@ describe('durable goal continuation persistence', () => {
       }
 
       const revised = await runtime.service.reviseGoalIntent(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: 0, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: 0, expectedUserIntentRevision: 0,
         steering: 'Keep the newer user request authoritative.',
         nextAction: 'Continue against intent revision 1.',
       });
@@ -1498,13 +1213,13 @@ describe('durable goal continuation persistence', () => {
       });
 
       const stale = await runtime.service.checkpointGoal(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: revised.value.revision, expectedUserIntentRevision: 0,
+        goalId, expectedRevision: revised.value.revision, expectedUserIntentRevision: 0,
         currentPhase: 'stale', summary: 'This must lose to newer user intent.', stepUpdates: [], nextAction: 'none', blockers: [], evidence: [],
       });
       expect(stale).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
 
       const capsule = await runtime.service.createContextCapsule(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: revised.value.revision, expectedUserIntentRevision: 1,
+        goalId, expectedRevision: revised.value.revision, expectedUserIntentRevision: 1,
         userSteering: ['Keep the newer user request authoritative.'],
         completedWork: ['Durable v5 state is persisted.'],
         decisions: ['Native host continuation only; no browser or DOM automation.'],
@@ -1521,7 +1236,7 @@ describe('durable goal continuation persistence', () => {
       expect(await runtime.service.listContextCapsules(actor('session-v5'), goalId)).toMatchObject({ ok: true, value: [{ id: capsuleId }] });
 
       const planned = await runtime.service.updateGoalPlan(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: 2, expectedUserIntentRevision: 1,
+        goalId, expectedRevision: 2, expectedUserIntentRevision: 1,
         steps: [
           { id: 'implement', title: 'Implement typed persistence', status: 'completed', summary: 'Done.' },
           { id: 'verify', title: 'Run verification', status: 'completed', summary: 'Done.' },
@@ -1530,27 +1245,27 @@ describe('durable goal continuation persistence', () => {
       expect(planned).toMatchObject({ ok: true, value: { revision: 3 } });
 
       const premature = await runtime.service.finishGoal(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: 3, status: 'completed', summary: 'Too early.', evidence: [],
+        goalId, expectedRevision: 3, status: 'completed', summary: 'Too early.', evidence: [],
       });
       expect(premature).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
 
       const accepted = await runtime.service.updateGoalAcceptance(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: 3, expectedUserIntentRevision: 1,
+        goalId, expectedRevision: 3, expectedUserIntentRevision: 1,
         updates: [{ criterionId: 'verified', status: 'completed', evidence: [{ kind: 'note', value: 'focused tests passed' }] }],
       });
       expect(accepted).toMatchObject({ ok: true, value: { revision: 4, acceptanceCriteria: [{ status: 'completed' }] } });
 
       const iteration = await runtime.service.advanceGoalIteration(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: 4, expectedUserIntentRevision: 1, evidenceAdded: true, nextAction: 'Run bounded review.',
+        goalId, expectedRevision: 4, expectedUserIntentRevision: 1, evidenceAdded: true, nextAction: 'Run bounded review.',
       });
       expect(iteration).toMatchObject({ ok: true, value: { revision: 5, iterationPolicy: { mode: 'iterate', currentIteration: 1 } } });
       const stopped = await runtime.service.advanceGoalIteration(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: 5, expectedUserIntentRevision: 1, evidenceAdded: false, nextAction: 'Stop iterating.',
+        goalId, expectedRevision: 5, expectedUserIntentRevision: 1, evidenceAdded: false, nextAction: 'Stop iterating.',
       });
       expect(stopped).toMatchObject({ ok: true, value: { revision: 6, iterationPolicy: { mode: 'outcome', currentIteration: 1 } } });
 
       const finished = await runtime.service.finishGoal(actor('session-v5'), {
-        goalId, leaseToken, expectedRevision: 6, status: 'completed', summary: 'v5 orchestration acceptance passed.', evidence: [{ kind: 'note', value: 'verified' }],
+        goalId, expectedRevision: 6, status: 'completed', summary: 'v5 orchestration acceptance passed.', evidence: [{ kind: 'note', value: 'verified' }],
       });
       expect(finished).toMatchObject({ ok: true, value: { status: 'completed', revision: 7 } });
     } finally {

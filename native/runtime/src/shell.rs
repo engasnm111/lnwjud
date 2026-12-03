@@ -25,7 +25,6 @@ const MAX_COMMAND_BYTES: usize = 16 * 1024;
 pub(crate) struct ShellRequest {
     #[schemars(length(min = 1, max = 128))]
     pub workspace_id: Option<String>,
-    pub goal_lease: Option<crate::goals::GoalLeaseProof>,
     #[schemars(length(min = 1, max = 16384))]
     pub command: String,
     #[schemars(length(min = 1, max = 4096))]

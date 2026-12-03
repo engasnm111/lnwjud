@@ -50,9 +50,15 @@ export function AppShell(props: AppShellProps): ReactElement {
   const nativeWindowsChrome = native && props.hostPlatform === 'win32';
   useEffect(() => {
     if (!native) return;
+    const reportReady = (): void => { void nativeDesktopRequest('rendererReady').catch(console.error); };
+    // A hidden update candidate has mounted, but WebView may suspend its paints.
+    if (document.visibilityState === 'hidden') {
+      reportReady();
+      return;
+    }
     let secondFrame = 0;
     const firstFrame = requestAnimationFrame(() => {
-      secondFrame = requestAnimationFrame(() => { void nativeDesktopRequest('rendererReady').catch(console.error); });
+      secondFrame = requestAnimationFrame(reportReady);
     });
     return (): void => {
       cancelAnimationFrame(firstFrame);

@@ -232,3 +232,19 @@ jobs:
           body_path: release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify published native release and updater feed
+        if: env.LNWJUD_NATIVE_RELEASE == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LNWJUD_RELEASE_ASSETS_DIRECTORY: ${{ github.workspace }}/release-assets
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if node scripts/collect-native-release-assets.mjs --verify-published; then
+              exit 0
+            fi
+            if [[ "$attempt" != 6 ]]; then sleep 5; fi
+          done
+          exit 1

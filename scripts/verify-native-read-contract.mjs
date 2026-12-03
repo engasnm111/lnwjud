@@ -108,11 +108,11 @@ try{
   database.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(
    'engineering_harness_settings_v1',JSON.stringify({schemaVersion:1,enabled:true,profile:'senior',applyTo:'all_workspaces',autoProjectAssessment:true}));
  }finally{database.close();}
- const engineering=await call('engineering_start_task',{goalKey:'audit-engineering',objective:'Refactor database migration',leaseSeconds:120},v=>{
+ const engineering=await call('engineering_start_task',{goalKey:'audit-engineering',objective:'Refactor database migration'},v=>{
   assert.equal(v.acquired,true);assert.equal(v.engineering.nativePolicyVersion,1);
  });
  if(engineering){
-  const access={goalId:engineering.goalId,leaseToken:engineering.leaseToken,expectedRevision:engineering.revision,expectedUserIntentRevision:engineering.userIntentRevision};
+  const access={goalId:engineering.goalId,expectedRevision:engineering.revision,expectedUserIntentRevision:engineering.userIntentRevision};
   const diff=await call('engineering_inspect_diff',access,v=>{
    assert.equal(v.evidence.source,'host_observed');
    assert.match(v.evidence.sourceDigest,/^[a-f0-9]{64}$/);
@@ -139,17 +139,16 @@ try{
   const missing=await send('tools/call',{name:'get_scheduled_continuation',arguments:{goalId:goal.goalId,latest:true}});
   assert.equal(missing.isError,true);
   assert.equal(missing.structuredContent.error.code,'INVALID_INPUT');
-  await call('finish_goal',{goalId:goal.goalId,leaseToken:goal.leaseToken,expectedRevision:goal.revision,status:'completed',summary:'Isolated audit complete'},v=>assert.equal(v.status,'completed'));
-  const unrelated=await call('run_goal',{goalKey:'audit-unrelated',objective:'Verify unrelated goal is fenced',scheduledContinuation:'off'},v=>assert.ok(v.goalId));
+  await call('finish_goal',{goalId:goal.goalId,expectedRevision:goal.revision,status:'completed',summary:'Isolated audit complete'},v=>assert.equal(v.status,'completed'));
+  const unrelated=await call('run_goal',{goalKey:'audit-unrelated',objective:'Track work independently of a schedule',scheduledContinuation:'off'},v=>assert.ok(v.goalId));
   const scheduled=await call('run_goal',{goalKey:'audit-only-scheduled-fixture',objective:'Validate local reservation lookup',scheduledContinuation:'auto'},v=>assert.ok(v.goalId));
   if(scheduled){
-   const prepared=await call('prepare_scheduled_continuation',{goalId:scheduled.goalId,leaseToken:scheduled.leaseToken,expectedRevision:scheduled.revision,currentPhase:'Fixture',summary:'Isolated database only',nextAction:'Verify readback',blockers:[],stepUpdates:[],evidence:[],activeTaskIds:[]},v=>{assert.equal(v.outcome,'prepared');assert.ok(v.continuation.continuationId);});
+   const prepared=await call('prepare_scheduled_continuation',{goalId:scheduled.goalId,expectedRevision:scheduled.revision,currentPhase:'Fixture',summary:'Isolated database only',nextAction:'Verify readback',blockers:[],stepUpdates:[],evidence:[],activeTaskIds:[]},v=>{assert.equal(v.outcome,'prepared');assert.ok(v.continuation.continuationId);});
    if(prepared){
     await call('get_scheduled_continuation',{continuationId:prepared.continuation.continuationId},v=>{assert.equal(v.continuationId,prepared.continuation.continuationId);assert.equal(v.goalId,scheduled.goalId);assert.equal(v.status,prepared.continuation.status);});
-    const denied=await send('tools/call',{name:'finish_goal',arguments:{goalId:unrelated.goalId,leaseToken:unrelated.leaseToken,expectedRevision:unrelated.revision,status:'completed',summary:'Isolated audit complete'}});
-    assert.equal(denied.isError,true);assert.equal(denied.structuredContent.error.code,'CONFLICT');
-    results.push({name:'rolling_goal_fence',status:'passed',note:'Unrelated goal cannot finish while a rolling goal reserves the workspace'});
-    const cannotFinish=await send('tools/call',{name:'finish_goal',arguments:{goalId:scheduled.goalId,leaseToken:scheduled.leaseToken,expectedRevision:prepared.goal.revision,status:'completed',summary:'Isolated preparation fixture only'}});
+    await call('finish_goal',{goalId:unrelated.goalId,expectedRevision:unrelated.revision,status:'completed',summary:'Isolated audit complete'},v=>assert.equal(v.status,'completed'));
+    results.push({name:'independent_goal_completion',status:'passed',note:'An unrelated goal can finish while a schedule is prepared in the same workspace'});
+    const cannotFinish=await send('tools/call',{name:'finish_goal',arguments:{goalId:scheduled.goalId,expectedRevision:prepared.goal.revision,status:'completed',summary:'Isolated preparation fixture only'}});
     assert.equal(cannotFinish.isError,true);assert.equal(cannotFinish.structuredContent.error.code,'CONFLICT');
     results.push({name:'scheduled_goal_finish_fence',status:'passed',note:'Prepared synthetic schedule cannot be silently bypassed'});
     // The isolated fixture has never created a native schedule; delete the temporary database in finally.

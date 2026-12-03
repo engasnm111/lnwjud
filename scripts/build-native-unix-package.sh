@@ -225,8 +225,8 @@ EOF
 </dict></plist>
 EOF
         plutil -lint "$bundle/Info.plist"
-        codesign --force --sign - "$bundle/MacOS/lnwjud-runtime"
-        codesign --force --sign - "$app"
+        codesign --force --options runtime --timestamp=none --sign - "$bundle/MacOS/lnwjud-runtime"
+        codesign --force --options runtime --timestamp=none --sign - "$app"
         codesign --verify --deep --strict "$app"
         ditto -c -k --keepParent "$app" "$output/lnwjud-$version-$architecture$suffix.zip"
         hdiutil create -srcfolder "$work/dmg-root" -volname lnwjud -format UDZO "$output/lnwjud-$version-$architecture$suffix.dmg"

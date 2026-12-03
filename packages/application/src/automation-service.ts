@@ -14,7 +14,6 @@ import {
   type AutomationRunStatus,
   type AutomationShellDispatch,
   type GoalEvidence,
-  type GoalLeaseProof,
   type GoalStepUpdate,
   type GoalTrackedTask,
   type Result,
@@ -36,7 +35,6 @@ import type {
   FinishGoalResult,
   GoalSnapshot,
   GetGoalRequest,
-  ValidateGoalLeaseRequest,
 } from './goal-continuation-service.js';
 import type { AutomationVerificationPort } from './automation-verifier.js';
 
@@ -62,7 +60,7 @@ export interface AutomationRepositoryPort {
 
 export interface AutomationGoalPort {
   getGoal(actor: FileActor, request: GetGoalRequest): Promise<Result<GoalSnapshot>>;
-  validateGoalLease(actor: FileActor, request: ValidateGoalLeaseRequest): Promise<Result<GoalSnapshot>>;
+  requireActiveGoal(actor: FileActor, goalId: string): Promise<Result<GoalSnapshot>>;
   checkpointGoal(actor: FileActor, request: CheckpointGoalRequest): Promise<Result<GoalSnapshot>>;
   finishGoal(actor: FileActor, request: FinishGoalRequest): Promise<Result<FinishGoalResult>>;
   cancelGoal(actor: FileActor, request: CancelGoalRequest): Promise<Result<CancelGoalResult>>;
@@ -84,7 +82,7 @@ export interface AutomationDispatchRequest {
   readonly dispatch: AutomationShellDispatch;
   readonly role: AutomationMilestoneRecord['role'];
   readonly cancelWithGoal: boolean;
-  readonly goalLease: GoalLeaseProof;
+  readonly goalId: string;
   readonly userConfirmed?: boolean;
 }
 
@@ -111,7 +109,6 @@ export interface AutomationDispatchPort {
 export interface CreateAutomationRunRequest {
   readonly workspaceId: string;
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly plan: unknown;
 }
 
@@ -121,9 +118,8 @@ export interface AutomationRunLocator {
 }
 
 export interface MutateAutomationRunRequest extends AutomationRunLocator {
-  /** Public callers bind their proof to the stored root goal; internal callers may omit it for compatibility. */
+  /** Public callers identify the stored root Goal explicitly. */
   readonly goalId?: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly userConfirmed?: boolean;
 }
@@ -184,7 +180,7 @@ export class AutomationService {
     if (!goalId.ok) return goalId;
     const plan = validateAutomationPlan(request.plan);
     if (!plan.ok) return plan;
-    const goal = await this.goals.validateGoalLease(actor, { goalId: goalId.value, leaseToken: request.leaseToken });
+    const goal = await this.goals.requireActiveGoal(actor, goalId.value);
     if (!goal.ok) return goal;
     if (goal.value.workspaceId !== workspaceId.value) {
       return err(appError('PERMISSION_DENIED', 'Goal does not belong to the requested workspace'));
@@ -237,7 +233,7 @@ export class AutomationService {
     }
     const paused = this.transitionRun(actor, authorized.value.run, request.expectedRevision, 'paused', 'run_paused');
     if (!paused.ok) return paused;
-    const checkpoint = await this.syncGoalState(actor, authorized.value.goal, paused.value, request.leaseToken, 'control:pause');
+    const checkpoint = await this.syncGoalState(actor, authorized.value.goal, paused.value, 'control:pause');
     return checkpoint.ok ? paused : err(checkpoint.error);
   }
 
@@ -249,7 +245,7 @@ export class AutomationService {
     }
     const resumed = this.transitionRun(actor, authorized.value.run, request.expectedRevision, 'active', 'run_resumed');
     if (!resumed.ok) return resumed;
-    const checkpoint = await this.syncGoalState(actor, authorized.value.goal, resumed.value, request.leaseToken, 'control:resume');
+    const checkpoint = await this.syncGoalState(actor, authorized.value.goal, resumed.value, 'control:resume');
     return checkpoint.ok ? resumed : err(checkpoint.error);
   }
 
@@ -337,7 +333,6 @@ export class AutomationService {
       actor,
       goal.value,
       stored,
-      request.leaseToken,
       'finalize',
       true,
     );
@@ -345,7 +340,6 @@ export class AutomationService {
     const terminalEvidence = automationGoalEvidence(stored);
     const finished = await this.goals.finishGoal(actor, {
       goalId: stored.run.goalId,
-      leaseToken: request.leaseToken,
       expectedRevision: checkpoint.value.revision,
       status: 'completed',
       summary: `Automation run ${stored.run.id} completed with verified evidence.`,
@@ -374,14 +368,9 @@ export class AutomationService {
       return err(appError('CONFLICT', 'Automation run cannot advance from its current state', true));
     }
 
-    const goalLease: GoalLeaseProof = {
-      goalId: authorized.value.goal.goalId,
-      leaseToken: request.leaseToken,
-      leaseGeneration: authorized.value.goal.leaseGeneration,
-    };
     let goal = authorized.value.goal;
     if (requiresPreflightGoalSync(stored)) {
-      const synchronized = await this.syncGoalState(actor, goal, stored, request.leaseToken, 'recovery:preflight');
+      const synchronized = await this.syncGoalState(actor, goal, stored, 'recovery:preflight');
       if (!synchronized.ok) return synchronized;
       goal = synchronized.value;
     }
@@ -390,8 +379,7 @@ export class AutomationService {
       return this.withGoalCheckpoint(
         actor,
         goal,
-        request.leaseToken,
-        this.observeUnresolved(actor, stored, unresolved, goalLease, request.userConfirmed),
+        this.observeUnresolved(actor, stored, unresolved, request.userConfirmed),
       );
     }
 
@@ -400,8 +388,7 @@ export class AutomationService {
       return this.withGoalCheckpoint(
         actor,
         goal,
-        request.leaseToken,
-        this.observeInFlight(actor, stored, inFlight, goalLease, request.userConfirmed),
+        this.observeInFlight(actor, stored, inFlight, request.userConfirmed),
       );
     }
     const verifying = stored.milestones.find((milestone) => milestone.status === 'verifying');
@@ -411,8 +398,7 @@ export class AutomationService {
       return this.withGoalCheckpoint(
         actor,
         goal,
-        request.leaseToken,
-        this.verifyMilestone(actor, stored, verifying, attempt, goalLease, request.userConfirmed),
+        this.verifyMilestone(actor, stored, verifying, attempt, request.userConfirmed),
       );
     }
 
@@ -423,7 +409,6 @@ export class AutomationService {
       return this.withGoalCheckpoint(
         actor,
         goal,
-        request.leaseToken,
         ok({ run: stored, boundary: 'idle' }),
       );
     }
@@ -459,7 +444,7 @@ export class AutomationService {
     if (!reserved.ok) return reserved;
     stored = reserved.value;
     const attempt = requireAttempt(stored, identity.attemptId);
-    const dispatchRequest = toDispatchRequest(stored, milestone, attempt, goalLease, request.userConfirmed);
+    const dispatchRequest = toDispatchRequest(stored, milestone, attempt, request.userConfirmed);
     let observation: Result<AutomationDispatchObservation>;
     try {
       observation = await this.dispatch.launch(actor, dispatchRequest);
@@ -469,7 +454,6 @@ export class AutomationService {
     return this.withGoalCheckpoint(
       actor,
       goal,
-      request.leaseToken,
       this.persistDispatchObservation(actor, stored, milestone, attempt, observation, 'launch'),
     );
   }
@@ -477,7 +461,6 @@ export class AutomationService {
   private async withGoalCheckpoint(
     actor: FileActor,
     goal: GoalSnapshot,
-    leaseToken: string,
     result: Result<AutomationAdvanceResult> | Promise<Result<AutomationAdvanceResult>>,
   ): Promise<Result<AutomationAdvanceResult>> {
     const advanced = await result;
@@ -486,7 +469,6 @@ export class AutomationService {
       actor,
       goal,
       advanced.value.run,
-      leaseToken,
       `advance:${advanced.value.boundary}`,
     );
     return checkpoint.ok ? advanced : err(checkpoint.error);
@@ -496,7 +478,6 @@ export class AutomationService {
     actor: FileActor,
     goal: GoalSnapshot,
     stored: StoredAutomationRun,
-    leaseToken: string,
     reason: string,
     force = false,
   ): Promise<Result<GoalSnapshot>> {
@@ -521,7 +502,6 @@ export class AutomationService {
     if (!changed) return ok(goal);
     return this.goals.checkpointGoal(actor, {
       goalId: stored.run.goalId,
-      leaseToken,
       expectedRevision: goal.revision,
       currentPhase,
       summary: `Automation run ${stored.run.id} checkpointed (${reason}).`,
@@ -530,7 +510,6 @@ export class AutomationService {
       blockers,
       evidence: automationGoalEvidence(stored),
       trackedTasks,
-      releaseLease: false,
     });
   }
 
@@ -578,10 +557,7 @@ export class AutomationService {
   ): Promise<Result<GoalSnapshot>> {
     const requestValidation = this.validateMutationRequest(stored, request);
     if (!requestValidation.ok) return requestValidation;
-    if (typeof request.leaseToken !== 'string' || request.leaseToken.trim().length === 0) {
-      return err(appError('CONFLICT', 'A current goal lease is required', true));
-    }
-    return this.goals.validateGoalLease(actor, { goalId: stored.run.goalId, leaseToken: request.leaseToken });
+    return this.goals.requireActiveGoal(actor, stored.run.goalId);
   }
 
   private transitionRun(
@@ -601,12 +577,11 @@ export class AutomationService {
     actor: FileActor,
     stored: StoredAutomationRun,
     milestone: AutomationMilestoneRecord,
-    goalLease: GoalLeaseProof,
     userConfirmed?: boolean,
   ): Promise<Result<AutomationAdvanceResult>> {
     const attempt = latestAttempt(stored, milestone.id);
     if (attempt === undefined) return err(appError('INTERNAL_ERROR', 'In-flight automation milestone has no reserved attempt', true));
-    const request = toDispatchRequest(stored, milestone, attempt, goalLease, userConfirmed);
+    const request = toDispatchRequest(stored, milestone, attempt, userConfirmed);
     let observation: Result<AutomationDispatchObservation>;
     try {
       observation = await this.dispatch.observe(actor, request);
@@ -667,7 +642,6 @@ export class AutomationService {
     stored: StoredAutomationRun,
     milestone: AutomationMilestoneRecord,
     attempt: AutomationAttemptRecord,
-    goalLease: GoalLeaseProof,
     userConfirmed?: boolean,
   ): Promise<Result<AutomationAdvanceResult>> {
     let verified: Awaited<ReturnType<AutomationVerificationPort['verify']>>;
@@ -676,7 +650,7 @@ export class AutomationService {
         stored,
         milestone,
         attempt,
-        goalLease,
+        goalId: stored.run.goalId,
         ...(userConfirmed === undefined ? {} : { userConfirmed }),
       });
     } catch {
@@ -741,13 +715,12 @@ export class AutomationService {
     actor: FileActor,
     stored: StoredAutomationRun,
     attempt: AutomationAttemptRecord,
-    goalLease: GoalLeaseProof,
     userConfirmed?: boolean,
   ): Promise<Result<AutomationAdvanceResult>> {
     const milestone = requireMilestone(stored, attempt.milestoneId);
     let observation: Result<AutomationDispatchObservation>;
     try {
-      observation = await this.dispatch.observe(actor, toDispatchRequest(stored, milestone, attempt, goalLease, userConfirmed));
+      observation = await this.dispatch.observe(actor, toDispatchRequest(stored, milestone, attempt, userConfirmed));
     } catch {
       observation = err(appError('INTERNAL_ERROR', 'Automation observation outcome is unknown', true));
     }
@@ -811,7 +784,7 @@ export class AutomationService {
     try {
       relaunched = await this.dispatch.launch(
         actor,
-        toDispatchRequest(reserved.value, refreshedMilestone, nextAttempt, goalLease, userConfirmed),
+        toDispatchRequest(reserved.value, refreshedMilestone, nextAttempt, userConfirmed),
       );
     } catch {
       relaunched = err(appError('INTERNAL_ERROR', 'Automation recovery dispatch outcome is unknown', true));
@@ -950,7 +923,6 @@ function toDispatchRequest(
   stored: StoredAutomationRun,
   milestone: AutomationMilestoneRecord,
   attempt: AutomationAttemptRecord,
-  goalLease: GoalLeaseProof,
   userConfirmed?: boolean,
 ): AutomationDispatchRequest {
   return {
@@ -969,7 +941,7 @@ function toDispatchRequest(
     dispatch: milestone.dispatch,
     role: milestone.role,
     cancelWithGoal: milestone.cancelWithGoal,
-    goalLease,
+    goalId: stored.run.goalId,
     ...(userConfirmed === undefined ? {} : { userConfirmed }),
   };
 }

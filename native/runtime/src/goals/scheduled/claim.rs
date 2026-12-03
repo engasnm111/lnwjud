@@ -3,22 +3,19 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
-use uuid::Uuid;
 
 use crate::{Result, RuntimeError, jobs, store::Store};
 
 use super::super::{
-    Goal, goal_fields, require_current_goal_mutation_ready, require_goal, token_hash,
+    Goal, goal_fields, require_goal, require_native_engineering_policy, token_hash,
 };
 use super::{
-    Continuation, Selector, bounded_text, cancellation_instruction, conflict, instant, invalid,
-    select, update,
+    Continuation, Selector, bounded_text, cancellation_instruction, conflict, instant, select,
+    update,
 };
 
 const INTERVAL_SECONDS: i64 = 3600;
 const EARLY_SECONDS: i64 = 120;
-const STALE_SECONDS: i64 = 60;
-const NATIVE_SESSION: &str = "native-scheduled:";
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -26,7 +23,6 @@ pub(crate) struct ClaimContinuation {
     continuation_id: String,
     goal_id: Option<String>,
     workspace_id: Option<String>,
-    lease_seconds: Option<i64>,
     #[serde(rename = "userConfirmed")]
     _user_confirmed: Option<bool>,
 }
@@ -39,10 +35,6 @@ impl Store {
         request: ClaimContinuation,
     ) -> Result<Value> {
         let id = bounded_text(&request.continuation_id, 128)?;
-        let duration = request.lease_seconds.unwrap_or(600);
-        if !(30..=600).contains(&duration) {
-            return Err(invalid("leaseSeconds must be between 30 and 600"));
-        }
         if request
             .workspace_id
             .as_deref()
@@ -75,7 +67,6 @@ impl Store {
             goal,
             continuation,
             actor,
-            duration,
             OffsetDateTime::now_utc(),
             mutation.is_none(),
         )?;
@@ -90,7 +81,6 @@ fn claim_recurring(
     goal: Goal,
     mut continuation: Continuation,
     actor: &str,
-    duration: i64,
     now: OffsetDateTime,
     mutation_busy: bool,
 ) -> Result<Value> {
@@ -144,14 +134,7 @@ fn claim_recurring(
         status,
         "cancel_required" | "cancel_failed" | "cancel_uncertain"
     ) {
-        record_run(
-            db,
-            &continuation,
-            &tick,
-            now,
-            "terminal_cleanup_required",
-            None,
-        )?;
+        record_run(db, &continuation, &tick, now, "terminal_cleanup_required")?;
         let mut response = no_work(
             &goal,
             &continuation,
@@ -184,13 +167,14 @@ fn claim_recurring(
     } else {
         INTERVAL_SECONDS - since_anchor % INTERVAL_SECONDS
     };
-    let providers_ready = match require_current_goal_mutation_ready(db, &goal) {
+    let providers_ready = match require_native_engineering_policy(&goal) {
         Ok(()) => true,
         Err(RuntimeError::Conflict(_)) => false,
         Err(error) => return Err(error),
     };
     if mutation_busy
         || !providers_ready
+        || crate::migration::migrated_writes_pending(db, &goal.workspace_id)?
         || crate::writer_lease::blocks_unleased_mutation(db, &goal.workspace_id)?
         || jobs::active_in_workspace(db, &goal.workspace_id)?
         || store
@@ -204,81 +188,23 @@ fn claim_recurring(
         return busy(db, &goal, &continuation, &tick, now, tick_wait);
     }
 
-    let (session, heartbeat, activity): (Option<String>, Option<String>, i64) = db.query_row(
-        "SELECT lease_owner_session_id, lease_heartbeat_at, lease_activity_seq FROM goals WHERE id = ?1",
-        [&goal.goal_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    let expires = goal.lease_expires_at.as_deref().map(instant).transpose()?;
-    let acquisition = match expires {
-        None => "normal",
-        Some(expires) if expires <= now => "expired_lease",
-        Some(_) => {
-            // The old runtime's session cannot be observed by the native host.
-            let native = session
-                .as_deref()
-                .is_none_or(|id| id.starts_with(NATIVE_SESSION));
-            let age = heartbeat
-                .as_deref()
-                .map(instant)
-                .transpose()?
-                .map(|time| (now - time).whole_seconds());
-            if !native || age.is_none() {
-                return busy(db, &goal, &continuation, &tick, now, tick_wait);
-            }
-            let age = age.unwrap_or_default();
-            if age < STALE_SECONDS {
-                return busy(
-                    db,
-                    &goal,
-                    &continuation,
-                    &tick,
-                    now,
-                    (STALE_SECONDS - age).min(tick_wait),
-                );
-            }
-            "orphan_recovered"
-        }
-    };
-
-    let lease = Uuid::new_v4().simple().to_string();
-    let new_session = format!("{NATIVE_SESSION}{}", Uuid::new_v4().simple());
-    let now_text = timestamp(now)?;
-    let expiry_text = timestamp(now + Duration::seconds(duration))?;
-    let updated = db.execute(
-        "UPDATE goals SET lease_owner_client_id = ?2, lease_owner_session_id = ?3,
-            lease_token_hash = ?4, lease_duration_seconds = ?5, lease_generation = lease_generation + 1,
-            lease_activity_seq = 0, lease_heartbeat_at = ?6, lease_expires_at = ?7, updated_at = ?6
-          WHERE id = ?1 AND status = 'active' AND revision = ?8 AND lease_generation = ?9 AND lease_activity_seq = ?10",
-        params![goal.goal_id, actor, new_session, token_hash(&lease), duration, now_text, expiry_text,
-                goal.revision, goal.lease_generation, activity],
-    )?;
-    if updated != 1 {
-        return Err(conflict(
-            "The scheduled goal changed before the lease could be acquired",
-        ));
+    // Recording delivery prevents duplicate notifications for this interval.
+    // It grants no authority over workspace operations.
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_scheduled_continuation_runs
+         WHERE continuation_id=?1 AND run_key=?2 AND outcome IN ('acquired','orphan_recovered'))",
+        params![continuation.id()?, tick],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return no_work(&goal, &continuation, "already_claimed", Some(&tick));
     }
-    let active = require_goal(db, &goal.workspace_id, actor, &goal.goal_id)?;
-    let history = if acquisition == "orphan_recovered" {
-        acquisition
-    } else {
-        "acquired"
-    };
-    record_run(
-        db,
-        &continuation,
-        &tick,
-        now,
-        history,
-        Some(active.lease_generation),
-    )?;
-    let mut state = goal_fields(&active)?;
+    record_run(db, &continuation, &tick, now, "acquired")?;
+    let mut state = goal_fields(&goal)?;
     state["acquired"] = true.into();
     Ok(json!({
-        "outcome": "recurring_acquired", "continuation": continuation.record, "goal": state,
-        "leaseToken": lease, "leaseGeneration": active.lease_generation, "acquisition": acquisition,
-        "runKey": tick, "currentWakeMayReturn": false,
-        "nextRequiredAction": "continue_work_with_existing_recurring_watchdog",
+        "outcome":"recurring_acquired", "continuation":continuation.record, "goal":state,
+        "runKey":tick, "currentWakeMayReturn":false,
+        "nextRequiredAction":"continue_work_with_existing_recurring_watchdog"
     }))
 }
 
@@ -306,8 +232,8 @@ fn busy(
     now: OffsetDateTime,
     retry: i64,
 ) -> Result<Value> {
-    record_run(db, continuation, tick, now, "worker_busy_noop", None)?;
-    let mut response = no_work(goal, continuation, "worker_busy_noop", Some(tick))?;
+    record_run(db, continuation, tick, now, "workspace_busy_noop")?;
+    let mut response = no_work(goal, continuation, "workspace_busy_noop", Some(tick))?;
     response["retryAfterSeconds"] = retry.max(1).into();
     response["nextRequiredAction"] = "return_without_mutation_and_wait_for_next_interval".into();
     Ok(response)
@@ -318,7 +244,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn due_claim_preserves_current_lease_while_workspace_mutation_is_active() -> Result<()> {
+    fn due_claim_checks_actual_mutation_not_abandoned_worker_state() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let project = tempfile::tempdir()?;
         let store = Store::open(profile.path())?;
@@ -334,7 +260,7 @@ mod tests {
             .unwrap(),
         )?;
         let prepared = store.prepare_scheduled_continuation(&workspace, actor, serde_json::from_value(json!({
-            "goalId":goal["goalId"], "leaseToken":goal["leaseToken"], "expectedRevision":goal["revision"],
+            "goalId":goal["goalId"], "expectedRevision":goal["revision"],
             "currentPhase":"validation", "summary":"Fixture ready", "nextAction":"Continue validation"
         })).unwrap())?;
         let id = prepared["continuation"]["continuationId"].as_str().unwrap();
@@ -355,13 +281,6 @@ mod tests {
                 "UPDATE goal_scheduled_continuations SET due_at=?2 WHERE id=?1",
                 params![id, timestamp(now - Duration::minutes(1))?],
             )?;
-            db.execute(
-                "UPDATE goals SET lease_expires_at=?2 WHERE id=?1",
-                params![
-                    goal["goalId"].as_str().unwrap(),
-                    timestamp(now - Duration::seconds(1))?
-                ],
-            )?;
         }
         let guard = store.mutation_gate.enter(&workspace)?;
         let claim = || {
@@ -375,21 +294,18 @@ mod tests {
             )
         };
         let busy = claim()?;
-        assert_eq!(busy["outcome"], "worker_busy_noop");
+        assert_eq!(busy["outcome"], "workspace_busy_noop");
         assert!(busy.get("leaseToken").is_none());
-        assert_eq!(busy["goal"]["leaseGeneration"], goal["leaseGeneration"]);
         assert_eq!(busy["continuation"]["nativeTaskId"], "fixture-hourly-task");
         drop(guard);
         let acquired = claim()?;
         assert_eq!(acquired["outcome"], "recurring_acquired");
-        assert_eq!(
-            acquired["leaseGeneration"],
-            goal["leaseGeneration"].as_i64().unwrap() + 1
-        );
+        assert!(acquired.get("leaseToken").is_none());
         assert_eq!(
             acquired["continuation"]["nativeTaskId"],
             "fixture-hourly-task"
         );
+        assert_eq!(claim()?["outcome"], "already_claimed");
         Ok(())
     }
 }
@@ -404,7 +320,6 @@ fn record_run(
     tick: &str,
     now: OffsetDateTime,
     outcome: &str,
-    generation: Option<i64>,
 ) -> Result<()> {
     let native_task = continuation.task_id().ok_or(RuntimeError::Unavailable)?;
     let id = continuation.id()?;
@@ -414,14 +329,14 @@ fn record_run(
     db.execute(
         "INSERT INTO goal_scheduled_continuation_runs
             (id, continuation_id, run_key, native_task_id, observed_at, outcome,
-             lease_generation, created_at, updated_at)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?5, ?5)
+             created_at, updated_at)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, ?5)
           ON CONFLICT(continuation_id, run_key) DO UPDATE SET
             observed_at = excluded.observed_at, outcome = excluded.outcome,
-            lease_generation = excluded.lease_generation, updated_at = excluded.updated_at
-          WHERE excluded.outcome <> 'worker_busy_noop'
+            updated_at = excluded.updated_at
+          WHERE excluded.outcome <> 'workspace_busy_noop'
              OR goal_scheduled_continuation_runs.outcome NOT IN ('acquired', 'orphan_recovered')",
-        params![run_id, id, tick, native_task, now, outcome, generation],
+        params![run_id, id, tick, native_task, now, outcome],
     )?;
     Ok(())
 }

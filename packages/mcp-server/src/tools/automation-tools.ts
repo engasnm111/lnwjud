@@ -22,7 +22,7 @@ export function automationTools(context: McpToolContext): McpToolDefinition[] {
   return [
     defineTool({
       name: 'automation_create',
-      description: 'Create one owner- and workspace-scoped durable shell automation run beneath an existing leased Goal. The plan must be a bounded acyclic milestone graph with evidence-producing verification for every milestone.',
+      description: 'Create one owner- and workspace-scoped durable shell automation run beneath an existing active Goal. The plan must be a bounded acyclic milestone graph with evidence-producing verification for every milestone.',
       permission: 'WRITE',
       annotations: { readOnlyHint: false, destructiveHint: false },
       inputSchema: automationCreateSchema,
@@ -51,7 +51,7 @@ export function automationTools(context: McpToolContext): McpToolDefinition[] {
     }),
     defineTool({
       name: 'automation_run',
-      description: 'Advance one leased durable automation run to its next deterministic dispatch, observation, or verification boundary. Repeat with the returned current revision; this operation never creates a scheduler.',
+      description: 'Advance one durable automation run to its next deterministic dispatch, observation, or verification boundary. Repeat with the returned current revision; this operation never creates a scheduler.',
       permission: 'EXECUTE',
       annotations: { readOnlyHint: false, destructiveHint: true },
       inputSchema: automationRunSchema,
@@ -63,7 +63,7 @@ export function automationTools(context: McpToolContext): McpToolDefinition[] {
     }),
     defineTool({
       name: 'automation_control',
-      description: 'Pause, resume, or cancel one leased durable automation run. Cancellation also applies the run cancellation policy to its root Goal.',
+      description: 'Pause, resume, or cancel one durable automation run. Cancellation also applies the run cancellation policy to its root Goal.',
       permission: 'DANGEROUS',
       annotations: { readOnlyHint: false, destructiveHint: true },
       inputSchema: automationControlSchema,
@@ -98,7 +98,6 @@ function mutationRequest(input: {
   readonly workspaceId: string;
   readonly goalId: string;
   readonly runId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly userConfirmed?: boolean | undefined;
 }): MutateAutomationRunRequest {
@@ -106,7 +105,6 @@ function mutationRequest(input: {
     workspaceId: input.workspaceId,
     goalId: input.goalId,
     runId: input.runId,
-    leaseToken: input.leaseToken,
     expectedRevision: input.expectedRevision,
     ...(input.userConfirmed === undefined ? {} : { userConfirmed: input.userConfirmed }),
   };

@@ -150,7 +150,12 @@ pub(super) fn verify_installed(root: &Path, expected: &str) -> Result<()> {
 /// runtime and renderer hashes come from the manifest-bound build receipt.
 /// This is installed-byte consistency, not a substitute for authenticating
 /// the official downloaded Setup or trusting the installation directory.
-pub(crate) fn verify_update_slot(root: &Path, version: &str) -> Result<()> {
+pub(crate) struct UpdateSlotIdentity {
+    pub(crate) runtime_sha256: String,
+    pub(crate) desktop_sha256: String,
+}
+
+pub(crate) fn verify_update_slot(root: &Path, version: &str) -> Result<UpdateSlotIdentity> {
     let _directories = pin_directories(root)?;
     let slot = root
         .file_name()
@@ -233,7 +238,10 @@ pub(crate) fn verify_update_slot(root: &Path, version: &str) -> Result<()> {
     for entry in &manifest.files {
         verify_entry(root, entry, io::sink())?;
     }
-    Ok(())
+    Ok(UpdateSlotIdentity {
+        runtime_sha256: build.runtime_sha256,
+        desktop_sha256: build.desktop_sha256,
+    })
 }
 
 fn verify_entry(root: &Path, entry: &Entry, output: impl io::Write) -> Result<()> {

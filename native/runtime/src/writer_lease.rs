@@ -1,9 +1,8 @@
-//! Durable native workspace writer ownership. Independent of Goal leases.
+//! Durable native workspace writer ownership.
 //! An invocation reservation is never cleared merely because its lease expires.
 //! The transport must settle the exact reservation after verified termination.
-//! This is the staged storage contract, not a published MCP tool: activation
-//! requires all Desktop, MCP and protected-process admission/settlement paths
-//! to share this fence. A process exit alone is not descendant termination proof.
+//! Synchronous MCP file changes hold the live workspace lock for the entire
+//! operation. Protected process reservations remain independent of that lock.
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use schemars::JsonSchema;
@@ -27,6 +26,17 @@ pub(crate) struct MutationGate {
 pub(crate) struct MutationPermit {
     _lock: std::fs::File,
     _profile: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for MutationPermit {
+    fn drop(&mut self) {
+        // A child created concurrently with this operation can briefly keep
+        // the lock's open file description alive between fork and exec.
+        // Release ownership now so that descriptor cannot prolong admission.
+        let _ = self._lock.unlock();
+        let _ = self._profile.unlock();
+    }
 }
 
 impl MutationGate {
@@ -266,6 +276,34 @@ fn require_idle(db: &Connection, workspace: &str) -> Result<()> {
     Ok(())
 }
 
+/// Authenticate a synchronous file operation under the same lock used by
+/// acquisition, release and Desktop mutations. File recovery is handled by
+/// the file operation itself. Async writers still need their own reservation.
+pub(crate) fn enter_file_mutation(
+    store: &Store,
+    workspace: &str,
+    client: &str,
+    session: &str,
+    proof: &Proof,
+) -> Result<MutationPermit> {
+    let permit = store.mutation_gate.enter(workspace)?;
+    let mut db = store.connection()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_idle(&tx, workspace)?;
+    let now = now_ms();
+    if !read(&tx, workspace)?
+        .is_some_and(|row| row.expires > now && owned(&row, client, session, proof))
+    {
+        return Err(conflict("Stale or foreign workspace writer lease"));
+    }
+    tx.execute(
+        "UPDATE native_writer_leases SET activity_ms=?2 WHERE workspace_id=?1",
+        params![workspace, now],
+    )?;
+    tx.commit()?;
+    Ok(permit)
+}
+
 /// Read-only status without returning credentials or session secrets.
 pub fn status(store: &Store, workspace: &str) -> Result<Value> {
     let db = store.connection()?;
@@ -483,6 +521,25 @@ pub fn settle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_mutation_releases_locks_even_during_a_concurrent_fork() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let gate = MutationGate::new(profile.path());
+        let owner = gate.enter("workspace")?;
+        assert!(gate.try_enter("workspace")?.is_none());
+        assert!(gate.block_for_update().is_err());
+
+        // Duplicates model the open file descriptions copied by a Unix fork.
+        let inherited_workspace = owner._lock.try_clone()?;
+        let inherited_profile = owner._profile.try_clone()?;
+        drop(owner);
+        assert!(gate.try_enter("workspace")?.is_some());
+        assert!(gate.block_for_update().is_ok());
+        drop((inherited_workspace, inherited_profile));
+        Ok(())
+    }
 
     #[test]
     fn lease_admission_cannot_cross_workspace_mutation_or_profile_replacement() -> Result<()> {

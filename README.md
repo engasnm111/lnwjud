@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Cross-platform local AI-agent runtime and MCP gateway</strong><br />
-  <em>v6.0.0 development: Rust runtime, Tauri desktop and 76 core MCP tools. Published v5.9.7 remains available below; native functional parity is still being verified.</em>
+  <em>v6.0.0 development: Rust runtime, Tauri desktop and 80 core MCP tools. Published v5.9.7 remains available below; native functional parity is still being verified.</em>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4" />
   <img alt="Node.js for source development" src="https://img.shields.io/badge/Node.js-24.x-339933" />
-  <img alt="Native MCP development catalog" src="https://img.shields.io/badge/MCP-76%20core%20tools-6f42c1" />
+  <img alt="Native MCP development catalog" src="https://img.shields.io/badge/MCP-80%20core%20tools-6f42c1" />
 </p>
 
 <h2 align="center">Download lnwjud</h2>
@@ -55,9 +55,11 @@
 
 ## Current source version: v6.0.0
 
-The source includes a Rust runtime and a Tauri desktop that embeds the original React Agent Control Center. The native runtime advertises **76 core MCP tools**; the 289-tool TypeScript compatibility inventory reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows fixtures launched the desktop after clean installation and upgrades using the flat and slotted 5.x layouts. Migration keeps the original profile and stages a separate working profile with a verified backup. The Windows installer restores the previous registration, shortcuts, and MCP launcher on rollback. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
+The source includes a Rust runtime and a Tauri desktop that embeds the original React Agent Control Center. The native runtime advertises **80 core MCP tools**; the 289-tool TypeScript compatibility inventory reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows fixtures launched the desktop after clean installation and upgrades using the flat and slotted 5.x layouts. Migration keeps the original profile and stages a separate working profile with a verified backup. The Windows installer restores the previous registration, shortcuts, and MCP launcher on rollback. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 
 The Rust runtime provisions verified OpenAI and Cloudflare tunnel dependencies in **Auto** mode. **Manual** mode keeps the selected path. A staged dependency update waits for confirmation before restarting an active, owned tunnel. [Local tunnel continuity](docs/development/OPENAI_TUNNEL_LOCAL_CONTINUITY.md)
+
+Durable Goals in the Rust runtime record plans, tasks, checkpoints, resume context, and completion evidence. Workspace operations use the existing authentication, permissions, and resource-specific safeguards. Goal updates use the authenticated owner and the current revision. [Architecture](docs/codebase/ARCHITECTURE.md#rust-application-in-the-current-source)
 
 The Windows application updater requires a clean runtime shutdown and an authenticated acknowledgment from an attached profile owner before handing control to Setup. A refused Tunnel stop or lost shutdown receipt cancels the handoff. Production updater acceptance against a newer native release remains pending.
 
@@ -100,7 +102,7 @@ Engineering Harness is **Off by default**. Enable it in **Settings → Engineeri
 - **Policy precedence:** explicit workspace/project opt-out wins; project policy can strengthen a preset but cannot silently weaken an explicit user opt-out.
 - **Durability:** `engineering_start_task` reuses the existing durable Goal authority. Requirement changes increment the Goal intent revision and stale only affected Engineering gates instead of resetting proven work.
 - **Evidence:** required checks remain Pending/Running/Failed/Stale until observed evidence satisfies them. Host-observed mechanical checks are not replaced by a model assertion.
-- **Enforcement:** first-party development mutations such as guarded file edits, Git, shell/process/project commands, verification, Codex/Agent Swarm and worktree operations require the current `engineeringTask` binding when Harness is active. Existing permission, Active Project, recovery, Full Bypass and rolling `goalLease` rules still apply independently.
+- **Enforcement:** the TypeScript compatibility runtime checks prepared Engineering task scope and policy where the Harness is enabled. An explicitly associated Goal uses the current Goal and user-intent revisions. Workspace permissions, Active Project, recovery and Full Bypass rules apply independently.
 - **Advisory boundary:** external `mcp_call`, general Office/web/native-UI routes are not mechanically Engineering-guarded in v5.7.0; their existing security/permission controls remain authoritative.
 - **No hidden writes:** project assessment and the Settings project-profile preview do not write repository files, commit, push, deploy, or create a Scheduled Task by themselves.
 

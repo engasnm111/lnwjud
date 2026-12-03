@@ -39,8 +39,7 @@ try {
             throw "Portable payload digest mismatch: $($item.path)"
         }
     }
-    $launcher = Get-Content -LiteralPath (Join-Path $root 'lnwjud-mcp-stdio.cmd') -Raw
-    if (-not $launcher.Contains('set "LNWJUD_DATA_PATH=%~dp0data"')) { throw 'Portable STDIO launcher does not select the local profile.' }
+    $launcher = Join-Path $root 'lnwjud-mcp-stdio.cmd'
     $sentinel = Join-Path $data 'fixture-data.txt'
     Set-Content -LiteralPath $sentinel -Value 'preserve portable profile'
     Invoke-Portable $exe -ExtractOnly
@@ -53,6 +52,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Portable profile initialization failed.' }
     & node -e "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1]);db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('close_behavior','quit');db.close()" (Join-Path $data 'lnwjud.sqlite')
     if ($LASTEXITCODE -ne 0) { throw 'Could not configure isolated portable fixture.' }
+    $originalDatabase = (Get-FileHash -LiteralPath (Join-Path $data 'lnwjud.sqlite') -Algorithm SHA256).Hash
     $ready = Join-Path $fixture 'portable-desktop-ready'
     $previousReady = $env:LNWJUD_DESKTOP_READY
     try {
@@ -69,6 +69,15 @@ try {
     } while ((Get-Date) -lt $deadline)
     if (-not $desktopProcess -or $desktopProcess.MainWindowHandle -eq 0 -or -not (Test-Path -LiteralPath $ready -PathType Leaf)) { throw 'Portable executable did not initialize its own renderer.' }
     if ((Get-Content -LiteralPath $ready -Raw).Trim() -cne 'ready') { throw 'Portable readiness marker is invalid.' }
+    $profiles = (Resolve-Path -LiteralPath (Join-Path $root 'profiles')).Path
+    $selected = Get-Content -LiteralPath (Join-Path $profiles 'active-profile.json') -Raw | ConvertFrom-Json
+    if (-not $selected.dataPath.StartsWith($profiles + '\', [StringComparison]::OrdinalIgnoreCase) -or
+        (Get-Content -LiteralPath (Join-Path $selected.dataPath 'fixture-data.txt')) -cne 'preserve portable profile') {
+        throw 'Portable did not select a local generation containing its prior user data.'
+    }
+    if ((Get-FileHash -LiteralPath (Join-Path $data 'lnwjud.sqlite') -Algorithm SHA256).Hash -cne $originalDatabase) {
+        throw 'Portable initial migration changed the original user database.'
+    }
     Invoke-Portable $exe -ExtractOnly -ExpectSuccess $false
     $desktopProcess.Refresh()
     # Get-Process does not retain a process handle by default. Open it while
@@ -80,6 +89,39 @@ try {
     if ($desktopProcess.ExitCode -ne 0) { throw "Portable Desktop exit code: $($desktopProcess.ExitCode)" }
     $desktopProcess = $null
     Invoke-Portable $exe -ExtractOnly
+
+    $project = Join-Path $fixture 'portable workspace'
+    New-Item -ItemType Directory -Path $project | Out-Null
+    $foreignProfile = Join-Path $fixture 'unrelated profile'
+    $verifyStdio = @'
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { existsSync } = require('node:fs');
+const [runtime, profile, project, launcher, unrelated] = process.argv.slice(2);
+const options = { encoding: 'utf8', windowsHide: true, timeout: 30000 };
+const registered = spawnSync(runtime, ['--desktop-ipc', '--data-path', profile], {
+    ...options, input: JSON.stringify({ command: 'addProject', requestId: 1, path: project }) + '\n',
+});
+assert.equal(registered.status, 0, registered.stderr);
+const id = JSON.parse(registered.stdout).value?.id;
+assert.ok(id, 'The selected portable profile did not register the isolated project.');
+const requests = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'portable-profile', version: '1' } } },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/call', params: { name: 'workspace_list', arguments: {} } },
+];
+const input = requests.map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n';
+const stdio = spawnSync(process.env.ComSpec, ['/d', '/s', '/c', `""${launcher}""`], {
+    ...options, windowsVerbatimArguments: true, input, env: { ...process.env, LNWJUD_DATA_PATH: unrelated },
+});
+assert.equal(stdio.status, 0, stdio.error?.message ?? stdio.stderr);
+const replies = stdio.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+const projects = replies.find(reply => reply.id === 2)?.result?.structuredContent?.value;
+assert.ok(Array.isArray(projects) && projects.some(item => item.id === id), 'STDIO did not use the same portable profile as Desktop.');
+assert.ok(!existsSync(unrelated), 'Portable STDIO tried to open a profile inherited from its environment.');
+'@
+    $verifyStdio | & node - $runtime $selected.dataPath $project $launcher $foreignProfile
+    if ($LASTEXITCODE -ne 0) { throw 'The extracted MCP launcher could not use the selected Portable profile.' }
 
     # Reject pre-existing unrelated directories, and refuse damaged release bytes.
     $unrelated = Join-Path $fixture 'unrelated'

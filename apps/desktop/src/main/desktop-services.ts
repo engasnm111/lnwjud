@@ -26,7 +26,7 @@ import {
   ResourceSnapshotService,
   GoalRequestCancellationService,
   GoalTaskCancellationService,
-  GoalMutationFenceService,
+  GoalTaskLivenessService,
   ScheduledContinuationService,
   ProjectService,
   ProjectSnapshotService,
@@ -604,13 +604,9 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     const workspaceMode = workspacePonytailMode(await readWorkspaceProfile(workspaceId));
     const workspacePolicy = resolvePonytailPolicy(globalMode, workspaceMode);
     const goals = await goalRepository.listWorkspaceGoalsForHost(workspaceId, 50);
-    const now = new Date().toISOString();
     const activeGoals = await Promise.all(goals.map(async (goal) => {
-      const liveLease = goal.leaseExpiresAt !== undefined && Date.parse(goal.leaseExpiresAt) > Date.parse(now);
-      const liveContinuation = await goalRepository.getLiveScheduledContinuation(goal.id) !== null;
-      const mutationObservation = await goalRepository.observeGoalFencedMutations(goal.id, now);
-      const liveMutation = mutationObservation.liveFencedCallCount > 0;
-      const editBlockedReason = liveLease ? 'live_lease' as const : liveContinuation ? 'live_continuation' as const : liveMutation ? 'live_mutation' as const : null;
+      const mutationObservation = await goalRepository.observeGoalFencedMutations(goal.id);
+      const editBlockedReason = mutationObservation.liveFencedCallCount > 0 ? 'live_mutation' as const : null;
       const mode: SetGoalPonytailModeRequest['mode'] = goal.ponytailMode ?? 'inherit';
       const effective = resolvePonytailPolicy(globalMode, workspaceMode, mode);
       return {
@@ -661,7 +657,7 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     { provider: 'shell', cancelForGoal: capabilityRuntime.shell.cancelForGoal.bind(capabilityRuntime.shell) },
   ]);
   const requestCancellation = new GoalRequestCancellationService();
-  const goalMutationFence = new GoalMutationFenceService(goalRepository, {
+  const goalTaskLiveness = new GoalTaskLivenessService(goalRepository, {
     taskStateReader: new RuntimeGoalManagedTaskStateReader({
       process: processService,
       codex: codexService,
@@ -690,7 +686,7 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
       ],
     }),
     scheduledContinuations: goalRepository,
-    workerLiveness: goalMutationFence,
+    workerLiveness: goalTaskLiveness,
     taskCancellation,
     requestCancellation,
   });
@@ -773,7 +769,7 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     };
   }
   const scheduledContinuationService = new ScheduledContinuationService(goalRepository, {
-    workerLiveness: goalMutationFence,
+    workerLiveness: goalTaskLiveness,
     automationResumes: automationRepository,
     workspaceWriterFence: workspaceWriterLease,
   });
@@ -822,7 +818,6 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     workflowStart: new WorkflowStartService(new WorkflowTemplateService(workspaceRepository), goalService),
     goalRequestCancellation: requestCancellation,
     scheduledContinuations: scheduledContinuationService,
-    goalMutationFence,
     search: searchService,
     workspaceIndex,
     git: gitService,

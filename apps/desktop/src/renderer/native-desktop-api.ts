@@ -231,8 +231,7 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     const t = createTranslator(current.locale);
     publishUpdate({ ...previous, phase: 'checking', canInstall: false, message: t('shell.checkUpdates') });
     checkPending = request<string | null>('checkAppUpdate').then(async (version) => {
-      const automatic = version !== null && current.platform === 'windows'
-        && await request<boolean>('appUpdateCapability').catch(() => false);
+      const automatic = version !== null && await request<boolean>('appUpdateCapability').catch(() => false);
       return publishUpdate({
         ...previous,
         phase: version === null ? 'up-to-date' : 'available',
@@ -265,6 +264,15 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       const t = createTranslator(current.locale);
       publishUpdate({ ...previous, phase: 'downloading', canInstall: false, progressPercent: null,
         message: t('shell.downloadUpdate', { version }) });
+      const unlisten = await nativeWindow()?.event.listen<{ version: string; percent: number }>(
+        'desktop-update-progress', ({ payload }) => {
+          const status = updateStatus;
+          if (status?.phase !== 'downloading' || payload.version !== version
+            || !Number.isInteger(payload.percent) || payload.percent > 100
+            || payload.percent <= (status.progressPercent ?? -1)) return;
+          publishUpdate({ ...status, progressPercent: payload.percent });
+        },
+      ).catch(() => undefined);
       try {
         const response = await request<{ accepted: boolean }>('installAppUpdate', { version });
         if (!response.accepted) throw new Error('Update handoff was not accepted');
@@ -276,6 +284,8 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
           : typeof cause === 'object' && cause !== null && 'message' in cause ? String(cause.message) : String(cause);
         publishUpdate({ ...previous, phase: 'error', canInstall: false, message: detail });
         throw cause;
+      } finally {
+        unlisten?.();
       }
     })().finally(() => { installPending = null; });
     return installPending;
