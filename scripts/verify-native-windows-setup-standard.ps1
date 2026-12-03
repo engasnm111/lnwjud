@@ -38,6 +38,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $env:PATH = (Get-Content -LiteralPath $PathFile -Raw).Trim() + ';' + $env:PATH
+# runas can carry the caller's PowerShell 7 module path into Windows
+# PowerShell 5.1. Restore the standard 5.1 module locations so cmdlets such as
+# Get-FileHash auto-load.
+$env:PSModulePath = @(
+    (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules')
+    (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
+    (Join-Path $env:USERPROFILE 'Documents\WindowsPowerShell\Modules')
+) -join ';'
 $code = 0
 try {
     & (Join-Path $Repository 'scripts/verify-native-windows-setup.ps1') -RuntimeExe $Runtime `
