@@ -196,6 +196,18 @@ fn active_calls(db: &Connection, workspace: &str) -> Result<i64> {
     )?)
 }
 
+/// An update must not cross a live lease or an invocation whose termination
+/// has not been verified, even if the process-local lock has been lost.
+pub(crate) fn blocks_profile_update(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_writer_calls)
+         OR EXISTS(SELECT 1 FROM native_writer_leases
+            WHERE lease_id IS NOT NULL AND expires_ms > ?1)",
+        [now_ms()],
+        |row| row.get(0),
+    )?)
+}
+
 fn owned(row: &Lease, client: &str, session: &str, proof: &Proof) -> bool {
     !proof.lease_token.is_empty()
         && proof.lease_token.len() <= 256

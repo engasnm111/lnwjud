@@ -1531,6 +1531,11 @@ impl ProfileHost {
             ));
         }
         let mutation_guard = self.state.mutation_gate.block_for_update()?;
+        if crate::writer_lease::blocks_profile_update(&*self.state.connection()?)? {
+            return Err(RuntimeError::Conflict(
+                "A durable workspace writer prevents safe updating".to_owned(),
+            ));
+        }
         let registrations = crate::store::workspace_registrations(&*self.state.connection()?)?;
         for registration in registrations {
             let workspace = registration.workspace;
@@ -2735,6 +2740,44 @@ mod tests {
         assert!(other.mutation_gate.try_enter("workspace-b")?.is_none());
         drop(host);
         assert!(other.mutation_gate.try_enter("workspace-b")?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn app_update_retains_durable_writer_until_verified_settlement() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let other = Store::open(data.path())?;
+        let workspace = other.register_workspace(project.path())?.id;
+        let acquired =
+            crate::writer_lease::acquire(&other, &workspace, "client", "session", 60, false)?;
+        let proof: crate::writer_lease::Proof = serde_json::from_value(acquired).unwrap();
+        assert!(matches!(
+            host.prepare_app_update().await,
+            Err(RuntimeError::Conflict(_))
+        ));
+        let call = uuid::Uuid::new_v4();
+        let generation = crate::writer_lease::begin(
+            &other,
+            &workspace,
+            "client",
+            "session",
+            call,
+            Some(&proof),
+        )?;
+        other
+            .connection()?
+            .execute("UPDATE native_writer_leases SET expires_ms=0", [])?;
+        // A restarted process may have lost its lock, but the durable call remains.
+        drop(other);
+        assert!(matches!(
+            host.prepare_app_update().await,
+            Err(RuntimeError::Conflict(_))
+        ));
+        let reopened = Store::open(data.path())?;
+        crate::writer_lease::settle(&reopened, &workspace, "client", "session", call, generation)?;
+        host.prepare_app_update().await?;
         Ok(())
     }
 
