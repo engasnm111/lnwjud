@@ -129,13 +129,14 @@ impl RemoteMcp {
         let gateway = matches!(transport.as_str(), "cloudflare" | "custom")
             .then(|| gateway_port.map(|port| format!("http://127.0.0.1:{port}")))
             .flatten();
+        let installer = (transport == "ngrok").then(ngrok_installer).flatten();
         Ok(json!({
             "state": state,
             "provider": transport,
             "transport": transport,
             "installed": if transport == "ngrok" { ngrok.is_some() } else { true },
-            "automaticInstallAvailable": cfg!(windows) && transport == "ngrok",
-        "automaticInstallMethod": if cfg!(windows) && transport == "ngrok" { Value::String("windows_store".to_owned()) } else { Value::Null },
+            "automaticInstallAvailable": installer.is_some(),
+            "automaticInstallMethod": installer.as_ref().map(|installer| installer.method),
             "hasAuthtoken": has_token,
             "ngrokPath": if transport == "ngrok" { ngrok.map(|path| path.to_string_lossy().into_owned()) } else { None },
             "localMcpUrl": local_mcp_url,
@@ -162,62 +163,50 @@ impl RemoteMcp {
                     .to_owned(),
             ));
         }
-        if !cfg!(windows) {
-            return Err(RuntimeError::Input(
-                "Automatic ngrok installation is available on Windows only; install ngrok from the official provider.".to_owned(),
-            ));
-        }
+        let mut inner = self.inner.lock().await;
         if ngrok_path(store).is_some() {
-            {
-                let mut inner = self.inner.lock().await;
-                inner.state = Some("stopped");
-                inner.message = Some("ngrok is already installed".to_owned());
-            }
+            inner.message = Some("ngrok is already installed".to_owned());
+            drop(inner);
             return self.status(store, local_mcp_url).await;
         }
-        {
-            let mut inner = self.inner.lock().await;
-            inner.state = Some("installing");
-            inner.message = Some("Installing ngrok from Microsoft Store via WinGet…".to_owned());
+        if matches!(inner.state, Some("running" | "starting" | "installing")) {
+            return Err(RuntimeError::Conflict(
+                "Stop Remote MCP before installing its provider.".to_owned(),
+            ));
         }
+        let installer = ngrok_installer().ok_or_else(|| RuntimeError::Input(
+            "No supported automatic ngrok installer was found. Download ngrok from the official provider.".to_owned(),
+        ))?;
+        inner.state = Some("installing");
+        inner.message = Some(format!("Installing ngrok with {}…", installer.name));
+        drop(inner);
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(180),
-            Command::new("winget.exe")
-                .args([
-                    "install",
-                    "ngrok",
-                    "-s",
-                    "msstore",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                    "--silent",
-                ])
+            Duration::from_secs(180),
+            Command::new(installer.executable)
+                .args(installer.arguments)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .status(),
         )
         .await;
         let mut inner = self.inner.lock().await;
-        inner.state = Some("stopped");
-        match result {
-            Ok(Ok(status)) if status.success() || ngrok_path(store).is_some() => {
-                inner.message =
-                    Some("ngrok installed from the official Microsoft Store package".to_owned());
-            }
-            Ok(Ok(_)) => {
-                inner.message = Some(
-                    "ngrok installation did not complete; install it from the official provider and retry."
-                        .to_owned(),
-                );
-            }
-            _ => {
-                inner.message = Some(
-                    "ngrok installation did not complete; install it from the official provider and retry."
-                        .to_owned(),
-                );
-            }
+        if inner.state != Some("installing") {
+            drop(inner);
+            return self.status(store, local_mcp_url).await;
         }
+        inner.state = Some("stopped");
+        inner.message = Some(if ngrok_path(store).is_some() {
+            format!(
+                "ngrok is available after installation with {}.",
+                installer.name
+            )
+        } else if matches!(result, Ok(Ok(status)) if status.success()) {
+            "The installer finished, but lnwjud could not find the ngrok executable.".to_owned()
+        } else {
+            "ngrok installation did not complete. Download ngrok from the official provider and retry.".to_owned()
+        });
         drop(inner);
         self.status(store, local_mcp_url).await
     }
@@ -398,6 +387,11 @@ impl RemoteMcp {
         })?;
         let (transport, origin, _, gateway_port) = persisted(store)?;
         let mut inner = self.inner.lock().await;
+        if inner.state == Some("installing") {
+            return Err(RuntimeError::Conflict(
+                "Wait for the Remote MCP provider installation to finish.".to_owned(),
+            ));
+        }
         inner.close().await;
         inner.state = Some("starting");
         inner.message = Some("Starting Remote MCP…".to_owned());
@@ -755,35 +749,99 @@ async fn seal(value: &str) -> Result<String> {
         .await
 }
 
+struct NgrokInstaller {
+    executable: PathBuf,
+    arguments: &'static [&'static str],
+    method: &'static str,
+    name: &'static str,
+}
+
+#[cfg(windows)]
+fn ngrok_installer() -> Option<NgrokInstaller> {
+    Some(NgrokInstaller {
+        executable: find_executable("winget.exe")?,
+        arguments: &[
+            "install",
+            "ngrok",
+            "-s",
+            "msstore",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+            "--silent",
+        ],
+        method: "windows_store",
+        name: "Microsoft Store via WinGet",
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn ngrok_installer() -> Option<NgrokInstaller> {
+    Some(NgrokInstaller {
+        executable: find_executable("brew")?,
+        arguments: &["install", "ngrok"],
+        method: "homebrew",
+        name: "Homebrew",
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn ngrok_installer() -> Option<NgrokInstaller> {
+    None
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut roots: Vec<_> = std::env::split_paths(&path)
+        .filter(|root| root.is_absolute())
+        .collect();
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        roots.push(local.join("Microsoft/WindowsApps"));
+    }
+    #[cfg(target_os = "macos")]
+    roots.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    roots.extend([
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/snap/bin"),
+    ]);
+    roots
+        .into_iter()
+        .map(|root| root.join(name))
+        .find(|path| available_executable(path))
+}
+
+fn available_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
 fn ngrok_path(store: &Store) -> Option<PathBuf> {
     let managed = store
         .profile_dir()
         .join("runtime-tools")
         .join("ngrok")
         .join(if cfg!(windows) { "ngrok.exe" } else { "ngrok" });
-    if is_executable(&managed) {
+    if is_executable(&managed) && available_executable(&managed) {
         return Some(managed);
     }
-    let name = if cfg!(windows) { "ngrok.exe" } else { "ngrok" };
-    let path = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path) {
-        let candidate = directory.join(name);
-        if std::fs::metadata(&candidate).is_ok_and(|metadata| metadata.is_file()) {
-            return Some(candidate);
-        }
-    }
-    if cfg!(windows)
-        && let Some(local) = std::env::var_os("LOCALAPPDATA")
-    {
-        let alias = PathBuf::from(local)
-            .join("Microsoft")
-            .join("WindowsApps")
-            .join("ngrok.exe");
-        if std::fs::metadata(&alias).is_ok_and(|metadata| metadata.is_file()) {
-            return Some(alias);
-        }
-    }
-    None
+    find_executable(if cfg!(windows) { "ngrok.exe" } else { "ngrok" })
 }
 
 fn is_executable(path: &Path) -> bool {

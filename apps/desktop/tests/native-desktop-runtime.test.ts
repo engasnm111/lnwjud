@@ -232,9 +232,30 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
       expect(await api.getDoctorGoals({ workspaceId: project.id })).toEqual(expect.arrayContaining([expect.objectContaining({ goalId: goal.goalId, status: 'completed' })]));
       expect(await api.getResourceSnapshot({ workspaceId: project.id })).toMatchObject({ workspaceId: project.id });
       await expect(api.deleteWorkspace({ workspaceId: another.id, userConfirmed: false })).rejects.toThrow();
+
+      const externalOrigin = 'https://proxy.fixture.invalid';
+      await api.setRemoteMcpTransport({ transport: 'custom' });
+      await expect(api.setRemoteMcpPublicOrigin({ publicOrigin: 'http://127.0.0.1' })).rejects.toThrow();
+      expect(await api.setRemoteMcpPublicOrigin({ publicOrigin: externalOrigin })).toMatchObject({
+        transport: 'custom', configuredPublicOrigin: externalOrigin, publicMcpUrl: null,
+      });
+      expect(await api.setRemoteMcpTransport({ transport: 'local' })).toMatchObject({
+        transport: 'local', configuredPublicOrigin: null,
+      });
+      expect(await api.startRemoteMcp()).toMatchObject({
+        state: 'running', transport: 'local', autoStartEnabled: true, publicMcpUrl: null,
+      });
       await host.close();
       host = await startFixture(resolve(executable!), profile);
       const restarted = await host.api.getDashboard();
+      expect(await host.api.getRemoteMcpStatus()).toMatchObject({
+        state: 'running', transport: 'local', autoStartEnabled: true, publicMcpUrl: null,
+        localMcpUrl: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/),
+      });
+      expect(await host.api.stopRemoteMcp()).toMatchObject({ state: 'stopped', autoStartEnabled: false });
+      expect(await host.api.setRemoteMcpTransport({ transport: 'custom' })).toMatchObject({
+        configuredPublicOrigin: externalOrigin, publicMcpUrl: null,
+      });
       expect(restarted.locale).toBe('th');
       expect(restarted.permissionProfile).toBe('safe');
       expect(restarted.stdioPermissionProfile).toBe('balanced');

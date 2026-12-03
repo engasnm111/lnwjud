@@ -207,7 +207,7 @@ pub async fn apply_staged_portable() -> Result<()> {
     let mut activated = false;
     let mut replaced = false;
     let result = async {
-        if exit != 0 || !directory.join(GO).is_file() {
+        if exit != 0 || !renderer_ready(&directory.join(GO))? {
             return Err(denied("The portable Desktop did not shut down cleanly"));
         }
         let latest = fetch_latest().await?;

@@ -619,7 +619,7 @@ pub async fn apply_staged() -> Result<()> {
     let mut installed_candidate = None;
     let mut rollback_locked = None;
     let result: Result<()> = async {
-        if exit != 0 || !dir.join(GO).is_file() {
+        if exit != 0 || !renderer_ready(&dir.join(GO))? {
             return Err(denied("lnwjud did not shut down cleanly; update cancelled"));
         }
         // Verify the official metadata again in the independent worker.

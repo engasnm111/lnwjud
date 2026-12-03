@@ -526,7 +526,8 @@ mod tests {
     #[test]
     fn ending_a_mutation_releases_locks_even_during_a_concurrent_fork() -> Result<()> {
         let profile = tempfile::tempdir()?;
-        let gate = MutationGate::new(profile.path());
+        let store = Store::open(profile.path())?;
+        let gate = &store.mutation_gate;
         let owner = gate.enter("workspace")?;
         assert!(gate.try_enter("workspace")?.is_none());
         assert!(gate.block_for_update().is_err());

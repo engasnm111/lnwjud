@@ -393,6 +393,8 @@ mod tests {
     #[ignore = "requires a packaged Desktop executable supplied through LNWJUD_STAGED_PROFILE_TEST_DESKTOP"]
     fn packaged_desktop_reaches_readiness_without_selecting_its_candidate() -> Result<()> {
         use std::{
+            io::BufRead,
+            net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
             process::Command,
             thread,
             time::{Duration, Instant},
@@ -404,13 +406,35 @@ mod tests {
         let sandbox = tempfile::tempdir()?;
         let root = dunce::canonicalize(sandbox.path())?;
         let original = initialize_isolated(&root, None, None)?;
+        let workspace = tempfile::tempdir()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let endpoint = listener.local_addr()?;
+        {
+            let store = Store::open(&original.data_path)?;
+            let project = store.register_workspace(workspace.path())?;
+            let db = store.connection()?;
+            for (key, value) in [
+                (
+                    crate::host::ACTIVE_WORKSPACES,
+                    serde_json::json!([project.id]).to_string(),
+                ),
+                ("remote_mcp_transport", "local".to_owned()),
+                ("remote_mcp_desired_running", "true".to_owned()),
+                ("mcp_http_port", endpoint.port().to_string()),
+                ("mcp_http_port_auto_migration_v1", "1".to_owned()),
+            ] {
+                write_setting(&db, key, &value)?;
+            }
+        }
         let stage = AppUpdateProfile::prepare(&root)?;
         let candidate = stage.candidate_path().to_owned();
         let ready = root.join("renderer-ready");
         let mut command = Command::new(program);
         #[cfg(target_os = "linux")]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        drop(listener);
         let mut child = command
+            .env_remove("LNWJUD_MCP_PORT")
             .arg("--staged-app-profile")
             .arg(&candidate)
             .arg("--ready-file")
@@ -434,9 +458,11 @@ mod tests {
             if fs::read(&ready)? != b"ready"
                 || read_active(&root)? != Some(original)
                 || !pending_app_update_profile(&candidate)?
+                || TcpStream::connect_timeout(&endpoint, Duration::from_millis(250)).is_ok()
             {
                 return Err(RuntimeError::Conflict(
-                    "The staged renderer unexpectedly changed its profile selection".to_owned(),
+                    "The staged Desktop selected its profile or exposed MCP before activation"
+                        .to_owned(),
                 ));
             }
             stage.promote()?;
@@ -447,6 +473,45 @@ mod tests {
                 return Err(RuntimeError::Conflict(
                     "The Desktop did not stay healthy after profile selection".to_owned(),
                 ));
+            }
+            fn challenge(endpoint: SocketAddr) -> io::Result<String> {
+                let timeout = Duration::from_millis(500);
+                let mut stream = TcpStream::connect_timeout(&endpoint, timeout)?;
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
+                write!(
+                    stream,
+                    "GET /mcp HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n\r\n"
+                )?;
+                let mut line = String::new();
+                io::BufReader::new(stream).read_line(&mut line)?;
+                Ok(line)
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if child.try_wait()?.is_some() || Instant::now() >= deadline {
+                    return Err(RuntimeError::Conflict(
+                        "The activated Desktop did not restore the configured local MCP listener"
+                            .to_owned(),
+                    ));
+                }
+                match challenge(endpoint) {
+                    Ok(status) if status.starts_with("HTTP/1.1 401 ") => break,
+                    Ok(status) => {
+                        return Err(RuntimeError::Conflict(format!(
+                            "The restored MCP listener returned an unexpected status: {status:?}"
+                        )));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                thread::sleep(Duration::from_millis(100));
             }
             Ok(())
         })();

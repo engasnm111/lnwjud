@@ -165,13 +165,13 @@ fn replace_appimage(
 }
 
 fn securely_write(path: &Path, value: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(value)?;
-    file.sync_all()?;
+    let mut receipt =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(RuntimeError::Unavailable)?)?;
+    receipt.write_all(value)?;
+    receipt.as_file().sync_all()?;
+    receipt
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -230,9 +230,7 @@ impl StagedUpdate {
             .stdin(Stdio::null())
             .spawn()?;
         let receipt = self.0.path().join(READY);
-        if let Err(error) =
-            wait_for_receipt(&mut child, &receipt, b"ready", Duration::from_secs(20)).await
-        {
+        if let Err(error) = wait_for_receipt(&mut child, &receipt, Duration::from_secs(20)).await {
             let _ = stop_child(&mut child);
             return Err(error);
         }
@@ -280,12 +278,29 @@ fn wait_for_parent(parent: OwnedFd) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_receipt(
-    child: &mut Child,
-    receipt: &Path,
-    value: &[u8],
-    timeout: Duration,
-) -> Result<()> {
+fn readiness_receipt(path: &Path) -> Result<bool> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let info = file.metadata()?;
+    if !info.is_file() || info.len() != 5 {
+        return Err(invalid_asset("Invalid AppImage readiness receipt"));
+    }
+    let mut value = [0; 5];
+    file.read_exact(&mut value)?;
+    if &value != b"ready" {
+        return Err(invalid_asset("Invalid AppImage readiness receipt"));
+    }
+    Ok(true)
+}
+
+async fn wait_for_receipt(child: &mut Child, receipt: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
         if child.try_wait()?.is_some() {
@@ -293,11 +308,8 @@ async fn wait_for_receipt(
                 "The AppImage process exited before reporting readiness".to_owned(),
             ));
         }
-        match fs::read(receipt) {
-            Ok(bytes) if bytes == value && child.try_wait()?.is_none() => return Ok(()),
-            Ok(_) => return Err(invalid_asset("Invalid AppImage readiness receipt")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if readiness_receipt(receipt)? && child.try_wait()?.is_none() {
+            return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(RuntimeError::Conflict(
@@ -340,9 +352,7 @@ async fn start_desktop(launcher: &Path, directory: &Path, profile: Option<&Path>
         command.arg("--staged-app-profile").arg(profile);
     }
     let mut child = command.spawn()?;
-    if let Err(error) =
-        wait_for_receipt(&mut child, &receipt, b"ready", Duration::from_secs(90)).await
-    {
+    if let Err(error) = wait_for_receipt(&mut child, &receipt, Duration::from_secs(90)).await {
         stop_desktop(&mut child)?;
         return Err(error);
     }
@@ -386,13 +396,13 @@ pub async fn apply_staged() -> Result<()> {
     tokio::task::spawn_blocking(|| wait_for_parent(parent))
         .await
         .map_err(|_| RuntimeError::Unavailable)??;
-    if fs::read(directory.join(GO)).as_deref().ok() != Some(b"ready") {
-        return Err(invalid_asset(
-            "The desktop did not confirm orderly shutdown",
-        ));
-    }
     let mut replaced = false;
     let result: Result<()> = async {
+        if !readiness_receipt(&directory.join(GO))? {
+            return Err(invalid_asset(
+                "The desktop did not confirm orderly shutdown",
+            ));
+        }
         let latest = fetch_latest().await?;
         if newer_release(&latest, env!("CARGO_PKG_VERSION")) != Some(manifest.next.version.as_str())
         {
@@ -462,6 +472,23 @@ pub async fn apply_staged() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_or_incorrect_shutdown_receipts_do_not_authorize_installation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let receipt = directory.path().join(GO);
+        assert!(!readiness_receipt(&receipt)?);
+        securely_write(&receipt, b"queued")?;
+        assert!(readiness_receipt(&receipt).is_err());
+        assert!(securely_write(&receipt, b"ready").is_err());
+        fs::remove_file(&receipt)?;
+        securely_write(&receipt, b"ready")?;
+        assert!(readiness_receipt(&receipt)?);
+        let linked = directory.path().join("receipt-link");
+        std::os::unix::fs::symlink(&receipt, &linked)?;
+        assert!(readiness_receipt(&linked).is_err());
+        Ok(())
+    }
 
     #[test]
     fn appimage_replacement_preserves_the_launcher_until_both_packages_verify() -> Result<()> {
