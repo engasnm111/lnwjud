@@ -178,7 +178,9 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             let input: ProcessStart = decode(arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
             host.verify_idle_workspace()?;
-            let mutation = host.store.mutation_gate.enter(&host.files.workspace().id)?;
+            let mutation = host
+                .store
+                .enter_unleased_mutation(&host.files.workspace().id)?;
             host.verify_idle_workspace()?;
             host.verify_development_mutation(input.goal_lease.as_ref())?;
             host.processes.start(

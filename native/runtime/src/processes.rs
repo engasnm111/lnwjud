@@ -73,7 +73,7 @@ impl ManagedProcesses {
                 "A Desktop managed process is already active in this workspace".to_owned(),
             ));
         }
-        let mutation = store.mutation_gate.enter(workspace_id)?;
+        let mutation = store.enter_unleased_mutation(workspace_id)?;
         let root = workspace_root(store, workspace_id)?;
         let (executable, args) = if fixture {
             if std::env::var("LNWJUD_E2E_FIXTURE").ok().as_deref() != Some("1") {

@@ -120,7 +120,7 @@ impl ProfileHost {
     ) -> Result<WorkspaceRegistration> {
         self.state.mcp_processes.refresh_all();
         self.state.desktop_processes.refresh_all();
-        let _mutation = self.state.mutation_gate.enter(id)?;
+        let _mutation = self.state.enter_unleased_mutation(id)?;
         let mut database = self.state.connection()?;
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let registration = manageable_workspace(&transaction, id)?;
@@ -162,7 +162,7 @@ impl ProfileHost {
         }
         self.state.mcp_processes.refresh_all();
         self.state.desktop_processes.refresh_all();
-        let _mutation = self.state.mutation_gate.enter(id)?;
+        let _mutation = self.state.enter_unleased_mutation(id)?;
         let mut database = self.state.connection()?;
         manageable_workspace(&database, id)?;
         self.require_idle_project(&database, id)?;

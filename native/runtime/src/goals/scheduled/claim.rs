@@ -191,6 +191,7 @@ fn claim_recurring(
     };
     if mutation_busy
         || !providers_ready
+        || crate::writer_lease::blocks_unleased_mutation(db, &goal.workspace_id)?
         || jobs::active_in_workspace(db, &goal.workspace_id)?
         || store
             .desktop_processes

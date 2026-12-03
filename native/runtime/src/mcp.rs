@@ -421,7 +421,7 @@ impl McpHost {
                 // Refresh locally completed managed processes before attempting
                 // the cross-process lock, which those processes may still own.
                 scoped.verify_idle_workspace()?;
-                let guard = scoped.store.mutation_gate.enter(&workspace)?;
+                let guard = scoped.store.enter_unleased_mutation(&workspace)?;
                 scoped.verify_idle_workspace()?;
                 Some(guard)
             } else {
@@ -605,7 +605,7 @@ impl McpHost {
                 self.check_workspace(request.workspace_id.as_deref())?;
                 let _mutation = if request.resume_lease.is_some() {
                     self.verify_idle_workspace()?;
-                    let guard = self.store.mutation_gate.enter(workspace)?;
+                    let guard = self.store.enter_unleased_mutation(workspace)?;
                     self.verify_idle_workspace()?;
                     Some(guard)
                 } else {
@@ -659,7 +659,7 @@ impl McpHost {
                 let request: FinishGoal = decode(arguments)?;
                 let _mutation = if matches!(request.status, FinishStatus::Completed) {
                     self.verify_idle_workspace()?;
-                    Some(self.store.mutation_gate.enter(workspace)?)
+                    Some(self.store.enter_unleased_mutation(workspace)?)
                 } else {
                     None
                 };
@@ -1389,6 +1389,107 @@ mod tests {
             .invoke("write_file".to_owned(), args.as_object().unwrap().clone())
             .await;
         assert!(!after.is_error.unwrap_or_default(), "{after:?}");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("marker.txt"))?,
+            "marker"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persisted_writer_blocks_unowned_mutations_across_sessions_and_desktop() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let independent = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let other_store = Store::open(profile.path())?;
+        let workspace = store.register_workspace(project.path())?;
+        let other = store.register_workspace(independent.path())?;
+        {
+            let db = store.connection()?;
+            write_setting(&db, "permission_profile", "full")?;
+            write_setting(&db, "desktop_full_bypass_all", "true")?;
+        }
+        let host = McpHost::new(
+            WorkspaceFiles::open(workspace.clone())?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        let other_host = McpHost::new(
+            WorkspaceFiles::open(other)?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        let proof: crate::writer_lease::Proof =
+            serde_json::from_value(crate::writer_lease::acquire(
+                &other_store,
+                &workspace.id,
+                "owner",
+                "session",
+                60,
+                false,
+            )?)
+            .unwrap();
+        let call = |name: &str, args: Value| {
+            host.invoke(name.to_owned(), args.as_object().unwrap().clone())
+        };
+        let write = json!({"path":"marker.txt","content":"marker"});
+        for (name, args) in [
+            ("write_file", write.clone()),
+            ("shell", json!({"command":"echo marker > shell.txt"})),
+            ("process_start", json!({"executable":"unused"})),
+        ] {
+            let denied = call(name, args).await;
+            assert_eq!(
+                denied.structured_content.unwrap()["error"]["code"],
+                "CONFLICT",
+                "{name}"
+            );
+        }
+        assert!(other_store.enter_unleased_mutation(&workspace.id).is_err());
+        assert!(
+            store
+                .desktop_processes
+                .start(&store, &workspace.id, false)
+                .await
+                .is_err()
+        );
+        assert!(!project.path().join("marker.txt").exists());
+        assert!(!project.path().join("shell.txt").exists());
+        let independent_result = other_host
+            .invoke("write_file".to_owned(), write.as_object().unwrap().clone())
+            .await;
+        assert!(!independent_result.is_error.unwrap_or_default());
+        let invocation = uuid::Uuid::new_v4();
+        let generation = crate::writer_lease::begin(
+            &other_store,
+            &workspace.id,
+            "owner",
+            "session",
+            invocation,
+            Some(&proof),
+        )?;
+        other_store
+            .connection()?
+            .execute("UPDATE native_writer_leases SET expires_ms=0", [])?;
+        assert!(other_store.enter_unleased_mutation(&workspace.id).is_err());
+        assert!(
+            crate::writer_lease::release(&other_store, &workspace.id, "owner", "session", &proof)
+                .is_err()
+        );
+        crate::writer_lease::settle(
+            &other_store,
+            &workspace.id,
+            "owner",
+            "session",
+            invocation,
+            generation,
+        )?;
+        // An expired credential must not be interpreted as unleased.
+        assert!(other_store.enter_unleased_mutation(&workspace.id).is_err());
+        crate::writer_lease::release(&other_store, &workspace.id, "owner", "session", &proof)?;
+        let result = call("write_file", write).await;
+        assert!(!result.is_error.unwrap_or_default(), "{result:?}");
         assert_eq!(
             std::fs::read_to_string(project.path().join("marker.txt"))?,
             "marker"

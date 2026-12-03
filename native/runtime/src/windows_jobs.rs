@@ -165,7 +165,7 @@ async fn execute(
             }
             return observe_existing(store, job, false).await;
         }
-        let mutation = store.mutation_gate.enter(workspace)?;
+        let mutation = store.enter_unleased_mutation(workspace)?;
         let prepared = engineering::prepare_scoped(
             store,
             files,
@@ -214,7 +214,7 @@ async fn execute(
         Action::Inspect => observe_existing(store, job, false).await,
         Action::Cancel => observe_existing(store, job, true).await,
         Action::Record => {
-            let _mutation = store.mutation_gate.enter(workspace)?;
+            let _mutation = store.enter_unleased_mutation(workspace)?;
             if crate::jobs::active_in_workspace(&*store.connection()?, workspace)?
                 || store.legacy_writer_is_active(workspace)?
             {

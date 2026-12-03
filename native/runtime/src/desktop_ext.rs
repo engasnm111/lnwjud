@@ -1017,7 +1017,7 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
             "Another writer still owns this workspace".to_owned(),
         ));
     }
-    let _mutation = store.mutation_gate.enter(&args.workspace_id)?;
+    let _mutation = store.enter_unleased_mutation(&args.workspace_id)?;
     let workspace = store
         .list_workspaces()?
         .into_iter()
@@ -1574,7 +1574,7 @@ pub(crate) fn restore_task_checkpoint(store: &Store, args: RestoreTaskArgs) -> R
     let _handoff = store.mcp_handoff.try_write().map_err(|_| {
         RuntimeError::Conflict("Wait for active MCP calls before restoring a checkpoint".to_owned())
     })?;
-    let _mutation = store.mutation_gate.enter(&args.workspace_id)?;
+    let _mutation = store.enter_unleased_mutation(&args.workspace_id)?;
     if store
         .mcp_processes
         .has_active_in_workspace(&args.workspace_id)?

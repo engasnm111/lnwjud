@@ -477,7 +477,8 @@ impl Store {
                 }
                 require_mutation_ready(&transaction, &goal)?;
                 scheduled::verify_no_legacy_writes(&transaction, workspace)?;
-                if crate::jobs::active_in_workspace(&transaction, workspace)?
+                if crate::writer_lease::blocks_unleased_mutation(&transaction, workspace)?
+                    || crate::jobs::active_in_workspace(&transaction, workspace)?
                     || self.desktop_processes.blocks_workspace_mutation(workspace)
                     || self.legacy_writer_is_active(workspace)?
                 {
@@ -557,7 +558,8 @@ impl Store {
         require_no_tracked_blocking_jobs(&goal)?;
         scheduled::verify_write_owner(&db, workspace, &goal.goal_id)?;
         scheduled::verify_no_legacy_writes(&db, workspace)?;
-        if crate::jobs::active_in_workspace(&db, workspace)?
+        if crate::writer_lease::blocks_unleased_mutation(&db, workspace)?
+            || crate::jobs::active_in_workspace(&db, workspace)?
             || self.desktop_processes.blocks_workspace_mutation(workspace)
             || self.legacy_writer_is_active(workspace)?
         {

@@ -220,6 +220,18 @@ pub(crate) fn blocks_profile_update(db: &Connection) -> Result<bool> {
     )?)
 }
 
+/// A prior lease (even expired) still requires explicit release or a
+/// new fenced generation. An unresolved call blocks every new writer.
+pub(crate) fn blocks_unleased_mutation(db: &Connection, workspace: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_writer_calls WHERE workspace_id=?1)
+         OR EXISTS(SELECT 1 FROM native_writer_leases WHERE workspace_id=?1
+                   AND lease_id IS NOT NULL)",
+        [workspace],
+        |row| row.get(0),
+    )?)
+}
+
 fn owned(row: &Lease, client: &str, session: &str, proof: &Proof) -> bool {
     !proof.lease_token.is_empty()
         && proof.lease_token.len() <= 256
@@ -297,6 +309,10 @@ pub fn acquire(
     ttl: u64,
     recover: bool,
 ) -> Result<Value> {
+    // A live locally managed process may still hold the workspace lock even
+    // after exiting. Refresh before admission, never after taking the DB lock.
+    store.desktop_processes.refresh_all();
+    store.mcp_processes.refresh_all();
     let _mutation = store.mutation_gate.enter(workspace)?;
     let now = now_ms();
     let expires = expiry(now, ttl)?;
@@ -371,7 +387,9 @@ pub fn release(
     session: &str,
     proof: &Proof,
 ) -> Result<Value> {
-    let _profile = store.mutation_gate.profile_shared()?;
+    store.desktop_processes.refresh_all();
+    store.mcp_processes.refresh_all();
+    let _mutation = store.mutation_gate.enter(workspace)?;
     let mut db = store.connection()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_workspace(&tx, workspace)?;
@@ -398,7 +416,7 @@ pub fn begin(
     call: Uuid,
     proof: Option<&Proof>,
 ) -> Result<i64> {
-    let _profile = store.mutation_gate.profile_shared()?;
+    let _mutation = store.mutation_gate.enter(workspace)?;
     let mut db = store.connection()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_idle(&tx, workspace)?;

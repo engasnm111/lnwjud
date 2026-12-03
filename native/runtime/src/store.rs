@@ -68,6 +68,23 @@ impl Store {
         })
     }
 
+    /// Admission for mutation paths that do not yet accept writer proof.
+    /// Keep the lock until the caller has verified completion or transferred
+    /// responsibility to a durable protected job. Never clear a lease here.
+    pub(crate) fn enter_unleased_mutation(
+        &self,
+        workspace: &str,
+    ) -> Result<crate::writer_lease::MutationPermit> {
+        let permit = self.mutation_gate.enter(workspace)?;
+        if crate::writer_lease::blocks_unleased_mutation(&*self.connection()?, workspace)? {
+            return Err(RuntimeError::Conflict(
+                "A native workspace writer lease or unresolved invocation owns this workspace"
+                    .to_owned(),
+            ));
+        }
+        Ok(permit)
+    }
+
     pub(crate) fn profile_dir(&self) -> &Path {
         &self.profile_dir
     }
