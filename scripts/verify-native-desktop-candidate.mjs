@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
-import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { URL, fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -20,15 +19,30 @@ function command(executable, args, input) {
 
 function requestWindowsClose(child, desktop) {
   const close = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
-$owned = Get-Process -Id $env:LNWJUD_SMOKE_APP_PID -ErrorAction Stop
-if ($owned.Path -ine $env:LNWJUD_SMOKE_APP_PATH -or !$owned.CloseMainWindow()) { exit 1 }
+$ErrorActionPreference = 'Stop'
+$deadline = [DateTimeOffset]::UtcNow.AddSeconds(8)
+do {
+    $owned = Get-Process -Id $env:LNWJUD_SMOKE_APP_PID -ErrorAction Stop
+    try {
+        if ($owned.Path -ine $env:LNWJUD_SMOKE_APP_PATH) {
+            Write-Error 'The smoke PID does not identify the expected desktop.'
+        }
+        $owned.Refresh()
+        if ($owned.MainWindowHandle -ne [IntPtr]::Zero -and $owned.MainWindowTitle -eq 'lnwjud') {
+            if ($owned.CloseMainWindow()) { exit 0 }
+        }
+    } finally { $owned.Dispose() }
+    Start-Sleep -Milliseconds 100
+} while ([DateTimeOffset]::UtcNow -lt $deadline)
+Write-Error 'No close request was accepted by the owned lnwjud main window.'
 `], {
     env: { ...process.env, LNWJUD_SMOKE_APP_PID: String(child.pid), LNWJUD_SMOKE_APP_PATH: desktop },
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8',
     windowsHide: true,
-    timeout: 5000,
+    timeout: 12_000,
   });
-  return close.status === 0;
+  return { accepted: close.status === 0, detail: close.error?.message ?? close.stderr?.trim() ?? '' };
 }
 
 async function verifyFirstLaunch(desktop, runtime) {
@@ -43,21 +57,18 @@ async function verifyFirstLaunch(desktop, runtime) {
   let stderr = '';
   try {
     if (windows) {
-      const input = `${JSON.stringify({ command: 'snapshot', requestId: 1 })}\n`;
-      const snapshot = JSON.parse(command(runtime, ['--desktop-ipc', '--data-path', data], input));
-      assert.ok(snapshot.value, 'Could not initialize the isolated Windows profile.');
-      const database = new DatabaseSync(join(data, 'lnwjud.sqlite'));
-      try {
-        database.prepare(`INSERT INTO settings (key, value) VALUES ('close_behavior', 'quit')
-          ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
-      } finally {
-        database.close();
-      }
+      const input = `${JSON.stringify({ command: 'setUserSettings', requestId: 1,
+        settings: { closeBehavior: 'quit', startMinimized: false, updateAutoCheck: false } })}\n`;
+      const saved = JSON.parse(command(runtime, ['--desktop-ipc', '--data-path', data], input));
+      assert.equal(saved.value?.settings?.closeBehavior, 'quit', 'Could not configure the isolated Windows profile to quit.');
+      assert.equal(saved.value.settings.startMinimized, false);
+      assert.equal(saved.value.settings.updateAutoCheck, false);
     }
     child = spawn(desktop, ['--data-path', data, '--ready-file', readyFile], {
       cwd: fixture,
       stdio: ['ignore', 'ignore', 'pipe'],
-      windowsHide: true,
+      // This is a GUI launch, not a hidden console command.
+      windowsHide: false,
     });
     child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr = (stderr + chunk).slice(-4000); });
     exited = once(child, 'exit').then(() => true, () => true);
@@ -79,10 +90,18 @@ async function verifyFirstLaunch(desktop, runtime) {
     assert.fail(`The original React renderer did not report readiness. ${stderr}`);
   } finally {
     let graceful = false;
+    let closeDetail = '';
     if (child?.pid && child.exitCode === null && child.signalCode === null) {
-      if (started && windows) graceful = requestWindowsClose(child, desktop);
+      if (started && windows) {
+        const close = requestWindowsClose(child, desktop);
+        graceful = close.accepted;
+        closeDetail = close.detail;
+      }
       if (!graceful) child.kill();
-      if (!await Promise.race([exited, delay(5000, false, { ref: false })])) {
+      // The runtime's orderly tunnel shutdown alone has an 18-second
+      // deadline. Allow it to complete, without accepting a forced exit.
+      if (!await Promise.race([exited, delay(graceful ? 30_000 : 5000, false, { ref: false })])) {
+        closeDetail = 'The accepted window-close request did not complete orderly shutdown.';
         graceful = false;
         child.kill('SIGKILL');
         assert.ok(await Promise.race([exited, delay(5000, false, { ref: false })]), 'The isolated desktop did not exit.');
@@ -93,7 +112,8 @@ async function verifyFirstLaunch(desktop, runtime) {
     assert.equal(dirname(resolved), temporary);
     assert.ok(basename(resolved).startsWith('lnwjud-native-candidate-'));
     await rm(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    if (started && windows) assert.ok(graceful && child.exitCode === 0, 'The isolated Windows desktop did not quit cleanly.');
+    if (started && windows) assert.ok(graceful && child.exitCode === 0,
+      `The isolated Windows desktop did not quit cleanly (exit=${child.exitCode}, signal=${child.signalCode}). ${closeDetail} ${stderr}`);
   }
 }
 
