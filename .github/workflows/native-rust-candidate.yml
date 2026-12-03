@@ -264,8 +264,7 @@ jobs:
           Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud.exe') $payload
           Copy-Item $env:LNWJUD_CI_CONTAINMENT (Join-Path $resources 'native-containment') -Recurse
           $runtime = Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud-runtime.exe'
-          $env:LNWJUD_STAGED_PROFILE_TEST_DESKTOP = (Resolve-Path -LiteralPath (Join-Path $payload 'lnwjud.exe')).Path
-          cargo test --locked --release --manifest-path native/runtime/Cargo.toml --lib desktop_profile::update::tests::packaged_desktop_reaches_readiness_without_selecting_its_candidate -- --ignored
+          & scripts/verify-native-windows-staged-profile.ps1 -DesktopDirectory $payload
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -CleanInstall -ExerciseDesktop
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ExerciseDesktop -ExerciseRunningGuard
@@ -298,6 +297,19 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN=1 LNWJUD_STAGED_PROFILE_TEST_DESKTOP="$image" dbus-run-session -- xvfb-run -a \
             cargo test --locked --release --manifest-path native/runtime/Cargo.toml --lib \
               desktop_profile::update::tests::packaged_desktop_reaches_readiness_without_selecting_its_candidate -- --ignored --exact
+
+      - name: Verify AppImage recovery with a failed replacement
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          image="$(realpath "$LNWJUD_CANDIDATE_EVIDENCE/package-assets/lnwjud-$version-${{ matrix.arch }}-candidate.AppImage")"
+          test -x "$image"
+          fixture="$(mktemp -d "$RUNNER_TEMP/lnwjud-appimage-recovery-XXXXXX")"
+          APPIMAGE_EXTRACT_AND_RUN=1 XDG_DATA_HOME="$fixture" LNWJUD_APPIMAGE_ROLLBACK_FIXTURE="$fixture" \
+            LNWJUD_STAGED_PROFILE_TEST_DESKTOP="$image" dbus-run-session -- xvfb-run -a \
+            cargo test --locked --release --manifest-path native/runtime/Cargo.toml --lib \
+              app_updates::appimage::tests::unlaunchable_update_restores_previous_appimage_and_profile -- --ignored --exact
 
       - name: Upload candidate verification evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

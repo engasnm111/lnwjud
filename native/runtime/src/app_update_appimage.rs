@@ -359,6 +359,49 @@ async fn start_desktop(launcher: &Path, directory: &Path, profile: Option<&Path>
     Ok(child)
 }
 
+async fn replace_and_start(
+    manifest: &Manifest,
+    directory: &Path,
+    profile_root: &Path,
+    replaced: &mut bool,
+) -> Result<()> {
+    let profile = AppUpdateProfile::prepare(profile_root)?;
+    verified_file(&directory.join(PREVIOUS), &manifest.previous)?;
+    replace_appimage(
+        &manifest.launcher,
+        &manifest.previous,
+        &directory.join(NEXT),
+        &manifest.next,
+    )?;
+    *replaced = true;
+    File::open(directory.parent().ok_or(RuntimeError::Unavailable)?)?.sync_all()?;
+    let mut child = start_desktop(
+        &manifest.launcher,
+        directory,
+        Some(profile.candidate_path()),
+    )
+    .await?;
+    if let Err(error) = profile.promote() {
+        stop_desktop(&mut child)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn restore_previous(manifest: &Manifest, directory: &Path, replaced: bool) -> Result<Child> {
+    if replaced {
+        replace_appimage(
+            &manifest.launcher,
+            &manifest.next,
+            &directory.join(PREVIOUS),
+            &manifest.previous,
+        )?;
+        File::open(directory.parent().ok_or(RuntimeError::Unavailable)?)?.sync_all()?;
+    }
+    verified_file(&manifest.launcher, &manifest.previous)?;
+    start_desktop(&manifest.launcher, directory, None).await
+}
+
 pub async fn apply_staged() -> Result<()> {
     let worker = std::env::current_exe()?;
     let directory = worker.parent().ok_or(RuntimeError::Unavailable)?;
@@ -418,42 +461,12 @@ pub async fn apply_staged() -> Result<()> {
                 "The official AppImage update artifact changed",
             ));
         }
-        let profile = AppUpdateProfile::prepare(&root)?;
-        verified_file(&directory.join(PREVIOUS), &previous)?;
-        replace_appimage(&manifest.launcher, &previous, &directory.join(NEXT), &next)?;
-        replaced = true;
-        File::open(directory.parent().ok_or(RuntimeError::Unavailable)?)?.sync_all()?;
-        let mut child = start_desktop(
-            &manifest.launcher,
-            directory,
-            Some(profile.candidate_path()),
-        )
-        .await?;
-        if let Err(error) = profile.promote() {
-            stop_desktop(&mut child)?;
-            return Err(error);
-        }
-        Ok(())
+        replace_and_start(&manifest, directory, &root, &mut replaced).await
     }
     .await;
     if let Err(error) = result {
-        let recovery: Result<()> = async {
-            if replaced {
-                replace_appimage(
-                    &manifest.launcher,
-                    &manifest.next,
-                    &directory.join(PREVIOUS),
-                    &manifest.previous,
-                )?;
-                File::open(directory.parent().ok_or(RuntimeError::Unavailable)?)?.sync_all()?;
-            }
-            verified_file(&manifest.launcher, &manifest.previous)?;
-            start_desktop(&manifest.launcher, directory, None).await?;
-            Ok(())
-        }
-        .await;
-        return match recovery {
-            Ok(()) => Err(RuntimeError::Conflict(format!(
+        return match restore_previous(&manifest, directory, replaced).await {
+            Ok(_) => Err(RuntimeError::Conflict(format!(
                 "The AppImage update failed and the previous Desktop was restored: {error}"
             ))),
             Err(rollback) => Err(RuntimeError::Conflict(format!(
@@ -472,6 +485,85 @@ pub async fn apply_staged() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated XDG profile, a packaged AppImage, and a graphical session"]
+    async fn unlaunchable_update_restores_previous_appimage_and_profile() -> Result<()> {
+        let program = std::env::var_os("LNWJUD_STAGED_PROFILE_TEST_DESKTOP")
+            .map(PathBuf::from)
+            .ok_or(RuntimeError::Unavailable)?;
+        let fixture_home = std::env::var_os("LNWJUD_APPIMAGE_ROLLBACK_FIXTURE")
+            .map(PathBuf::from)
+            .ok_or(RuntimeError::Unavailable)?;
+        let working = dunce::canonicalize(fixture_home)?;
+        let profile_root = crate::desktop_profile::default_root()?;
+        if profile_root != working.join("lnwjud-native") || profile_root.try_exists()? {
+            return Err(invalid_asset(
+                "AppImage rollback requires a fresh isolated profile",
+            ));
+        }
+        let previous = crate::desktop_profile::initialize_isolated(&profile_root, None, None)?;
+        let key = "appimage-rollback-fixture";
+        {
+            let store = crate::store::Store::open(&previous.data_path)?;
+            crate::store::write_setting(&*store.connection()?, key, "original")?;
+        }
+        let installer = tempfile::tempdir_in(&working)?;
+        let directory = tempfile::tempdir_in(installer.path())?;
+        let launcher = installer.path().join("lnwjud.AppImage");
+        fs::copy(&program, &launcher)?;
+        fs::copy(&launcher, directory.path().join(PREVIOUS))?;
+        let receipt = |path: &Path, version: &str| -> Result<Package> {
+            let mut target = File::open(path)?;
+            let mut digest = Sha256::new();
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                let count = target.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                digest.update(&buffer[..count]);
+            }
+            Ok(Package {
+                name: format!("lnwjud-{version}-fixture.AppImage"),
+                version: version.to_owned(),
+                size: target.metadata()?.len(),
+                digest: hex::encode(digest.finalize()),
+            })
+        };
+        let next = directory.path().join(NEXT);
+        fs::write(&next, b"unlaunchable AppImage fixture")?;
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o700))?;
+        let manifest = Manifest {
+            previous: receipt(&launcher, env!("CARGO_PKG_VERSION"))?,
+            next: receipt(&next, "6.0.1")?,
+            launcher,
+            parent_image: std::env::current_exe()?,
+            parent_pid: std::process::id(),
+        };
+        let mut replaced = false;
+        let result =
+            replace_and_start(&manifest, directory.path(), &profile_root, &mut replaced).await;
+        assert!(result.is_err(), "An unlaunchable replacement was accepted");
+        assert!(
+            replaced,
+            "The test did not exercise recovery after replacing the AppImage"
+        );
+        drop(verified_file(&manifest.launcher, &manifest.next)?);
+
+        let mut restored = restore_previous(&manifest, directory.path(), replaced).await?;
+        stop_desktop(&mut restored)?;
+        drop(verified_file(&manifest.launcher, &manifest.previous)?);
+        let selected = crate::desktop_profile::initialize_isolated(&profile_root, None, None)?;
+        assert_eq!(selected, previous);
+        assert_eq!(
+            crate::store::Store::open(&selected.data_path)?
+                .setting(key)?
+                .as_deref(),
+            Some("original")
+        );
+        Ok(())
+    }
 
     #[test]
     fn interrupted_or_incorrect_shutdown_receipts_do_not_authorize_installation() -> Result<()> {
