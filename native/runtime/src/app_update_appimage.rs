@@ -177,6 +177,21 @@ fn securely_write(path: &Path, value: &[u8]) -> Result<()> {
 
 pub struct StagedUpdate(tempfile::TempDir);
 
+fn create_update_directory(folder: &Path) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(".lnwjud-appimage-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(folder)?)
+}
+
+fn check_update_directory(directory: &Path) -> Result<()> {
+    let info = directory.metadata()?;
+    if !info.is_dir() || info.uid() != uid() || info.mode() & 0o077 != 0 {
+        return Err(invalid_asset("Invalid AppImage update worker directory"));
+    }
+    Ok(())
+}
+
 pub async fn stage(version: &str, progress: impl Fn(u8)) -> Result<StagedUpdate> {
     let (launcher, parent_image) = origin()?;
     let latest = fetch_latest().await?;
@@ -189,9 +204,7 @@ pub async fn stage(version: &str, progress: impl Fn(u8)) -> Result<StagedUpdate>
     let current = env!("CARGO_PKG_VERSION");
     let previous = package(&fetch_tagged(current).await?, current)?;
     let folder = launcher.parent().ok_or(RuntimeError::Unavailable)?;
-    let directory = tempfile::Builder::new()
-        .prefix(".lnwjud-appimage-")
-        .tempdir_in(folder)?;
+    let directory = create_update_directory(folder)?;
     let saved = directory.path().join(PREVIOUS);
     // Keep a private copy of the original package, even if the launcher gets replaced.
     fs::copy(&launcher, &saved)?;
@@ -405,14 +418,10 @@ async fn restore_previous(manifest: &Manifest, directory: &Path, replaced: bool)
 pub async fn apply_staged() -> Result<()> {
     let worker = std::env::current_exe()?;
     let directory = worker.parent().ok_or(RuntimeError::Unavailable)?;
-    let work_info = directory.metadata()?;
-    if uid() == 0
-        || worker.file_name().and_then(|part| part.to_str()) != Some(WORKER)
-        || work_info.uid() != uid()
-        || work_info.mode() & 0o077 != 0
-    {
+    if uid() == 0 || worker.file_name().and_then(|part| part.to_str()) != Some(WORKER) {
         return Err(invalid_asset("Invalid AppImage update worker directory"));
     }
+    check_update_directory(directory)?;
     let input = File::open(directory.join(MANIFEST))?;
     if input.metadata()?.len() > 64 * 1024 {
         return Err(invalid_asset("Invalid AppImage update manifest"));
@@ -509,7 +518,8 @@ mod tests {
             crate::store::write_setting(&*store.connection()?, key, "original")?;
         }
         let installer = tempfile::tempdir_in(&working)?;
-        let directory = tempfile::tempdir_in(installer.path())?;
+        let directory = create_update_directory(installer.path())?;
+        check_update_directory(directory.path())?;
         let launcher = installer.path().join("lnwjud.AppImage");
         fs::copy(&program, &launcher)?;
         fs::copy(&launcher, directory.path().join(PREVIOUS))?;
