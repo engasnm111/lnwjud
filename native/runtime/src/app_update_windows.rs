@@ -26,7 +26,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-    Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+    Security::{
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, SECURITY_MAX_SID_SIZE,
+        TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, WinBuiltinAdministratorsSid,
+    },
     System::Threading::{
         CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
@@ -252,6 +255,33 @@ pub fn supported() -> bool {
         .is_some()
 }
 
+fn desktop_is_administrative(elevated: bool, administrators_enabled: bool) -> bool {
+    elevated && administrators_enabled
+}
+
+fn token_has_administrator_privileges(token: &OwnedHandle) -> Result<bool> {
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut size = sid.len() as u32;
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut member: windows_sys::core::BOOL = 0;
+    if unsafe { CheckTokenMembership(token.as_raw_handle(), sid.as_mut_ptr().cast(), &mut member) }
+        == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(member != 0)
+}
+
 pub fn require_unelevated_desktop() -> Result<()> {
     let mut raw = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
@@ -272,8 +302,16 @@ pub fn require_unelevated_desktop() -> Result<()> {
     {
         return Err(io::Error::last_os_error().into());
     }
-    if returned as usize != std::mem::size_of::<TOKEN_ELEVATION>() || elevation.TokenIsElevated != 0
-    {
+    if returned as usize != std::mem::size_of::<TOKEN_ELEVATION>() {
+        return Err(denied("Update restart requires a non-elevated Desktop"));
+    }
+    // A restricted token can still report TokenElevation on hosts with UAC
+    // disabled. What matters is whether the Administrators group is actually
+    // enabled; deny-only restricted tokens have no administrator privileges.
+    if desktop_is_administrative(
+        elevation.TokenIsElevated != 0,
+        token_has_administrator_privileges(&token)?,
+    ) {
         return Err(denied("Update restart requires a non-elevated Desktop"));
     }
     Ok(())
@@ -694,6 +732,15 @@ pub async fn apply_staged() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_administrator_tokens_are_not_administrative() {
+        assert!(desktop_is_administrative(true, true));
+        assert!(!desktop_is_administrative(true, false));
+        assert!(!desktop_is_administrative(false, true));
+        assert!(!desktop_is_administrative(false, false));
+    }
+
     #[test]
     fn renderer_receipt_must_be_a_regular_file_with_exact_contents() -> Result<()> {
         let dir = tempfile::tempdir()?;
