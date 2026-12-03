@@ -388,6 +388,63 @@ fn silent_setup(path: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+// The renderer writes this receipt only after a successful runtime snapshot.
+// A process spawn alone is not a successful update or recovery.
+fn renderer_ready(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !crate::profiles::is_regular(&metadata) || metadata.len() != 5 {
+        return Err(denied("Invalid desktop readiness receipt"));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x00200000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !crate::profiles::is_regular(&metadata) || metadata.len() != 5 {
+        return Err(denied("Invalid desktop readiness receipt"));
+    }
+    let mut bytes = [0; 5];
+    file.read_exact(&mut bytes)?;
+    if &bytes != b"ready" {
+        return Err(denied("Invalid desktop readiness receipt"));
+    }
+    Ok(true)
+}
+
+async fn wait_for_renderer(
+    child: &mut std::process::Child,
+    receipt: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Err(RuntimeError::Conflict(
+                "The restarted Desktop exited before readiness was verified".to_owned(),
+            ));
+        }
+        if renderer_ready(receipt)? {
+            if child.try_wait()?.is_none() {
+                return Ok(());
+            }
+            return Err(RuntimeError::Conflict(
+                "The restarted Desktop exited during readiness verification".to_owned(),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(RuntimeError::Conflict(
+                "The restarted Desktop did not report readiness before the deadline".to_owned(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn read_manifest(path: &Path) -> Result<Manifest> {
     let file = File::open(path)?;
     if file.metadata()?.len() > 64 * 1024 {
@@ -470,7 +527,28 @@ pub async fn apply_staged() -> Result<()> {
                 "Update failed and the previous active release could not be verified; see native/setup-last.log".to_owned()
             ))?,
     };
-    Command::new(restart).current_dir(&manifest.root).spawn()?;
+    // Use a new receipt path for each restart so a stale receipt cannot be
+    // mistaken for health of this exact child. Keep evidence on failure.
+    let health_dir = tempfile::Builder::new()
+        .prefix("restart-health-")
+        .tempdir_in(dir)?
+        .keep();
+    let receipt = health_dir.join("renderer-ready");
+    let mut child = Command::new(restart)
+        .arg("--ready-file")
+        .arg(&receipt)
+        .current_dir(&manifest.root)
+        .spawn()?;
+    if let Err(error) = wait_for_renderer(&mut child, &receipt, Duration::from_secs(90)).await {
+        // Do not kill a potentially live Desktop or switch registry/service
+        // versions without a verified rollback transaction.
+        return Err(RuntimeError::Conflict(format!(
+            "Desktop restart health is unverified: {error}; update evidence retained at {}",
+            dir.display()
+        )));
+    }
+    let _ = fs::remove_file(&receipt);
+    let _ = fs::remove_dir(&health_dir);
     for name in [PACKAGE, MANIFEST, READY, GO] {
         let _ = fs::remove_file(dir.join(name));
     }
@@ -480,6 +558,39 @@ pub async fn apply_staged() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn renderer_receipt_must_be_a_regular_file_with_exact_contents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let receipt = dir.path().join("renderer-ready");
+        assert!(!renderer_ready(&receipt)?);
+        fs::write(&receipt, b"wrong")?;
+        assert!(renderer_ready(&receipt).is_err());
+        fs::write(&receipt, b"ready!")?;
+        assert!(renderer_ready(&receipt).is_err());
+        fs::write(&receipt, b"ready")?;
+        assert!(renderer_ready(&receipt)?);
+        assert!(renderer_ready(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exited_desktop_cannot_pass_health_check_even_with_receipt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let receipt = dir.path().join("renderer-ready");
+        fs::write(&receipt, b"ready")?;
+        let mut child = Command::new("cmd.exe")
+            .args(["/D", "/C", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        child.wait()?;
+        assert!(
+            wait_for_renderer(&mut child, &receipt, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn only_exact_stable_setup_with_github_sha256_is_allowed() -> Result<()> {
         let mut release = Release {
