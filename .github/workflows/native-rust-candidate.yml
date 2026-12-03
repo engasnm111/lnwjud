@@ -268,7 +268,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -CleanInstall -ExerciseDesktop
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ExerciseDesktop -ExerciseRunningGuard
-          & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -FlatLegacy -ExerciseDesktop -ExerciseLegacyUpdater
+          & scripts/invoke-native-windows-setup-standard.ps1 -RuntimeExe $runtime -DesktopDirectory $payload
           & scripts/verify-native-windows-portable.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -EvidenceDirectory $env:LNWJUD_CANDIDATE_EVIDENCE
           # A trial Setup is a QA-only package, not a release or a verified updater payload.
           $candidateDirectory = Join-Path $env:LNWJUD_CANDIDATE_EVIDENCE 'package-assets'

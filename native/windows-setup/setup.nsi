@@ -664,16 +664,28 @@ Section "Install lnwjud"
           ${GetParent} "$INSTDIR" $2
           StrCpy $1 '$1 --data-root $\"$2\native profile$\" --legacy-profile $\"$2\legacy profile$\" --ready-file $\"$2\legacy-updater-ready$\"'
         !endif
-        ; Use the interactive shell rather than inheriting the installer's token.
-        Push "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}"
-        Push "open"
-        Push "$1"
-        StdUtils::ExecShellAsUser /NOUNLOAD
-        Pop $0
-        ${If} $0 != "ok"
-          !insertmacro SetupTrace "Installed ${RELEASE_ID}; the interactive Desktop launch was not confirmed: $0"
-          SetErrorLevel 7
-        ${EndIf}
+        !ifdef FIXTURE_INSTALL_DIR
+          ; The isolated fixture is started with a restricted basic-user token.
+          ; Launch directly so the Desktop inherits that non-elevated context
+          ; instead of depending on the runner's interactive shell.
+          ClearErrors
+          Exec '"$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" $1'
+          IfErrors 0 fixture_relaunched
+            !insertmacro SetupTrace "Installed ${RELEASE_ID}; the fixture Desktop launch failed"
+            SetErrorLevel 7
+          fixture_relaunched:
+        !else
+          ; Use the interactive shell rather than inheriting the installer's token.
+          Push "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}"
+          Push "open"
+          Push "$1"
+          StdUtils::ExecShellAsUser /NOUNLOAD
+          Pop $0
+          ${If} $0 != "ok"
+            !insertmacro SetupTrace "Installed ${RELEASE_ID}; the interactive Desktop launch was not confirmed: $0"
+            SetErrorLevel 7
+          ${EndIf}
+        !endif
       ${EndIf}
     !endif
 SectionEnd

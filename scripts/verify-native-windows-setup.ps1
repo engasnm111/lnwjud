@@ -54,10 +54,21 @@ function Run-Installer([string] $Executable) {
 
 function Verify-LegacyUpdaterLaunch([string] $Setup, [string] $Desktop) {
     $ready = Join-Path $evidence 'legacy-updater-ready'
-    $setupRun = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '--updated /S --force-run' -Wait -PassThru
+    # Do not use -Wait: PowerShell waits for the whole process tree, including
+    # the Desktop that the fixture relaunch intentionally leaves running.
+    $setupRun = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '--updated /S --force-run' -PassThru
+    $setupCode = $null
+    try {
+        if (-not $setupRun.WaitForExit(120000)) {
+            throw 'Legacy updater Setup did not finish within its deadline.'
+        }
+        $setupCode = $setupRun.ExitCode
+    } finally {
+        $setupRun.Dispose()
+    }
     $desktopRun = $null
     try {
-        Require ($setupRun.ExitCode -eq 0) "Legacy updater Setup returned $($setupRun.ExitCode)."
+        Require ($setupCode -eq 0) "Legacy updater Setup returned $setupCode."
         $deadline = [DateTimeOffset]::UtcNow.AddSeconds(60)
         do {
             $desktopRun = Get-Process -Name lnwjud -ErrorAction SilentlyContinue |
@@ -473,6 +484,13 @@ try {
     Set-Content -LiteralPath $unknownFile -Value 'Preserve locally added file' -Encoding ascii
     $rollback = Join-Path $install 'uninstall-native.exe'
     Run-Installer $rollback
+    # NSIS relaunches its uninstaller from a temporary copy, so the process
+    # can outlive Start-Process. Wait for the rollback to finish before reading
+    # the restored registration and payload.
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
+    while ((Test-Path -LiteralPath $installedDesktop -PathType Leaf) -and [DateTimeOffset]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
     $restored = $registry.OpenSubKey($uninstallKey)
     Require ($restored.GetValue('DisplayVersion') -ceq $LegacyVersion) 'Rollback did not restore the legacy registry version.'
     Require ($restored.GetValue('UninstallString') -ceq $legacyUninstall) 'Rollback did not restore the legacy uninstaller.'
