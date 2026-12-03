@@ -185,11 +185,23 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
       const row = observed.workLog.find(item => item.toolName === 'read_file' && item.kind === 'result');
       expect(row?.sessionId).toBeTruthy();
       expect(row?.targetDetail?.detailRef).toBeTruthy();
-      const detail = await api.resolveActivityTargetDetail({ detailRef: row!.targetDetail!.detailRef! });
-      expect(detail).toMatchObject({ status: 'complete' });
-      expect((await api.loadLogSessionHistory({ workspaceId: project.id, sessionId: row!.sessionId! })).workLog.some(item => item.toolName === 'read_file')).toBe(true);
-      expect(await api.clearWorkLog({ workspaceId: project.id, sessionId: row!.sessionId! })).toEqual({ cleared: true });
-      expect((await api.getDashboard()).workLog.some(item => item.sessionId === row!.sessionId)).toBe(false);
+      const detailRef = row!.targetDetail!.detailRef!;
+      const sessionId = row!.sessionId!;
+      const detail = await api.resolveActivityTargetDetail({ detailRef });
+      expect(detail).toMatchObject({ status: 'complete', detail: { items: expect.arrayContaining(['tracked.txt']) } });
+      expect(await api.searchActivityTargetDetails({ query: 'TRACKED.TXT', candidates: [
+        { id: 'read-result', detailRef }, { id: 'unknown-result', detailRef: 'missing' },
+      ] })).toEqual({ matchingIds: ['read-result'] });
+      expect((await api.loadLogSessionHistory({ workspaceId: project.id, sessionId })).workLog.some(item => item.toolName === 'read_file')).toBe(true);
+      const logLines = (await api.getLogSnapshot()).lines;
+      const originalLines = logLines.filter(line => line.source === 'mcp' && line.workspaceId === project.id && line.sessionId === sessionId);
+      expect(originalLines.length).toBeGreaterThan(0);
+      expect(await api.clearLogBuffer({ source: 'mcp', workspaceId: project.id, sessionId })).toEqual({ cleared: true });
+      const afterClear = new Set((await api.getLogSnapshot()).lines.map(line => line.id));
+      expect(originalLines.every(line => !afterClear.has(line.id))).toBe(true);
+      expect((await api.getCallHistory({ workspaceId: project.id, toolName: 'read_file' })).items).not.toHaveLength(0);
+      expect(await api.clearWorkLog({ workspaceId: project.id, sessionId })).toEqual({ cleared: true });
+      expect((await api.getDashboard()).workLog.some(item => item.sessionId === sessionId)).toBe(false);
       expect((await api.getCallHistory({ workspaceId: project.id, toolName: 'read_file' })).items).not.toHaveLength(0);
       await call('finish_goal', { goalId: goal.goalId, expectedRevision: goal.revision + 1, status: 'completed', summary: 'Fixture complete' });
       await api.setPermissionProfile({ profile: 'safe' });
