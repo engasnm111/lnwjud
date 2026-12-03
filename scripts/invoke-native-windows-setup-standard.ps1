@@ -20,6 +20,13 @@ $receipt = Join-Path $work 'exit.json'
 $pathFile = Join-Path $work 'path.txt'
 Set-Content -LiteralPath $pathFile -Value $env:PATH -Encoding utf8
 
+# The restricted token keeps the user SID but drops the Administrators group.
+# Make sure the fixture evidence directory is writable through that SID.
+$fixtureRoot = Join-Path $repository 'apps/desktop/dist/native-build'
+New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
+& (Join-Path $env:SystemRoot 'System32\icacls.exe') $fixtureRoot /grant ("{0}:(OI)(CI)M" -f $env:USERNAME) | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not grant the standard-user fixture access to its evidence directory.' }
+
 @'
 param(
     [string] $Repository,
