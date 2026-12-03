@@ -162,7 +162,7 @@ jobs:
             shard_index: 2
             shard_total: 2
           - name: macOS
-            os: macos-15
+            os: macos-15-intel
             shard_index: 1
             shard_total: 2
           - name: macOS
