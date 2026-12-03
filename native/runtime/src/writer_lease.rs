@@ -80,14 +80,26 @@ impl MutationGate {
         }
     }
 
-    pub(crate) fn try_enter(&self, workspace: &str) -> Result<Option<MutationPermit>> {
+    fn try_profile_shared(&self) -> Result<Option<std::fs::File>> {
         use std::fs::TryLockError;
         let profile = self.open_lock("profile-update.lock")?;
         match profile.try_lock_shared() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
+            Ok(()) => Ok(Some(profile)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
         }
+    }
+
+    fn profile_shared(&self) -> Result<std::fs::File> {
+        self.try_profile_shared()?
+            .ok_or_else(|| conflict("A profile update or restore is in progress"))
+    }
+
+    pub(crate) fn try_enter(&self, workspace: &str) -> Result<Option<MutationPermit>> {
+        use std::fs::TryLockError;
+        let Some(profile) = self.try_profile_shared()? else {
+            return Ok(None);
+        };
         let lock = self.open_lock(&format!("{}.lock", hash(workspace)))?;
         match lock.try_lock() {
             Ok(()) => Ok(Some(MutationPermit {
@@ -275,7 +287,8 @@ pub fn status(store: &Store, workspace: &str) -> Result<Value> {
     Ok(value)
 }
 
-/// Must be called only after external process admission is fenced.
+/// Fence acquisition against existing workspace mutations and profile replacement.
+/// Callers must not already hold the exclusive workspace mutation lock.
 pub fn acquire(
     store: &Store,
     workspace: &str,
@@ -284,6 +297,7 @@ pub fn acquire(
     ttl: u64,
     recover: bool,
 ) -> Result<Value> {
+    let _mutation = store.mutation_gate.enter(workspace)?;
     let now = now_ms();
     let expires = expiry(now, ttl)?;
     let mut db = store.connection()?;
@@ -333,6 +347,7 @@ pub fn renew(
     proof: &Proof,
     ttl: u64,
 ) -> Result<Value> {
+    let _profile = store.mutation_gate.profile_shared()?;
     let now = now_ms();
     let expires = expiry(now, ttl)?;
     let mut db = store.connection()?;
@@ -356,6 +371,7 @@ pub fn release(
     session: &str,
     proof: &Proof,
 ) -> Result<Value> {
+    let _profile = store.mutation_gate.profile_shared()?;
     let mut db = store.connection()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_workspace(&tx, workspace)?;
@@ -382,6 +398,7 @@ pub fn begin(
     call: Uuid,
     proof: Option<&Proof>,
 ) -> Result<i64> {
+    let _profile = store.mutation_gate.profile_shared()?;
     let mut db = store.connection()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_idle(&tx, workspace)?;
@@ -424,6 +441,7 @@ pub fn settle(
     call: Uuid,
     generation: i64,
 ) -> Result<()> {
+    let _profile = store.mutation_gate.profile_shared()?;
     let mut db = store.connection()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let changed = tx.execute(
@@ -447,6 +465,45 @@ pub fn settle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_admission_cannot_cross_workspace_mutation_or_profile_replacement() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let other = Store::open(profile.path())?;
+        let workspace = store.register_workspace(project.path())?.id;
+        let mutation = other.mutation_gate.enter(&workspace)?;
+        assert!(acquire(&store, &workspace, "client", "session", 60, false).is_err());
+        drop(mutation);
+        let proof: Proof =
+            serde_json::from_value(acquire(&store, &workspace, "client", "session", 60, false)?)
+                .unwrap();
+        // A lease may expire while an update is getting ready. Do not permit
+        // renewal or a new invocation after the profile fence is acquired.
+        store
+            .connection()?
+            .execute("UPDATE native_writer_leases SET expires_ms=0", [])?;
+        let replacement = other.mutation_gate.block_for_update()?;
+        assert!(renew(&store, &workspace, "client", "session", &proof, 60).is_err());
+        assert!(release(&store, &workspace, "client", "session", &proof).is_err());
+        assert!(
+            begin(
+                &store,
+                &workspace,
+                "client",
+                "session",
+                Uuid::new_v4(),
+                Some(&proof)
+            )
+            .is_err()
+        );
+        assert!(acquire(&store, &workspace, "client", "session", 60, false).is_err());
+        drop(replacement);
+        renew(&store, &workspace, "client", "session", &proof, 60)?;
+        release(&store, &workspace, "client", "session", &proof)?;
+        Ok(())
+    }
 
     #[test]
     fn persisted_writer_lease_fences_exact_session_and_retains_inflight_calls() -> Result<()> {

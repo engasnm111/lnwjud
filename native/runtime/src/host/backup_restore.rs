@@ -84,6 +84,16 @@ pub(super) fn schedule(
              WHERE lease_token_hash IS NOT NULL",
             [],
         )?;
+        if has_native_writer_tables(&changed)? {
+            // Expired ownership is not authority to revive a historical token.
+            // Keep the generation history but revoke snapshot credentials.
+            changed.execute(
+                "UPDATE native_writer_leases SET lease_id=NULL,token_hash=NULL,
+                 owner_client=NULL,owner_session=NULL,expires_ms=0,activity_ms=0
+                 WHERE lease_id IS NOT NULL",
+                [],
+            )?;
+        }
         write_setting(&changed, super::TUNNEL_DESIRED, "stopped")?;
         write_setting(&changed, APPLIED, &id.to_string())?;
         changed.commit()?;
@@ -116,6 +126,9 @@ pub(super) fn apply_pending(profile: &Path) -> Result<()> {
     let Some(restore) = pending(&marker)? else {
         return Ok(());
     };
+    // The profile owner lock does not cover independent Engineering CLI
+    // processes. Hold the same exclusive fence used by application updates.
+    let _mutation = crate::writer_lease::MutationGate::new(profile).block_for_update()?;
     let database_path = profile.join(DATABASE_NAME);
     let mut live = open_database(&database_path, false)?;
     let id = restore.id.to_string();
@@ -184,6 +197,22 @@ fn verify_source(database: &Connection, profile_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn has_native_writer_tables(database: &Connection) -> Result<bool> {
+    let count: i64 = database.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table'
+         AND name IN ('native_writer_leases','native_writer_calls')",
+        [],
+        |row| row.get(0),
+    )?;
+    match count {
+        0 => Ok(false), // Older native snapshots did not have either table.
+        2 => Ok(true),
+        _ => Err(RuntimeError::Conflict(
+            "The backup has an incomplete native writer schema".to_owned(),
+        )),
+    }
+}
+
 fn ensure_quiescent(database: &Connection) -> Result<()> {
     let running: bool = database.query_row(
         "SELECT EXISTS(SELECT 1 FROM goals WHERE status = 'active')
@@ -216,9 +245,12 @@ fn ensure_quiescent(database: &Connection) -> Result<()> {
             [],
             |row| row.get(0),
         )?;
-    if running || scheduled || legacy_writer {
+    let native_writer = has_native_writer_tables(database)?
+        && crate::writer_lease::blocks_profile_update(database)?;
+    if running || scheduled || legacy_writer || native_writer {
         return Err(RuntimeError::Conflict(
-            "This database has active goals, scheduled continuations or unresolved jobs".to_owned(),
+            "This database has active goals, scheduled continuations, writers or unresolved jobs"
+                .to_owned(),
         ));
     }
     Ok(())
@@ -393,6 +425,67 @@ mod tests {
         assert_eq!(
             host.state.setting("restore-fixture")?.as_deref(),
             Some("after restore")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_restore_does_not_discard_unsettled_writer_or_revive_expired_token() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let profile = dunce::canonicalize(fixture.path())?;
+        let host = ProfileHost::open(&profile)?;
+        let workspace = host.state.register_workspace(project.path())?.id;
+        let proof: crate::writer_lease::Proof = serde_json::from_value(
+            crate::writer_lease::acquire(&host.state, &workspace, "client", "session", 60, false)?,
+        )
+        .unwrap();
+        let call = Uuid::new_v4();
+        let generation = crate::writer_lease::begin(
+            &host.state,
+            &workspace,
+            "client",
+            "session",
+            call,
+            Some(&proof),
+        )?;
+        host.state
+            .connection()?
+            .execute("UPDATE native_writer_leases SET expires_ms=0", [])?;
+        let unsafe_backup = backup::create(&host.state)?;
+        assert!(matches!(
+            inspect(&host.state, unsafe_backup.id.clone()),
+            Err(RuntimeError::Conflict(_))
+        ));
+        crate::writer_lease::settle(
+            &host.state,
+            &workspace,
+            "client",
+            "session",
+            call,
+            generation,
+        )?;
+        // An old snapshot containing an unresolved call also remains ineligible.
+        assert!(matches!(
+            inspect(&host.state, unsafe_backup.id),
+            Err(RuntimeError::Conflict(_))
+        ));
+        let safe_backup = backup::create(&host.state)?;
+        let choice = inspect(&host.state, safe_backup.id.clone())?;
+        schedule(&host.state, safe_backup.id, &choice.sha256, true)?;
+        let permit = host.state.mutation_gate.enter(&workspace)?;
+        drop(host);
+        assert!(apply_pending(&profile).is_err());
+        drop(permit);
+        let host = ProfileHost::open(&profile)?;
+        assert!(host.backup_restore_error.is_none());
+        assert!(
+            crate::writer_lease::renew(&host.state, &workspace, "client", "session", &proof, 60)
+                .is_err()
+        );
+        assert_eq!(
+            crate::writer_lease::status(&host.state, &workspace)?["state"],
+            "unleased"
         );
         Ok(())
     }
