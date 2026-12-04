@@ -13,13 +13,13 @@ const MANAGED_REMOTE_REF = 'refs/heads/' + MANAGED_RUNTIME_REF;
 const BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com';
 const GH_REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-export function runCommand(name,args,allowedCodes=[0]) {
+export function runCommand(name,args,allowedCodes=[0],options={}) {
   const command = spawnSync(name,args,{encoding:'utf8',maxBuffer:4*1024*1024,windowsHide:true});
   if(!allowedCodes.includes(command.status) || command.error){
     const reason=String(command.stderr??'').slice(0,1200);
     throw new Error(`${name} ${args[0]??''} exited ${command.status}: ${reason}`);
   }
-  return { stdout:command.stdout.trim(),status:command.status };
+  return { stdout:options.trim===false?command.stdout:command.stdout.trim(),status:command.status };
 }
 function jsonCommand(name,args) {
   const result=runCommand(name,args).stdout;
@@ -32,6 +32,21 @@ function remoteManagedHead() {
   if(!/^[a-f0-9]{40}$/i.test(sha)) throw new Error('Unverified managed remote ref');
   return sha;
 }
+export function unownedCheckoutPaths(statusOutput) {
+  const entries=statusOutput.split('\0');
+  const paths=[];
+  for(let index=0;index<entries.length;index+=1){
+    const entry=entries[index];
+    if(!entry)continue;
+    const status=entry.slice(0,2);
+    paths.push(entry.slice(3).replaceAll('\\','/'));
+    if(status.includes('R')||status.includes('C')){
+      const previous=entries[index+1];
+      if(previous){paths.push(previous.replaceAll('\\','/'));index+=1;}
+    }
+  }
+  return paths.filter((path)=>path!==PIN_FILE);
+}
 function ensureAutomatedCheckout() {
   if(process.env.GITHUB_ACTIONS!=='true' || !GH_REPOSITORY_PATTERN.test(process.env.GITHUB_REPOSITORY??'')
     || process.env.GH_TOKEN === undefined){
@@ -39,13 +54,12 @@ function ensureAutomatedCheckout() {
   }
   const active=runCommand('git',['branch','--show-current']).stdout;
   if(active!=='dev')throw new Error('Managed updater must start on dev');
-  const dirty=runCommand('git',['status','--porcelain','--untracked-files=all']).stdout.split('\n').filter(Boolean);
-  const unowned=dirty.filter((entry)=>entry.slice(3).replaceAll('\\','/')!==PIN_FILE);
+  // -z keeps paths unquoted; trim must stay off because an unstaged change
+  // starts with a porcelain status space (" M <path>").
+  const status=runCommand('git',['status','--porcelain=v1','-z','--untracked-files=all'],[0],{trim:false}).stdout;
+  const unowned=unownedCheckoutPaths(status);
   if(unowned.length>0) {
-    throw new Error('Updater checkout contains unowned changes: '+JSON.stringify({
-      pin: PIN_FILE, pinCodes: [...PIN_FILE].map((character) => character.codePointAt(0)),
-      entries: unowned, entryCodes: unowned.map((entry) => [...entry].map((character) => character.codePointAt(0))),
-    }));
+    throw new Error('Updater checkout contains unowned changes: '+unowned.join(', '));
   }
 }
 function verifyBotOnlyBranch() {
