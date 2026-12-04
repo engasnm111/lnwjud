@@ -1,6 +1,6 @@
 # Install lnwjud on macOS
 
-The current public macOS installers come from the v5.9.7 release. The Rust desktop uses the original React renderer in Tauri. The v6.0.0 native macOS release target requires a target-host build, release parity evidence, and verified signing and installed launches on both supported architectures. [Published macOS downloads](https://github.com/engasnm111/lnwjud/releases/tag/v5.9.7) · [Release scope](development/RELEASE_PROCESS.md)
+The current public macOS installers come from the v5.9.7 release. The Rust desktop uses the original React renderer in Tauri. The v6.0.1 native macOS release target requires a target-host build, release parity evidence, and verified signing and installed launches on both supported architectures. [Published macOS downloads](https://github.com/engasnm111/lnwjud/releases/tag/v5.9.7) · [Release scope](development/RELEASE_PROCESS.md)
 
 ## Published 5.x packages
 

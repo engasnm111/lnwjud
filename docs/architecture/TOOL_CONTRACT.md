@@ -1,6 +1,6 @@
 # lnwjud tool contract
 
-Status: TypeScript compatibility snapshot synchronized for `v6.0.0`.
+Status: TypeScript compatibility snapshot synchronized for `v6.0.1`.
 
 The generated registry below records the TypeScript tool definitions in this checkout. The Rust 6.0.0 runtime advertises **80 core tools**. Packaging requires evidence for all tools in its [native release catalog](../../config/native-tool-catalog.json). Each running Rust profile advertises the tools available under its provider and policy settings. [Published contract](https://github.com/engasnm111/lnwjud/blob/v5.9.7/docs/architecture/TOOL_CONTRACT.md) · [Native package verification](../../scripts/verify-native-desktop-package.mjs)
 
