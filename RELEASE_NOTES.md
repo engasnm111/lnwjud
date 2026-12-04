@@ -2,6 +2,14 @@
 
 Release history is maintained here for release authoring; the [README](README.md) contains installation and product documentation, while each [GitHub Release](https://github.com/engasnm111/lnwjud/releases) provides the public Highlights, Features, Fixes and downloads.
 
+### What's new in v6.0.1
+
+- **Windows updates now have a verified release chain.** The v6.0.1 release publishes `NATIVE-PROVENANCE-win32-x64.json`, `latest.yml`, and `portable.yml` alongside the Setup and Portable packages, so the Rust updater can verify the target asset size/SHA-256 and the previous release provenance before installing.
+- **Portable update verified end to end.** A v6.0.0 Portable installation checked v6.0.1, downloaded and verified the package, replaced the launcher, restarted into the new slot, kept the existing profile, and reported up-to-date afterwards.
+- **In-app What's New for the patch release.** The Desktop release-notes registry includes a v6.0.1 entry, so an updated installation shows the patch highlights instead of the empty state.
+- **Clearer updater failures.** Provenance errors now identify the exact verification step that failed instead of only reporting that the published release provenance is invalid.
+- **ไทย** รุ่น v6.0.1 เผยแพร่ข้อมูล provenance และ feed สำหรับ Windows พร้อมแพ็กเกจ Setup/Portable ทำให้ตัวอัปเดตตรวจขนาดและ SHA-256 ของไฟล์เป้าหมายกับ provenance ของรุ่นก่อนหน้าได้จริง และทดสอบอัปเดต Portable จาก v6.0.0 ไป v6.0.1 สำเร็จทั้งการดาวน์โหลด ตรวจไฟล์ สลับ launcher รีสตาร์ต และเก็บโปรไฟล์เดิม
+
 ### What's new in v6.0.0
 
 These entries describe development changes. Windows fixtures verified installation and rollback. Publication requires the retained runtime and desktop contract checks, installed acceptance, and exact-commit CI artifacts. [Release gate](docs/development/RELEASE_PROCESS.md)
