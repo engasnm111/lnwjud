@@ -154,16 +154,17 @@ describe('MVP release verification gate', () => {
     expect(testJob.indexOf('Build workspace type declarations')).toBeLessThan(testJob.indexOf('Run complete Windows workspace release suite'));
     const standardWindowsGate = "!inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')";
     expect(testJob).toContain(standardWindowsGate);
-    expect(buildJob).toContain('scripts/verify-release.ps1 -SkipWorkspaceTests');
+    expect(buildJob).toContain('scripts/verify-release.ps1 -SkipWindowsPackaging -SkipWorkspaceTests');
     expect(buildJob).toContain(standardWindowsGate);
-    expect(buildJob).toContain('windows-release-${{ github.sha }}');
     expect(requiredJob).toContain('name: Authoritative Release Verification (Windows)');
-    expect(requiredJob).toContain('needs: [windows-release-tests, windows-release-build, update-package-attestation]');
+    expect(requiredJob).toContain('needs: [windows-release-tests, windows-release-build]');
     expect(requiredJob).toContain('WORKSPACE_TESTS_RESULT: ${{ needs.windows-release-tests.result }}');
     expect(requiredJob).toContain('BUILD_RESULT: ${{ needs.windows-release-build.result }}');
     expect(requiredJob).toContain('process.env.WORKSPACE_TESTS_RESULT === "success"');
     expect(requiredJob).toContain('process.env.BUILD_RESULT === "success"');
-    expect(requiredJob).toContain('process.env.UPDATE_PACKAGE_RESULT === (process.env.UPDATE_PACKAGE_REQUIRED === "true" ? "success" : "skipped")');
+    // v6 retires the Electron update-package attestation; the Rust updater
+    // verifies NATIVE-PROVENANCE and asset digests instead.
+    expect(workflow).not.toContain('  update-package-attestation:');
   });
 
   it('does not repeat the full Windows verification gate on direct non-main pushes', async () => {
@@ -240,18 +241,21 @@ describe('MVP release verification gate', () => {
     expect(releaseProcess).toContain('scripts/release-notes.mjs');
   });
 
-  it('uploads every verified target-native package once in CI and reuses exact SHA artifacts for releases', async () => {
+  it('keeps native QA packages and v6 release inputs bound to the exact source SHA', async () => {
     const ci = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'ci.yml'), 'utf8')).replaceAll('\r\n', '\n');
+    const nativeCandidate = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'native-rust-candidate.yml'), 'utf8')).replaceAll('\r\n', '\n');
     const release = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'release.yml'), 'utf8')).replaceAll('\r\n', '\n');
     const releaseNotes = await readFile(path.join(repositoryRoot, 'scripts', 'release-notes.mjs'), 'utf8');
 
     expect(ci).toContain('actions/upload-artifact@v7');
-    expect(ci).toContain('apps/desktop/dist/installers/latest.yml');
-    expect(ci).toContain('windows-release-${{ github.sha }}');
-    expect(ci).toContain('apps/desktop/dist/installers/*.exe');
-    expect(ci.indexOf('Run authoritative release verification gate')).toBeLessThan(ci.indexOf('Upload verified Windows release artifact'));
-    expect(ci).toContain('name: native-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
-    for (const target of ['platform: darwin', 'arch: arm64', 'arch: x64', 'platform: linux']) expect(ci).toContain(target);
+    expect(nativeCandidate).toContain('name: native-rust-candidate-packages-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
+    expect(nativeCandidate).toContain('scripts/verify-native-desktop-candidate.mjs');
+    for (const target of ['platform: darwin', 'arch: arm64', 'arch: x64', 'platform: linux']) expect(nativeCandidate).toContain(target);
+    expect(release).toContain('native-production-win32-x64-$sha');
+    expect(release).toContain('native-production-darwin-arm64-$sha');
+    expect(release).toContain('native-production-darwin-x64-$sha');
+    expect(release).toContain('native-production-linux-x64-$sha');
+    expect(release).toContain('native-production-linux-arm64-$sha');
 
     expect(release).toContain('actions: read');
     expect(release).toContain('timeout-minutes: 120');

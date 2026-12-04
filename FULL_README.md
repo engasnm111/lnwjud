@@ -54,7 +54,7 @@ and returns the response without opening a public inbound port on the host.
 
 ## Current published version: v6.0.0
 
-## Current source version: v6.0.0
+## Current source version: v6.0.1
 
 The Rust desktop uses Tauri and the original React renderer. Desktop and direct STDIO open the same Rust-managed profile. The native runtime advertises 80 core MCP tools; the 289-tool TypeScript compatibility inventory later in this document reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows installs verified clean startup, 5.x profile staging, the Rust MCP launcher, and restoration of the previous launchers on rollback. The Rust runtime keeps manual dependency paths and verifies downloads for tunnel dependencies selected in Auto mode. Production Setup requires verified coverage of the retained desktop and MCP behavior. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 
@@ -171,7 +171,7 @@ A few operating-system boundaries still apply:
 
 ### 2. Connect ChatGPT with Remote MCP + OAuth (recommended)
 
-For ChatGPT web users of the published v5.9.7 release, **start here**. Remote MCP via **ngrok + OAuth** became the default Remote MCP transport in v5.5.0. lnwjud keeps the MCP server on loopback, places an OAuth-protected gateway in front of it, and exposes the gateway through ngrok as an HTTPS URL ending in `/mcp`.
+For ChatGPT web users of the published v6.0.0 release, **start here**. Remote MCP via **ngrok + OAuth** became the default Remote MCP transport in v5.5.0. lnwjud keeps the MCP server on loopback, places an OAuth-protected gateway in front of it, and exposes the gateway through ngrok as an HTTPS URL ending in `/mcp`.
 
 1. Open **lnwjud → Settings → Remote MCP & Tunnel**.
 2. Check the ngrok status. If lnwjud shows **READY**, keep the detected installation. If it is not ready, lnwjud shows only the installation path supported by the current host: Windows may use Microsoft Store/WinGet, macOS may use Homebrew when available, and hosts without a verified automatic installer get the official ngrok download link instead. Runtime discovery itself is cross-platform and verifies `ngrok version` before use.
@@ -464,12 +464,12 @@ With Full Bypass OFF, the **AI Destructive Actions** setting is deliberately nar
 
 ## Build the published 5.x reference
 
-The commands in this section apply to a separate checkout of the published v5.9.7 source.
+The commands in this section apply to a separate checkout of the published v6.0.0 source.
 
 ### Clone and install dependencies
 
 ```powershell
-git clone --branch v5.9.7 https://github.com/engasnm111/lnwjud.git
+git clone --branch v6.0.0 https://github.com/engasnm111/lnwjud.git
 Set-Location .\lnwjud
 corepack pnpm@10.15.0 install --frozen-lockfile
 ```
@@ -519,8 +519,8 @@ corepack pnpm@10.15.0 package:windows
 The Windows 10/11 x64 artifacts are written to:
 
 ```text
-apps/desktop/dist/installers/lnwjud-Setup-6.0.0.exe
-apps/desktop/dist/installers/lnwjud-Portable-6.0.0.exe
+apps/desktop/dist/installers/lnwjud-Setup-6.0.1.exe
+apps/desktop/dist/installers/lnwjud-Portable-6.0.1.exe
 ```
 
 The installer is per-user by default. The portable executable needs no installation but uses the same per-user lnwjud data/settings location. A common installed executable path is:

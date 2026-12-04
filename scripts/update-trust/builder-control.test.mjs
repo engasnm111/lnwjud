@@ -74,32 +74,27 @@ async function resolve(environmentOverride = {}, metadata = runMetadata(), respo
   return { ...observed, exitCode: process.exitCode };
 }
 
-test('protected main CI requires successful update package attestations before release verification', () => {
-  const jobStart = mainWorkflow.indexOf('\n  update-package-attestation:');
+test('protected main CI requires the Windows release gates before release verification', () => {
   const verifyStart = mainWorkflow.indexOf('\n  verify:');
-  assert.ok(jobStart >= 0 && verifyStart > jobStart);
-  const attestationJob = mainWorkflow.slice(jobStart, verifyStart);
+  assert.ok(verifyStart >= 0);
   const verifyJob = mainWorkflow.slice(verifyStart);
-  const verificationCommand = verifyJob.match(/run: >-\r?\n\s+node --input-type=module -e '([^'\r\n]+)'/)?.[1];
-  assert.match(attestationJob, /if: github\.ref == 'refs\/heads\/main' && github\.event_name == 'push'/);
-  assert.match(attestationJob, /uses: engasnm111\/lnwjud\/\.github\/workflows\/update-package-builder\.yml@1ce343b41aa79f9b0f6c9ce10bf32c3201610c16/);
-  assert.match(attestationJob, /permissions:\n\s+contents: read\n\s+actions: read\n\s+id-token: write\n\s+attestations: write/);
-  assert.match(verifyJob, /needs: \[windows-release-tests, windows-release-build, update-package-attestation\]/);
-  assert.match(verifyJob, /UPDATE_PACKAGE_REQUIRED: \$\{\{ github\.ref == 'refs\/heads\/main' && github\.event_name == 'push' \}\}/);
-  assert.match(verifyJob, /UPDATE_PACKAGE_RESULT: \$\{\{ needs\.update-package-attestation\.result \}\}/);
+  // v6 retires the Electron update-package builder: the Rust updater verifies
+  // NATIVE-PROVENANCE and asset digests instead of consuming an attested
+  // Electron update package.
+  assert.equal(mainWorkflow.includes('\n  update-package-attestation:'), false);
+  assert.match(verifyJob, /needs: \[windows-release-tests, windows-release-build\]/);
   assert.match(verifyJob, /node-version: '24\.22\.2'/);
+  const verificationCommand = verifyJob.match(/run: >-\r?\n\s+node --input-type=module -e '([^'\r\n]+)'/)?.[1];
   assert.equal(typeof verificationCommand, 'string');
-  for (const [required, result, workspace, build, expected] of [
-    ['true', 'success', 'success', 'success', 0], ['true', 'failure', 'success', 'success', 1],
-    ['true', 'cancelled', 'success', 'success', 1], ['true', 'skipped', 'success', 'success', 1],
-    ['false', 'skipped', 'success', 'success', 0], ['false', 'success', 'success', 'success', 1],
-    ['false', 'failure', 'success', 'success', 1], ['false', 'cancelled', 'success', 'success', 1],
-    ['true', 'success', 'failure', 'success', 1], ['true', 'success', 'success', 'failure', 1],
+  for (const [workspace, build, expected] of [
+    ['success', 'success', 0], ['failure', 'success', 1], ['cancelled', 'success', 1],
+    ['skipped', 'success', 1], ['success', 'failure', 1], ['success', 'cancelled', 1],
+    ['success', 'skipped', 1],
   ]) {
     const actual = spawnSync(process.execPath, ['--input-type=module', '-e', verificationCommand], {
-      encoding: 'utf8', env: { ...process.env, WORKSPACE_TESTS_RESULT: workspace, BUILD_RESULT: build, UPDATE_PACKAGE_REQUIRED: required, UPDATE_PACKAGE_RESULT: result },
+      encoding: 'utf8', env: { ...process.env, WORKSPACE_TESTS_RESULT: workspace, BUILD_RESULT: build },
     });
-    assert.equal(actual.status, expected, `required=${required}, result=${result}, workspace=${workspace}, build=${build}`);
+    assert.equal(actual.status, expected, `workspace=${workspace}, build=${build}`);
   }
 });
 

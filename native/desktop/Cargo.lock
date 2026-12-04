@@ -2697,7 +2697,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lnwjud-desktop"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "clap",
  "lnwjud-runtime",
@@ -2715,7 +2715,7 @@ dependencies = [
 
 [[package]]
 name = "lnwjud-runtime"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "aws-lc-rs",
  "axum",

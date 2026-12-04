@@ -1,8 +1,8 @@
-# คู่มือใช้งาน lnwjud v6.0.0 (ภาษาไทย)
+# คู่มือใช้งาน lnwjud v6.0.1 (ภาษาไทย)
 
 lnwjud คือ cross-platform local AI-agent runtime / MCP gateway สำหรับให้ ChatGPT, Codex และ MCP client อื่นทำงานกับเครื่องของคุณ เช่น อ่าน/ค้น/แก้ไฟล์, Git, รันโปรเซส และเครื่องมือพัฒนาอื่น ๆ โดยงานจริงยังทำบนเครื่องของคุณ ความสามารถ Windows-only เช่น WSL, Registry และ Windows Sandbox จะไม่แสดงเป็นพร้อมใช้งานบน macOS/Linux
 
-คู่มือนี้อัปเดตตาม source `v6.0.0` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release `v6.0.0` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v6.0.0)
+คู่มือนี้อัปเดตตาม source `v6.0.1` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release `v6.0.0` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v6.0.0)
 
 รุ่น Rust ใช้ Tauri เปิดหน้า React Agent Control Center เดิม การทดสอบแบบแยกข้อมูลบน Windows ครอบคลุมการติดตั้งใหม่และการอัปเกรดโปรไฟล์ 5.x ทั้งแบบ flat และ slots โปรแกรมทำงานบนโปรไฟล์ใหม่พร้อมสำรองข้อมูลที่ตรวจ SHA-256 แล้ว เมื่อย้อนกลับ ระบบคืนทางลัดและตัวเปิด MCP เดิมพร้อมเก็บโปรไฟล์ทั้งสองไว้ [การทดสอบตัวติดตั้ง Windows](development/PACKAGING_WINDOWS.md)
 
@@ -424,7 +424,7 @@ lnwjud-mcp-stdio.cmd --workspace E:\projects\my-app
 
 ครั้งแรกต้องระบุ `--workspace` (หรือเพิ่มโปรเจกต์ไว้ก่อน) ระบบจะไม่เดา drive เริ่มต้นจาก `C:`/home/current directory
 
-สำหรับรุ่นเผยแพร่ 5.9.7 launcher ใช้ Electron host; สำหรับ source 6.0.0 launcher ใช้ `lnwjud-runtime.exe --mcp-stdio` โดยตรง ทั้งสองแบบไม่ต้องลง Node.js system-wide สำหรับการใช้งาน MCP ที่ติดตั้งแล้ว
+สำหรับรุ่นเผยแพร่ 6.0.0 launcher ใช้ `lnwjud-runtime.exe --mcp-stdio` โดยตรง; รุ่น 5.9.7 เก่าใช้ Electron host ทั้งสองแบบไม่ต้องลง Node.js system-wide สำหรับการใช้งาน MCP ที่ติดตั้งแล้ว
 
 ## 15. Build Rust จาก source
 

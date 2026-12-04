@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Cross-platform local AI-agent runtime and MCP gateway</strong><br />
-  <em>v6.0.0 development: Rust runtime, Tauri desktop and 80 core MCP tools. Published v5.9.7 remains available below; native functional parity is still being verified.</em>
+  <em>v6.0.0: Rust runtime, Tauri desktop and 80 core MCP tools. Community build; native functional parity and installed acceptance are still being verified.</em>
 </p>
 
 <p align="center">
@@ -53,7 +53,7 @@
 
 ## Current published version: v6.0.0
 
-## Current source version: v6.0.0
+## Current source version: v6.0.1
 
 The source includes a Rust runtime and a Tauri desktop that embeds the original React Agent Control Center. The native runtime advertises **80 core MCP tools**; the 289-tool TypeScript compatibility inventory reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows fixtures launched the desktop after clean installation and upgrades using the flat and slotted 5.x layouts. Migration keeps the original profile and stages a separate working profile with a verified backup. The Windows installer restores the previous registration, shortcuts, and MCP launcher on rollback. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 

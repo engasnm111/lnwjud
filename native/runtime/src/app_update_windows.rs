@@ -112,8 +112,11 @@ async fn release_provenance(
     let provenance = published_asset(release, version, PROVENANCE, MAX_PROVENANCE)?;
     download(&provenance, path, |_| {}).await?;
     let receipt = verified_package(path, &provenance)?;
-    serde_json::from_reader(receipt)
-        .map_err(|_| denied("The published release provenance is invalid"))
+    serde_json::from_reader(receipt).map_err(|error| {
+        RuntimeError::Denied(format!(
+            "The published release provenance is invalid: {error}"
+        ))
+    })
 }
 
 fn verify_rollback_provenance(
