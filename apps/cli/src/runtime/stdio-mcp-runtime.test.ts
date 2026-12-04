@@ -41,7 +41,10 @@ afterEach(async () => {
   await Promise.all(temporaryRoots.splice(0).map((root) => rm(root, {
     recursive: true,
     force: true,
-    maxRetries: process.platform === 'win32' ? 5 : 0,
+    // A verified Windows containment cancellation can return before the
+    // worker releases its workspace handle. Bound the OS retry so a slow
+    // reap does not turn a passing test into EBUSY.
+    maxRetries: process.platform === 'win32' ? 50 : 0,
     retryDelay: 100,
   })));
 }, STDIO_RUNTIME_HOOK_TIMEOUT_MS);
@@ -620,7 +623,7 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
     const started = await firstRuntime.services.capabilities?.execute('shell', {
       operation: 'run',
       executable: process.execPath,
-      arguments: ['-e', 'setTimeout(() => process.exit(0), 10000)'],
+      arguments: ['-e', 'setTimeout(() => process.exit(0), 3000)'],
       cwd: workspaceRoot,
       workspaceId: durableWorkspace.id,
       execution: 'background',
@@ -667,13 +670,19 @@ describe('stdio MCP runtime', { timeout: STDIO_RUNTIME_TEST_TIMEOUT_MS }, () => 
       });
       expect(result).toMatchObject({ ok: true, value: { results: [{ goalId: runGoal.value.goalId, disposition: 'live_worker' }] } });
     } finally {
-      await replacementRuntime.services.capabilities?.execute('shell', {
+      const cancelled = await replacementRuntime.services.capabilities?.execute('shell', {
         operation: 'cancel',
         task_id: taskId,
         workspaceId: durableWorkspace.id,
         userConfirmed: true,
         metadata: ownerMetadata,
       });
+      expect(cancelled).toMatchObject({ ok: true, value: { task_id: taskId } });
+      // Without the installed Windows containment service the cancellation
+      // receipt is termination_unverified; the child is still bounded by the
+      // short timer and the cleanup retry below.
+      expect(['cancelled', 'completed', 'failed', 'timed_out', 'termination_unverified'])
+        .toContain(String((cancelled?.value as Record<string, unknown>).state));
       await replacementRuntime.close();
     }
   });
