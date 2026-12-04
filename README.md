@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Cross-platform local AI-agent runtime and MCP gateway</strong><br />
-  <em>v6.0.0 development: Rust runtime, Tauri desktop and 80 core MCP tools. Published v5.9.7 remains available below; native functional parity is still being verified.</em>
+  <em>v6.0.0: Rust runtime, Tauri desktop and 80 core MCP tools. Community build; native functional parity and installed acceptance are still being verified.</em>
 </p>
 
 <p align="center">

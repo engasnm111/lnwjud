@@ -171,7 +171,7 @@ A few operating-system boundaries still apply:
 
 ### 2. Connect ChatGPT with Remote MCP + OAuth (recommended)
 
-For ChatGPT web users of the published v5.9.7 release, **start here**. Remote MCP via **ngrok + OAuth** became the default Remote MCP transport in v5.5.0. lnwjud keeps the MCP server on loopback, places an OAuth-protected gateway in front of it, and exposes the gateway through ngrok as an HTTPS URL ending in `/mcp`.
+For ChatGPT web users of the published v6.0.0 release, **start here**. Remote MCP via **ngrok + OAuth** became the default Remote MCP transport in v5.5.0. lnwjud keeps the MCP server on loopback, places an OAuth-protected gateway in front of it, and exposes the gateway through ngrok as an HTTPS URL ending in `/mcp`.
 
 1. Open **lnwjud → Settings → Remote MCP & Tunnel**.
 2. Check the ngrok status. If lnwjud shows **READY**, keep the detected installation. If it is not ready, lnwjud shows only the installation path supported by the current host: Windows may use Microsoft Store/WinGet, macOS may use Homebrew when available, and hosts without a verified automatic installer get the official ngrok download link instead. Runtime discovery itself is cross-platform and verifies `ngrok version` before use.
@@ -464,12 +464,12 @@ With Full Bypass OFF, the **AI Destructive Actions** setting is deliberately nar
 
 ## Build the published 5.x reference
 
-The commands in this section apply to a separate checkout of the published v5.9.7 source.
+The commands in this section apply to a separate checkout of the published v6.0.0 source.
 
 ### Clone and install dependencies
 
 ```powershell
-git clone --branch v5.9.7 https://github.com/engasnm111/lnwjud.git
+git clone --branch v6.0.0 https://github.com/engasnm111/lnwjud.git
 Set-Location .\lnwjud
 corepack pnpm@10.15.0 install --frozen-lockfile
 ```

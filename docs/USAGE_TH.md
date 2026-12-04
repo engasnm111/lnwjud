@@ -424,7 +424,7 @@ lnwjud-mcp-stdio.cmd --workspace E:\projects\my-app
 
 ครั้งแรกต้องระบุ `--workspace` (หรือเพิ่มโปรเจกต์ไว้ก่อน) ระบบจะไม่เดา drive เริ่มต้นจาก `C:`/home/current directory
 
-สำหรับรุ่นเผยแพร่ 5.9.7 launcher ใช้ Electron host; สำหรับ source 6.0.0 launcher ใช้ `lnwjud-runtime.exe --mcp-stdio` โดยตรง ทั้งสองแบบไม่ต้องลง Node.js system-wide สำหรับการใช้งาน MCP ที่ติดตั้งแล้ว
+สำหรับรุ่นเผยแพร่ 6.0.0 launcher ใช้ `lnwjud-runtime.exe --mcp-stdio` โดยตรง; รุ่น 5.9.7 เก่าใช้ Electron host ทั้งสองแบบไม่ต้องลง Node.js system-wide สำหรับการใช้งาน MCP ที่ติดตั้งแล้ว
 
 ## 15. Build Rust จาก source
 
