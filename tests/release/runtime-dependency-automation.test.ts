@@ -1,8 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import { planRuntimeDependencyUpdate, isManagedRuntimePr, classifyRuntimePullRequests, MANAGED_RUNTIME_MARKER } from '../../scripts/runtime-dependency-pr.mjs';
 import { planRuntimeDependencyCleanup } from '../../scripts/cleanup-runtime-dependency-branch.mjs';
+import { unownedCheckoutPaths } from '../../scripts/apply-runtime-dependency-pr.mjs';
 
 const sha = 'a'.repeat(40);
+describe('managed runtime dependency checkout guard', () => {
+  it('accepts the pin manifest when porcelain output starts with a worktree status space', () => {
+    expect(unownedCheckoutPaths(' M apps/desktop/src/main/runtime-dependencies.json\0')).toEqual([]);
+  });
+  it('rejects any other dirty path', () => {
+    expect(unownedCheckoutPaths(' M apps/desktop/src/main/runtime-dependencies.json\0?? scripts/extra.mjs\0'))
+      .toEqual(['scripts/extra.mjs']);
+  });
+  it('reports both paths of a rename', () => {
+    expect(unownedCheckoutPaths('R  apps/desktop/src/main/runtime-dependencies.json\0apps/desktop/src/main/old.json\0'))
+      .toEqual(['apps/desktop/src/main/old.json']);
+  });
+});
 describe('managed runtime dependency PR state machine', () => {
   const managed = {
     number: 175, headRefName:'automation/runtime-dependencies', baseRefName:'dev',

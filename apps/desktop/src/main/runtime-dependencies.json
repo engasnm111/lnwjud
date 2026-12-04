@@ -2,89 +2,89 @@
   "schemaVersion": 1,
   "tunnelClient": {
     "repository": "openai/tunnel-client",
-    "version": "0.0.16",
-    "provenanceAsset": "tunnel-client-v0.0.16-provenance.sigstore.json",
+    "version": "0.0.22",
+    "provenanceAsset": "tunnel-client-v0.0.22-provenance.sigstore.json",
     "targets": {
       "win32-x64": {
         "releaseTarget": "windows",
         "releaseArch": "amd64",
         "executable": "tunnel-client.exe",
-        "archiveSha256": "edef7241b0c647fcb30f1a80ff376b6b25c51927960f257a3f01e21b17c2aba6"
+        "archiveSha256": "20dc25781971fdb99e6fe60fcdd154f1f1b49f4159438f5f63bb0e5e685727b1"
       },
       "win32-arm64": {
         "releaseTarget": "windows",
         "releaseArch": "arm64",
         "executable": "tunnel-client.exe",
-        "archiveSha256": "ecd748288b9bd9cc8f5a963855eb143f4788b831475156703d0bafdcd2dcb149"
+        "archiveSha256": "f49618f43b273cb58c8bb383ea739c1cf8b0095589091c08befeed51dd4d1ddf"
       },
       "darwin-x64": {
         "releaseTarget": "darwin",
         "releaseArch": "amd64",
         "executable": "tunnel-client",
-        "archiveSha256": "57b3dd73f2d042c7aeb5664681f7538078359f55538b9e048640f1df71a0c83f"
+        "archiveSha256": "22a3988cf5f6dd51d122a677fadc95b628256ae176be508919685ca134930b02"
       },
       "darwin-arm64": {
         "releaseTarget": "darwin",
         "releaseArch": "arm64",
         "executable": "tunnel-client",
-        "archiveSha256": "a160820d45089b5253d8d671fe2a689bde0f73d78c135d1497a7b33f28a3ac62"
+        "archiveSha256": "85541db39120f94203903ee81dffc941d26b1d26b3106c4c0721f1e1d44f2d6a"
       },
       "linux-x64": {
         "releaseTarget": "linux",
         "releaseArch": "amd64",
         "executable": "tunnel-client",
-        "archiveSha256": "d60cdba019bce451bcc3a15478cc5b9cb11270b049f5b56ea39a80b517f8b117"
+        "archiveSha256": "6705617905a007c3985e97833d809d451777ad6288d64d5fcbc08295db644f60"
       },
       "linux-arm64": {
         "releaseTarget": "linux",
         "releaseArch": "arm64",
         "executable": "tunnel-client",
-        "archiveSha256": "963d0384aaa7c798778479c45673f9051a4039dd891aef8f8978d2a1a628b74f"
+        "archiveSha256": "cc2a577822ff9496ceca7e4e1d414f6e217f4a3bbd3e2e0a10773b5656f21661"
       }
     }
   },
   "ripgrep": {
     "repository": "BurntSushi/ripgrep",
-    "version": "15.2.0",
+    "version": "16.0.0",
     "targets": {
       "win32-x64": {
-        "archive": "ripgrep-15.2.0-x86_64-pc-windows-msvc.zip",
-        "sha256": "71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5",
+        "archive": "ripgrep-16.0.0-x86_64-pc-windows-msvc.zip",
+        "sha256": "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931",
         "executable": "rg.exe",
         "kind": "zip",
         "targetTriple": "x86_64-pc-windows-msvc"
       },
       "win32-arm64": {
-        "archive": "ripgrep-15.2.0-aarch64-pc-windows-msvc.zip",
-        "sha256": "e4abca10c3a64ebea742667dd7009449d49403db5460dd6873e389fa2945360f",
+        "archive": "ripgrep-16.0.0-aarch64-pc-windows-msvc.zip",
+        "sha256": "3302ede09745d33ca2b287bf3c6434c54cb35c3b408a7d3a265939961add5a1a",
         "executable": "rg.exe",
         "kind": "zip",
         "targetTriple": "aarch64-pc-windows-msvc"
       },
       "darwin-x64": {
-        "archive": "ripgrep-15.2.0-x86_64-apple-darwin.tar.gz",
-        "sha256": "af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1",
+        "archive": "ripgrep-16.0.0-x86_64-apple-darwin.tar.gz",
+        "sha256": "aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa",
         "executable": "rg",
         "kind": "tar.gz",
         "targetTriple": "x86_64-apple-darwin"
       },
       "darwin-arm64": {
-        "archive": "ripgrep-15.2.0-aarch64-apple-darwin.tar.gz",
-        "sha256": "3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4",
+        "archive": "ripgrep-16.0.0-aarch64-apple-darwin.tar.gz",
+        "sha256": "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1",
         "executable": "rg",
         "kind": "tar.gz",
         "targetTriple": "aarch64-apple-darwin"
       },
       "linux-x64": {
-        "archive": "ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz",
-        "sha256": "33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c",
+        "archive": "ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+        "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
         "executable": "rg",
         "kind": "tar.gz",
         "targetTriple": "x86_64-unknown-linux-musl"
       },
       "linux-arm64": {
-        "archive": "ripgrep-15.2.0-aarch64-unknown-linux-musl.tar.gz",
-        "sha256": "800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915",
+        "archive": "ripgrep-16.0.0-aarch64-unknown-linux-musl.tar.gz",
+        "sha256": "374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110",
         "executable": "rg",
         "kind": "tar.gz",
         "targetTriple": "aarch64-unknown-linux-musl"
