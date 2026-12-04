@@ -40,8 +40,9 @@ function ensureAutomatedCheckout() {
   const active=runCommand('git',['branch','--show-current']).stdout;
   if(active!=='dev')throw new Error('Managed updater must start on dev');
   const dirty=runCommand('git',['status','--porcelain','--untracked-files=all']).stdout.split('\n').filter(Boolean);
-  if(dirty.some((entry)=>entry.slice(3).replaceAll('\\','/')!==PIN_FILE)) {
-    throw new Error('Updater checkout contains unowned changes');
+  const unowned=dirty.filter((entry)=>entry.slice(3).replaceAll('\\','/')!==PIN_FILE);
+  if(unowned.length>0) {
+    throw new Error('Updater checkout contains unowned changes: '+unowned.join(', '));
   }
 }
 function verifyBotOnlyBranch() {
