@@ -42,7 +42,10 @@ function ensureAutomatedCheckout() {
   const dirty=runCommand('git',['status','--porcelain','--untracked-files=all']).stdout.split('\n').filter(Boolean);
   const unowned=dirty.filter((entry)=>entry.slice(3).replaceAll('\\','/')!==PIN_FILE);
   if(unowned.length>0) {
-    throw new Error('Updater checkout contains unowned changes: '+JSON.stringify({ pin: PIN_FILE, entries: unowned }));
+    throw new Error('Updater checkout contains unowned changes: '+JSON.stringify({
+      pin: PIN_FILE, pinCodes: [...PIN_FILE].map((character) => character.codePointAt(0)),
+      entries: unowned, entryCodes: unowned.map((entry) => [...entry].map((character) => character.codePointAt(0))),
+    }));
   }
 }
 function verifyBotOnlyBranch() {
