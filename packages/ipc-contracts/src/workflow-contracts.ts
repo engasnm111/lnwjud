@@ -20,8 +20,8 @@ export interface WorkflowDraft {
 }
 export interface WorkflowStartRequest { readonly draft: WorkflowDraft; readonly idempotencyKey: string }
 export interface WorkflowStartResult {
-  readonly goalId: string; readonly reused: boolean; readonly workerState: 'attached' | 'awaiting_worker';
-  readonly scheduledContinuation: 'off'; readonly goalLease?: { readonly goalId: string; readonly leaseToken: string; readonly leaseGeneration: number };
+  readonly goalId: string; readonly reused: boolean;
+  readonly scheduledContinuation: 'off';
 }
 export interface CallTimingObservation {
   readonly correlationKey: string; readonly toolName: string; readonly workspaceId: string | null;

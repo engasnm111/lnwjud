@@ -37,6 +37,16 @@ jobs:
             echo "Release tag must match package.json version. Expected $expected_tag but got ${GITHUB_REF_NAME}" >&2
             exit 1
           fi
+          major="$(node -p "require('./package.json').version.split('.')[0]")"
+          if [[ ! "$major" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid release major version" >&2
+            exit 1
+          fi
+          if (( major >= 6 )); then
+            echo "LNWJUD_NATIVE_RELEASE=true" >> "$GITHUB_ENV"
+          else
+            echo "LNWJUD_NATIVE_RELEASE=false" >> "$GITHUB_ENV"
+          fi
 
       - name: Verify release scope and operator-confirmed updater gate
         run: node scripts/verify-manual-release-scope.mjs
@@ -110,13 +120,27 @@ jobs:
             sleep 20
           done
 
-          declare -a targets=(
-            "win32-x64|windows-release-$sha"
-            "darwin-arm64|native-darwin-arm64-$sha"
-            "darwin-x64|native-darwin-x64-$sha"
-            "linux-x64|native-linux-x64-$sha"
-            "linux-arm64|native-linux-arm64-$sha"
-          )
+          # v6+ may never consume Electron or QA candidate bundles.
+          if [[ "$LNWJUD_NATIVE_RELEASE" == true ]]; then
+            declare -a targets=(
+              "win32-x64|native-production-win32-x64-$sha"
+              "darwin-arm64|native-production-darwin-arm64-$sha"
+              "darwin-x64|native-production-darwin-x64-$sha"
+              "linux-x64|native-production-linux-x64-$sha"
+              "linux-arm64|native-production-linux-arm64-$sha"
+            )
+          elif [[ "$LNWJUD_NATIVE_RELEASE" == false ]]; then
+            declare -a targets=(
+              "win32-x64|windows-release-$sha"
+              "darwin-arm64|native-darwin-arm64-$sha"
+              "darwin-x64|native-darwin-x64-$sha"
+              "linux-x64|native-linux-x64-$sha"
+              "linux-arm64|native-linux-arm64-$sha"
+            )
+          else
+            echo "Release package family is unverified" >&2
+            exit 1
+          fi
           for target in "${targets[@]}"; do
             key="${target%%|*}"
             artifact_name="${target#*|}"
@@ -131,10 +155,12 @@ jobs:
           echo "Using successful CI run $run_id attempt $run_attempt for exact commit $sha"
 
       - name: Prepare source-bound Windows bridge verification metadata
+        if: env.LNWJUD_NATIVE_RELEASE == 'false'
         # Recreate only deterministic verification inputs, never rebuild packages.
         run: node apps/desktop/scripts/write-capability-integrity.mjs
 
       - name: Verify each downloaded release evidence bundle
+        if: env.LNWJUD_NATIVE_RELEASE == 'false'
         shell: bash
         env:
           LNWJUD_RELEASE_ARTIFACT_ONLY: '1'
@@ -168,12 +194,32 @@ jobs:
           done
 
       - name: Aggregate target-native artifacts and update feeds
+        if: env.LNWJUD_NATIVE_RELEASE == 'false'
         shell: bash
         env:
           LNWJUD_RELEASE_STAGING_DIRECTORY: ${{ github.workspace }}/release-staging
           LNWJUD_RELEASE_ASSETS_DIRECTORY: ${{ github.workspace }}/release-assets
           LNWJUD_RELEASE_COMMIT: ${{ github.sha }}
         run: node scripts/collect-release-assets.mjs
+
+      - name: Setup pnpm for native receipt validation
+        if: env.LNWJUD_NATIVE_RELEASE == 'true'
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.15.0
+          run_install: false
+
+      - name: Install native collector verification dependencies
+        if: env.LNWJUD_NATIVE_RELEASE == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Aggregate exact native production packages and receipts
+        if: env.LNWJUD_NATIVE_RELEASE == 'true'
+        env:
+          LNWJUD_RELEASE_STAGING_DIRECTORY: ${{ github.workspace }}/release-staging
+          LNWJUD_RELEASE_ASSETS_DIRECTORY: ${{ github.workspace }}/release-assets
+          LNWJUD_RELEASE_COMMIT: ${{ github.sha }}
+        run: node scripts/collect-native-release-assets.mjs
 
       - name: Publish verified cross-platform release assets
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
@@ -186,3 +232,19 @@ jobs:
           body_path: release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify published native release and updater feed
+        if: env.LNWJUD_NATIVE_RELEASE == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LNWJUD_RELEASE_ASSETS_DIRECTORY: ${{ github.workspace }}/release-assets
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if node scripts/collect-native-release-assets.mjs --verify-published; then
+              exit 0
+            fi
+            if [[ "$attempt" != 6 ]]; then sleep 5; fi
+          done
+          exit 1

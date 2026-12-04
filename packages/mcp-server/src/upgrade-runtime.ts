@@ -237,7 +237,6 @@ const ENGINEERING_PRIMITIVE_SCHEMAS: Readonly<Record<string, Record<string, unkn
       goalKey: { type: 'string', description: 'Durable goal key' },
       objective: { type: 'string', description: 'User objective or coding change description' },
       scopedPath: { type: 'string', description: 'Optional relative path to scope task' },
-      leaseSeconds: { type: 'integer', minimum: 30, maximum: 600, description: 'Lease duration in seconds' },
     },
     required: ['workspaceId', 'goalKey', 'objective'],
     additionalProperties: false,
@@ -1273,7 +1272,7 @@ export class UpgradeRuntimeService {
   }
 
   private listToolSchemas(): readonly Record<string, unknown>[] {
-    const baseline = UPGRADE_TOOL_CATALOG.map((entry) => ({
+    const baseline = UPGRADE_TOOL_CATALOG.filter((entry) => !entry.name.startsWith('ecc_') || this.isToolExposed(entry.name)).map((entry) => ({
       id: entry.name, version: '1.0.0', permissions: [entry.permission], streamable: entry.streamable === true,
       parallelSafe: entry.parallelSafe === true,
       source: 'built_in',

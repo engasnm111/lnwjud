@@ -17,6 +17,7 @@ interface ControlCenterPageProps {
   readonly mcpBusy: boolean;
   readonly tunnelBusy: boolean;
   readonly tunnelStartPending?: boolean;
+  readonly tunnelClientUpdating?: boolean;
   readonly tunnelStopPending?: boolean;
   readonly onRefresh: () => Promise<void>;
   readonly onStopMcp: () => Promise<void>;
@@ -46,6 +47,7 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
   const tunnelCredentialAvailable = tunnelRuntimeCredentialAvailable(dashboard.tunnel);
   const tunnelPresentation = tunnelAuthPresentation(dashboard.tunnel);
   const tunnelAvailability = tunnelControlAvailability(dashboard.tunnel, {
+    clientUpdating: props.tunnelClientUpdating === true,
     startPending: props.tunnelStartPending === true,
     stopPending: props.tunnelStopPending === true,
   });
@@ -190,7 +192,12 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
             {copyStatus === null ? null : <span data-testid="mcp-copy-status" role="status">{copyStatus}</span>}
           </div>
           <p className="hint">{t('mcp.stdioCommand')}</p>
-          <code className="endpoint">{dashboard.connectionModes.stdioCommand}</code>
+          <code className="endpoint">{dashboard.connectionModes.stdioCommand || t('connection.stdioSelectProject')}</code>
+          <div className="inline-actions">
+            <ActionButton type="button" disabled={!dashboard.connectionModes.stdioCommand} onClick={() => { void copyText(dashboard.connectionModes.stdioCommand); }}>
+              {t('mcp.copy')}
+            </ActionButton>
+          </div>
         </section>
 
         <section className="panel chatgpt-connection-panel" aria-label={t('home.chatgptConnection')}>
@@ -231,6 +238,7 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
             </summary>
             <div className="connection-method-panel chatgpt-tunnel-panel">
               <p data-testid="tunnel-status">{tunnelLabel}</p>
+              {props.tunnelClientUpdating === true ? <p className="hint" role="status">{t('settingsPage.tunnelClientUpdating')}</p> : null}
               {tunnelPresentation.isOAuth && dashboard.tunnel.auth?.accountLabel ? <p className="hint">{t('home.oauthAccount')}: {dashboard.tunnel.auth.accountLabel}</p> : null}
               {tunnelMessage ? <p className={tunnelMessageIsError ? 'hint error-text' : 'hint'} role={tunnelMessageIsError ? 'alert' : undefined}>{tunnelMessage}</p> : null}
               {!tunnelCredentialAvailable ? <p className="hint">{t(tunnelPresentation.needCredentialKey)}</p> : null}

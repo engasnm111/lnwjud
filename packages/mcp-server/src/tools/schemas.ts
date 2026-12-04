@@ -33,12 +33,12 @@ export const engineeringStartTaskSchema = z.object({
   goalKey: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/),
   objective: z.string().trim().min(1).max(4096),
   scopedPath: pathSchema.optional(),
-  leaseSeconds: z.number().int().min(30).max(600).optional(),
 }).strict();
 export const engineeringGetStatusSchema = z.object({
   goalId: z.string().trim().min(1).max(128),
 }).strict();
-export const readFileSchema = z.object({ workspaceId: optionalWorkspaceIdSchema, path: pathSchema, ...lineRangeSchema.shape }).strict().refine((value) => value.startLine === undefined || value.endLine === undefined || value.startLine <= value.endLine, 'Line range is invalid');
+const readFileEntrySchema = lineRangeSchema.safeExtend({ path: pathSchema }).strict();
+export const readFileSchema = readFileEntrySchema.safeExtend({ workspaceId: optionalWorkspaceIdSchema });
 export const readFilePageSchema = z.object({
   workspaceId: optionalWorkspaceIdSchema,
   path: pathSchema,
@@ -50,7 +50,7 @@ export const readFilePageContinueSchema = z.object({
   continuationToken: z.string().trim().min(1).max(128),
   pageSize: z.number().int().min(1).max(5_000).optional(),
 }).strict();
-export const readFilesSchema = z.object({ workspaceId: optionalWorkspaceIdSchema, files: z.array(readFileSchema.omit({ workspaceId: true })).min(1).max(20) }).strict();
+export const readFilesSchema = z.object({ workspaceId: optionalWorkspaceIdSchema, files: z.array(readFileEntrySchema).min(1).max(20) }).strict();
 export const searchFilesSchema = z.object({ workspaceId: optionalWorkspaceIdSchema, path: pathSchema.optional(), glob: z.string().max(1024).optional(), maxResults: z.number().int().min(1).max(MAX_SEARCH_RESULTS).optional(), includeIgnored: z.boolean().default(false) }).strict();
 export const searchTextSchema = searchFilesSchema.extend({ query: z.string().min(1).max(32_768), regex: z.boolean().default(false) }).strict();
 export const gitCloneSafeSchema = z.object({
@@ -152,7 +152,6 @@ export const codexStopSchema = codexTaskHandleSchema.extend({ userConfirmed: z.b
 export const codexTaskLogsSchema = codexTaskHandleSchema.extend({ tailLines: z.number().int().min(1).max(10_000).optional(), sinceSequence: z.number().int().min(0).optional() }).strict();
 
 const automationIdentifierSchema = z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9._:-]+$/);
-const automationLeaseTokenSchema = z.string().min(1).max(256);
 const automationVerificationSchema = z.discriminatedUnion('kind', [
   z.object({
     id: automationIdentifierSchema,
@@ -197,7 +196,6 @@ export const automationPlanSchema = z.object({
 export const automationCreateSchema = z.object({
   workspaceId: workspaceIdSchema,
   goalId: automationIdentifierSchema,
-  leaseToken: automationLeaseTokenSchema,
   plan: automationPlanSchema,
 }).strict();
 export const automationStatusSchema = z.object({
@@ -212,7 +210,6 @@ const automationMutationShape = {
   workspaceId: workspaceIdSchema,
   goalId: automationIdentifierSchema,
   runId: automationIdentifierSchema,
-  leaseToken: automationLeaseTokenSchema,
   expectedRevision: z.number().int().nonnegative(),
   userConfirmed: z.boolean().optional(),
 } as const;
@@ -286,7 +283,7 @@ export const searchAllSchema = z.object({
 }).strict();
 export const readManyFilesSchema = z.object({
   workspaceId: optionalWorkspaceIdSchema,
-  files: z.array(readFileSchema.omit({ workspaceId: true })).min(1).max(500),
+  files: z.array(readFileEntrySchema).min(1).max(500),
 }).strict();
 export const workspaceIndexSchema = z.object({
   workspaceId: workspaceIdSchema,

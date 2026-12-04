@@ -50,7 +50,9 @@ internal static class Program
 #if !NATIVE_CONTAINMENT_TESTS
             if (args.Length == 1 && args[0] == "service") { WindowsContainmentService.Run(); return 0; }
             if (args.Length == 1 && args[0] == "service-install") { WindowsContainmentServiceInstaller.Install(); return 0; }
+            if (args.Length == 1 && args[0] == "service-install-v6") { WindowsContainmentServiceInstaller.Install(allowOwnedPredecessor: true); return 0; }
             if (args.Length == 1 && args[0] == "service-uninstall") { WindowsContainmentServiceInstaller.Uninstall(); return 0; }
+            if (args.Length == 1 && args[0] == "service-uninstall-v6") { WindowsContainmentServiceInstaller.Uninstall(requireOwnedIdleService: true); return 0; }
 #endif
 #if NATIVE_CONTAINMENT_TESTS
             if (args.Length != 1 || args[0] != "run-v2") throw new IOException("HELPER_COMMAND_INVALID");
@@ -83,9 +85,9 @@ internal static class Program
                 try { Console.WriteLine(rpcFailure); }
                 catch { }
             }
-            if (args.Length == 1 && (args[0] == "service-install" || args[0] == "service-uninstall"))
+            if (args.Length == 1 && ServiceSetupFailureReason(args[0], failure) is { } setupReason)
             {
-                try { Console.WriteLine(ServiceFailureReason(failure, args[0] == "service-install")); }
+                try { Console.WriteLine(setupReason); }
                 catch { /* Preserve the nonzero failure when stdout is unavailable. */ }
             }
             Console.Error.WriteLine("NATIVE_CONTAINMENT_UNRESOLVED");
@@ -97,6 +99,13 @@ internal static class Program
     {
         ServiceEndpointPackageMismatchException => "{\"protocol\":3,\"ok\":false,\"error\":\"SERVICE_ENDPOINT_PACKAGE_MISMATCH\"}",
         ServiceEndpointNotInstalledException => "{\"protocol\":3,\"ok\":false,\"error\":\"SERVICE_ENDPOINT_NOT_INSTALLED\"}",
+        _ => null,
+    };
+
+    internal static string? ServiceSetupFailureReason(string command, Exception failure) => command switch
+    {
+        "service-install" or "service-install-v6" => ServiceFailureReason(failure, true),
+        "service-uninstall" or "service-uninstall-v6" => ServiceFailureReason(failure, false),
         _ => null,
     };
 

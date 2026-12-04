@@ -57,16 +57,16 @@ describe('automationTools', () => {
 
   it('rejects unsupported providers, empty verification and unbounded extra fields at the schema boundary', () => {
     const create = findTool(automationTools(context()), 'automation_create');
-    expect(create.parse({ workspaceId: 'workspace-1', goalId: 'goal-1', leaseToken: 'lease-1', plan: validPlan })).toMatchObject({ ok: true });
+    expect(create.parse({ workspaceId: 'workspace-1', goalId: 'goal-1', plan: validPlan })).toMatchObject({ ok: true });
     expect(create.parse({
-      workspaceId: 'workspace-1', goalId: 'goal-1', leaseToken: 'lease-1',
+      workspaceId: 'workspace-1', goalId: 'goal-1',
       plan: { milestones: [{ ...validPlan.milestones[0], provider: 'process' }] },
     })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     expect(create.parse({
-      workspaceId: 'workspace-1', goalId: 'goal-1', leaseToken: 'lease-1',
+      workspaceId: 'workspace-1', goalId: 'goal-1',
       plan: { milestones: [{ ...validPlan.milestones[0], verification: [] }] },
     })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
-    expect(create.parse({ workspaceId: 'workspace-1', goalId: 'goal-1', leaseToken: 'lease-1', plan: validPlan, surprise: true }))
+    expect(create.parse({ workspaceId: 'workspace-1', goalId: 'goal-1', plan: validPlan, surprise: true }))
       .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
   });
 
@@ -83,26 +83,26 @@ describe('automationTools', () => {
     const tools = automationTools(context(services));
     const signal = new AbortController().signal;
 
-    await findTool(tools, 'automation_create').execute({ workspaceId: 'workspace-1', goalId: 'goal-1', leaseToken: 'lease-1', plan: validPlan }, signal);
+    await findTool(tools, 'automation_create').execute({ workspaceId: 'workspace-1', goalId: 'goal-1', plan: validPlan }, signal);
     await findTool(tools, 'automation_status').execute({ workspaceId: 'workspace-1', runId: 'run-1' }, signal);
     await findTool(tools, 'automation_events').execute({ workspaceId: 'workspace-1', runId: 'run-1', afterSequence: 2, limit: 25 }, signal);
-    await findTool(tools, 'automation_run').execute({ workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', leaseToken: 'lease-1', expectedRevision: 4, userConfirmed: true }, signal);
+    await findTool(tools, 'automation_run').execute({ workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', expectedRevision: 4, userConfirmed: true }, signal);
     for (const action of ['pause', 'resume', 'cancel'] as const) {
       await findTool(tools, 'automation_control').execute({
-        workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', leaseToken: 'lease-1', expectedRevision: 5,
+        workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', expectedRevision: 5,
         action, summary: action === 'cancel' ? 'Cancelled by owner.' : undefined, userConfirmed: true,
       }, signal);
     }
-    await findTool(tools, 'automation_finalize').execute({ workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', leaseToken: 'lease-1', expectedRevision: 6, userConfirmed: true }, signal);
+    await findTool(tools, 'automation_finalize').execute({ workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', expectedRevision: 6, userConfirmed: true }, signal);
 
-    expect(createRun).toHaveBeenCalledWith(actor, { workspaceId: 'workspace-1', goalId: 'goal-1', leaseToken: 'lease-1', plan: validPlan });
+    expect(createRun).toHaveBeenCalledWith(actor, { workspaceId: 'workspace-1', goalId: 'goal-1', plan: validPlan });
     expect(status).toHaveBeenCalledWith(actor, { workspaceId: 'workspace-1', runId: 'run-1' });
     expect(events).toHaveBeenCalledWith(actor, { workspaceId: 'workspace-1', runId: 'run-1', afterSequence: 2, limit: 25 });
-    expect(advance).toHaveBeenCalledWith(actor, { workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', leaseToken: 'lease-1', expectedRevision: 4, userConfirmed: true });
+    expect(advance).toHaveBeenCalledWith(actor, { workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', expectedRevision: 4, userConfirmed: true });
     expect(pause).toHaveBeenCalledTimes(1);
     expect(resume).toHaveBeenCalledTimes(1);
     expect(cancel).toHaveBeenCalledWith(actor, expect.objectContaining({ summary: 'Cancelled by owner.' }));
-    expect(finalize).toHaveBeenCalledWith(actor, { workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', leaseToken: 'lease-1', expectedRevision: 6, userConfirmed: true });
+    expect(finalize).toHaveBeenCalledWith(actor, { workspaceId: 'workspace-1', goalId: 'goal-1', runId: 'run-1', expectedRevision: 6, userConfirmed: true });
   });
 
   it('fails closed when the automation runtime is not wired', async () => {

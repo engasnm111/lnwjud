@@ -79,7 +79,6 @@ describe('Desktop Engineering Harness settings and status', () => {
           }],
           reviewFindings: [],
         },
-        leaseSeconds: 600,
       });
       expect(started).toMatchObject({ ok: true });
 

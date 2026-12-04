@@ -93,7 +93,7 @@ export function resolveEngineeringPolicy(input: ResolveEngineeringPolicyInput): 
       ? `Project profile strengthens the Engineering preset to ${project.profile}.`
       : `Project profile ${project.profile} does not lower the user-selected ${baseProfile} preset.`);
   }
-  reasons.push('Host permissions, Active Project scope, recovery, and rolling goalLease fences remain authoritative.');
+  reasons.push('Host permissions, Active Project scope, and recovery remain authoritative.');
 
   const policyDigest = digestPolicy({
     workspaceId: input.workspaceId,

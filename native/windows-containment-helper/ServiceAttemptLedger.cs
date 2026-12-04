@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using System.Text.Json;
 
 namespace Lnwjud.Containment;
 
@@ -86,7 +87,7 @@ internal sealed class ServiceAttemptLedger
     private readonly object gate = new();
     private readonly Dictionary<string, Entry> attempts = new(StringComparer.Ordinal);
     private readonly ServiceAttemptLedgerPersistence? persistence;
-    private bool unavailable;
+    private string? unavailable;
 #if NATIVE_CONTAINMENT_TESTS
     internal Action? AfterImportHoldClearedForTest { get; set; }
 #endif
@@ -113,17 +114,7 @@ internal sealed class ServiceAttemptLedger
         foreach (var stored in persistence.Load())
         {
             ValidateStored(stored);
-            var registered = stored.Reason == RegistrationReason;
-            var entry = new Entry(stored.Request)
-            {
-                Phase = registered ? ServiceAttemptPhase.Registered : stored.Phase,
-                TargetPid = stored.TargetPid,
-                Outcome = stored.Outcome,
-                ExitCode = stored.ExitCode,
-                ActiveProcesses = stored.ActiveProcesses,
-                Reason = registered ? null : stored.Reason,
-                ReservationHeld = !registered && stored.ReservationHeld,
-            };
+            var entry = RestoreEntry(stored);
             if (entry.Phase is ServiceAttemptPhase.DispatchCommitted or ServiceAttemptPhase.Running)
             {
                 entry.Phase = ServiceAttemptPhase.TerminationUnknown;
@@ -137,7 +128,8 @@ internal sealed class ServiceAttemptLedger
                 entry.ReservationHeld = false;
                 recovered = true;
             }
-            if (!attempts.TryAdd(entry.Request.Identity.AttemptId, entry))
+            if (persistence.ContainsArchivedAttempt(entry.Request.Identity.AttemptId)
+                || !attempts.TryAdd(entry.Request.Identity.AttemptId, entry))
                 throw new IOException("ATTEMPT_STORE_CORRUPT");
             if (entry.ReservationHeld && HasConflict(entry.Request, entry.Request.Identity.AttemptId))
                 throw new IOException("ATTEMPT_STORE_CORRUPT");
@@ -154,7 +146,7 @@ internal sealed class ServiceAttemptLedger
         {
             EnsureAvailable();
             if (persistence is null) throw new IOException("ATTEMPT_STORE_UNAVAILABLE");
-            if (attempts.ContainsKey(identity.AttemptId)) return Observe(Require(identity, callerSid));
+            if (FindAttempt(identity.AttemptId) is { } previous) return Observe(RequireOwner(previous, identity, callerSid));
             // A registration cannot dispatch and does not reserve the native writer slot.
             // A crash before the application marker is published leaves no slot to reclaim.
             var entry = new Entry(request) { Phase = ServiceAttemptPhase.Registered, ReservationHeld = false };
@@ -170,7 +162,7 @@ internal sealed class ServiceAttemptLedger
         lock (gate)
         {
             EnsureAvailable();
-            if (attempts.TryGetValue(request.Identity.AttemptId, out var existing))
+            if (FindAttempt(request.Identity.AttemptId) is { } existing)
             {
                 if (existing.Request.OperationDigest == RegistrationDigest && UsesManagedWriterRegistration(existing.Request.Identity)
                     && existing.Phase is ServiceAttemptPhase.Registered or ServiceAttemptPhase.LaunchNotStarted)
@@ -272,7 +264,7 @@ internal sealed class ServiceAttemptLedger
         {
             EnsureAvailable();
             var identity = request.Identity;
-            if (attempts.TryGetValue(identity.AttemptId, out var existing))
+            if (FindAttempt(identity.AttemptId) is { } existing)
             {
                 if (existing.Request.Identity != identity
                     || !String.Equals(existing.Request.AuthenticatedCallerSid, request.AuthenticatedCallerSid, StringComparison.Ordinal)
@@ -529,9 +521,13 @@ internal sealed class ServiceAttemptLedger
         lock (gate)
         {
             _ = RequireMcpConnection(connection, callerSid);
-            return attempts.Values.Where(entry => entry.Request.Identity.TaskId == connection.TaskId
-                && entry.Request.Identity.AttemptId != connection.AttemptId)
-                .Select(entry => Observe(RequireMcpChild(connection, entry.Request.Identity, callerSid))).ToArray();
+            var current = attempts.Values.Where(entry => entry.Request.Identity.TaskId == connection.TaskId
+                && entry.Request.Identity.AttemptId != connection.AttemptId);
+            var archived = (persistence?.ArchivedMcpAttempts(connection.TaskId) ?? [])
+                .Where(id => id != connection.AttemptId)
+                .Select(id => FindAttempt(id) ?? throw new IOException("ATTEMPT_STORE_CORRUPT"));
+            return current.Concat(archived)
+                .Select(entry => Observe(VerifyMcpChild(connection, entry, callerSid))).ToArray();
         }
     }
 
@@ -567,7 +563,13 @@ internal sealed class ServiceAttemptLedger
     private Entry RequireMcpChild(ServiceAttemptIdentity connection, ServiceAttemptIdentity child, string callerSid)
     {
         _ = RequireMcpConnection(connection, callerSid);
-        var entry = Require(child, callerSid);
+        return VerifyMcpChild(connection, Require(child, callerSid), callerSid);
+    }
+
+    private static Entry VerifyMcpChild(ServiceAttemptIdentity connection, Entry entry, string callerSid)
+    {
+        var child = entry.Request.Identity;
+        RequireOwner(entry, child, callerSid);
         if (!entry.Request.RegistryOnly || child.TaskId != connection.TaskId || child.Generation < 2 || child.AttemptId == connection.AttemptId
             || child.OwnerClientId != connection.OwnerClientId || child.OwnerSessionId != connection.OwnerSessionId
             || child.WorkspaceId != connection.WorkspaceId || child.RequestDigest != connection.RequestDigest)
@@ -578,8 +580,12 @@ internal sealed class ServiceAttemptLedger
     private Entry Require(ServiceAttemptIdentity identity, string callerSid)
     {
         EnsureAvailable();
-        if (!attempts.TryGetValue(identity.AttemptId, out var entry)
-            || entry.Request.Identity != identity
+        return RequireOwner(FindAttempt(identity.AttemptId), identity, callerSid);
+    }
+
+    private static Entry RequireOwner(Entry? entry, ServiceAttemptIdentity identity, string callerSid)
+    {
+        if (entry is null || entry.Request.Identity != identity
             || !String.Equals(entry.Request.AuthenticatedCallerSid, callerSid, StringComparison.Ordinal))
             throw new UnauthorizedAccessException("ATTEMPT_OWNER_MISMATCH");
         return entry;
@@ -588,8 +594,8 @@ internal sealed class ServiceAttemptLedger
     private Entry RequireOriginalAttempt(ServiceAttemptIdentity identity, string callerSid)
     {
         EnsureAvailable();
-        if (!attempts.ContainsKey(identity.AttemptId)) throw new IOException(NativeEvidenceMissing);
-        var entry = Require(identity, callerSid);
+        var previous = FindAttempt(identity.AttemptId) ?? throw new IOException(NativeEvidenceMissing);
+        var entry = RequireOwner(previous, identity, callerSid);
         // A legacy reboot-only result used the marker digest instead of the
         // digest of an original process operation. Preserve it as audit evidence.
         if (entry.Phase == ServiceAttemptPhase.TerminalVerified && entry.Outcome == ServiceProcessOutcome.Interrupted
@@ -602,6 +608,35 @@ internal sealed class ServiceAttemptLedger
         entry.Request.Identity, entry.Phase, entry.TargetPid, entry.Outcome,
         entry.ExitCode, entry.ActiveProcesses, entry.Reason, entry.ReservationHeld,
         entry.Request.CancellationRequested, entry.Request.PublicationCommitted);
+
+    private Entry? FindAttempt(string id)
+    {
+        if (attempts.TryGetValue(id, out var entry)) return entry;
+        try
+        {
+            return persistence?.ReadArchivedAttempt(id) is { } archived ? RestoreEntry(archived) : null;
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            unavailable = "ATTEMPT_STORE_CORRUPT";
+            throw new IOException(unavailable, exception);
+        }
+    }
+
+    private static Entry RestoreEntry(PersistedServiceAttempt stored)
+    {
+        var registered = stored.Reason == RegistrationReason;
+        return new Entry(stored.Request)
+        {
+            Phase = registered ? ServiceAttemptPhase.Registered : stored.Phase,
+            TargetPid = stored.TargetPid,
+            Outcome = stored.Outcome,
+            ExitCode = stored.ExitCode,
+            ActiveProcesses = stored.ActiveProcesses,
+            Reason = registered ? null : stored.Reason,
+            ReservationHeld = !registered && stored.ReservationHeld,
+        };
+    }
 
     private static bool SameRequest(ServiceAttemptRequest left, ServiceAttemptRequest right) =>
         left.Identity == right.Identity
@@ -647,21 +682,29 @@ internal sealed class ServiceAttemptLedger
                     entry.Phase == ServiceAttemptPhase.Registered ? RegistrationReason : entry.Reason,
                     entry.ReservationHeld || entry.Phase == ServiceAttemptPhase.Registered))
                 .ToArray();
-            persistence.Save(snapshot);
+            foreach (var id in persistence.Save(snapshot)) attempts.Remove(id);
+        }
+        catch (ServiceAttemptStoreCapacityException exception)
+        {
+            unavailable = exception.Message;
+            throw;
         }
         catch (Exception exception)
         {
-            unavailable = true;
-            throw new IOException("ATTEMPT_STORE_UNAVAILABLE", exception);
+            unavailable = "ATTEMPT_STORE_UNAVAILABLE";
+            throw new IOException(unavailable, exception);
         }
     }
 
     private void EnsureAvailable()
     {
-        if (unavailable) throw new IOException("ATTEMPT_STORE_UNAVAILABLE");
+        if (unavailable is not null) throw new IOException(unavailable);
     }
 
-    private static void ValidateStored(PersistedServiceAttempt stored)
+    internal static bool IsServiceRestartSafe(PersistedServiceAttempt attempt) => !attempt.Request.HoldForImport
+        && (attempt.Reason == RegistrationReason || attempt.Phase is ServiceAttemptPhase.LaunchNotStarted or ServiceAttemptPhase.TerminalVerified);
+
+    internal static void ValidateStored(PersistedServiceAttempt stored)
     {
         if (stored is null) throw new IOException("ATTEMPT_STORE_CORRUPT");
         try { Validate(stored.Request); }

@@ -1,0 +1,545 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $RuntimeExe,
+    [string] $ContainmentDirectory,
+    [Parameter(Mandatory, ParameterSetName='Preview')][string] $DesktopExe,
+    [Parameter(Mandatory, ParameterSetName='Desktop')][string] $DesktopDirectory,
+    [switch] $ExerciseDesktop,
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string] $LegacyVersion = '5.9.7',
+    [switch] $FlatLegacy,
+    [switch] $CleanInstall,
+    [switch] $ExerciseRunningGuard,
+    [switch] $ExerciseLegacyUpdater
+)
+
+$ErrorActionPreference = 'Stop'
+if ($ExerciseLegacyUpdater -and (-not $DesktopDirectory -or -not $ExerciseDesktop -or $CleanInstall)) {
+    throw 'The legacy updater fixture requires a native Desktop upgrade and renderer observation.'
+}
+$repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$runtime = (Resolve-Path -LiteralPath $RuntimeExe).Path
+$desktopArguments = if ($DesktopDirectory) { @{ DesktopDirectory = $DesktopDirectory } } else { @{ DesktopExe = $DesktopExe } }
+$desktopEntry = if ($DesktopDirectory) { 'desktop/lnwjud.exe' } else { 'lnwjud-native.exe' }
+$id = [guid]::NewGuid().ToString('N')
+$fixtureId = "lnwjud-native-fixture-$id"
+$evidence = Join-Path $repository "apps/desktop/dist/native-build/setup-upgrade-$id"
+$install = Join-Path $evidence 'existing install'
+$programs = Join-Path $install 'Fixture Programs'
+$desktopFolder = Join-Path $install 'Fixture Desktop'
+$legacyProfile = Join-Path $evidence 'legacy profile'
+$nativeRoot = Join-Path $evidence 'native profile'
+$project = Join-Path $evidence 'legacy workspace'
+$output = Join-Path $evidence 'package'
+$environmentKey = 'LNWJUD_SETUP_TEST_ROOT'
+New-Item -ItemType Directory -Path $install,$programs,$desktopFolder,$legacyProfile,$project,$output -Force | Out-Null
+
+$registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
+$uninstallKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$fixtureId"
+$locationKey = "SOFTWARE\$fixtureId"
+$legacyLauncher = Join-Path $install 'lnwjud.exe'
+$stdioLauncher = Join-Path $install 'lnwjud-mcp-stdio.cmd'
+$sourceDb = Join-Path $legacyProfile 'lnwjud.sqlite'
+$legacyUninstall = '"' + (Join-Path $install 'uninstall.exe') + '" /currentuser'
+$shortcut = Join-Path $programs 'lnwjud.lnk'
+$desktopShortcut = Join-Path $desktopFolder 'lnwjud.lnk'
+
+function Require([bool] $Condition, [string] $Reason) {
+    if (-not $Condition) { throw $Reason }
+}
+
+function Run-Installer([string] $Executable) {
+    $run = Start-Process -FilePath $Executable -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
+    Require ($run.ExitCode -eq 0) "Installer exited $($run.ExitCode): $Executable"
+}
+
+function Verify-LegacyUpdaterLaunch([string] $Setup, [string] $Desktop) {
+    $ready = Join-Path $evidence 'legacy-updater-ready'
+    # Do not use -Wait: PowerShell waits for the whole process tree, including
+    # the Desktop that the fixture relaunch intentionally leaves running.
+    $setupRun = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '--updated /S --force-run' -PassThru
+    $setupCode = $null
+    try {
+        if (-not $setupRun.WaitForExit(120000)) {
+            throw 'Legacy updater Setup did not finish within its deadline.'
+        }
+        $setupCode = $setupRun.ExitCode
+    } finally {
+        $setupRun.Dispose()
+    }
+    $desktopRun = $null
+    try {
+        Require ($setupCode -eq 0) "Legacy updater Setup returned $setupCode."
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(60)
+        do {
+            $desktopRun = Get-Process -Name lnwjud -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -ieq $Desktop } | Select-Object -First 1
+            if ($desktopRun -and (Test-Path -LiteralPath $ready -PathType Leaf)) { break }
+            Start-Sleep -Milliseconds 150
+        } until ([DateTimeOffset]::UtcNow -gt $deadline)
+        Require ($desktopRun -and (Test-Path -LiteralPath $ready -PathType Leaf)) 'Legacy Setup did not restart the installed Desktop and reach renderer readiness.'
+        Require ((Get-Content -LiteralPath $ready -Raw) -ceq 'ready') 'The Desktop launcher did not produce a valid readiness receipt.'
+    } catch {
+        $errorFile = Join-Path $evidence 'legacy-updater-ready.error'
+        $desktopError = if (Test-Path -LiteralPath $errorFile -PathType Leaf) {
+            (Get-Content -LiteralPath $errorFile -Raw).Trim()
+        } else {
+            'the Desktop left no error marker'
+        }
+        throw "$($_.Exception.Message) Desktop diagnostic: $desktopError"
+    } finally {
+        # The executable is under this fixture's unique installation root.
+        Get-Process -Name lnwjud -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -ieq $Desktop } | ForEach-Object {
+                $fixtureProcess = $_
+                if ($fixtureProcess.CloseMainWindow() -and $fixtureProcess.WaitForExit(10000)) { return }
+                if (-not $fixtureProcess.HasExited) { $fixtureProcess.Kill(); $fixtureProcess.WaitForExit() }
+            }
+    }
+}
+
+function Build-FixturePackage {
+    $containmentArgs = @{}
+    if ($ContainmentDirectory) { $containmentArgs.ContainmentDirectory = $ContainmentDirectory }
+    & (Join-Path $PSScriptRoot 'build-native-windows-setup.ps1') -RuntimeExe $runtime `
+        -OutputDirectory $output -FixtureId $fixtureId -FixtureInstallFolder $install @containmentArgs @desktopArguments | Out-Null
+    Get-Content -LiteralPath (Join-Path $output 'native-windows-setup.json') -Raw | ConvertFrom-Json
+}
+
+function Verify-InstalledPayload($Package, [string] $Release) {
+    foreach ($file in $Package.installedExecutables) {
+        Require ((Get-FileHash -LiteralPath (Join-Path $Release $file.path) -Algorithm SHA256).Hash -ieq $file.sha256) "Wrong digest for $($file.path)"
+    }
+    if ($DesktopDirectory) {
+        $manifest = Join-Path $Release 'desktop-manifest.json'
+        Require ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ieq $Package.desktopManifestSha256) 'The installed native manifest changed.'
+        $build = Get-Content -LiteralPath (Join-Path $Release 'desktop/lnwjud-build.json') -Raw | ConvertFrom-Json
+        Require ($build.host -ceq 'tauri' -and $build.rendererSha256 -ceq $Package.desktopBuild.rendererSha256) 'The installed desktop build receipt does not match.'
+    }
+}
+
+function Verify-RunningInstallationGuard([string] $Setup, [switch] $Late) {
+    $heldRuntime = Join-Path $install 'lnwjud-mcp-stdio.exe'
+    $guardProfile = Join-Path $evidence 'running guard profile'
+    $guardToken = Join-Path $evidence 'runtime-guard.token'
+    $guardLog = Join-Path $evidence 'runtime-guard.stderr'
+    Copy-Item -LiteralPath $runtime -Destination $heldRuntime
+    Set-Content -LiteralPath $guardToken -Value ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')) -Encoding ascii
+    $arguments = @(
+        '--listen', '127.0.0.1:0',
+        '--data-path', ('"' + $guardProfile + '"'),
+        '--workspace', ('"' + $project + '"'),
+        '--http-token-file', ('"' + $guardToken + '"')
+    )
+    $activationReady = Join-Path $install 'fixture-activation-ready'
+    $activationContinue = Join-Path $install 'fixture-activation-continue'
+    $attempt = $null
+    $held = $null
+    $priorStdio = (Get-FileHash -LiteralPath $stdioLauncher -Algorithm SHA256).Hash
+    $prior = $registry.OpenSubKey($uninstallKey)
+    $priorVersion = $prior.GetValue('DisplayVersion')
+    $prior.Dispose()
+    try {
+        if ($Late) {
+            $attempt = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '/S /fixture-pause-activation' -PassThru
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(60)
+            do {
+                $attempt.Refresh()
+                Require (-not $attempt.HasExited) 'Setup exited before the activation barrier.'
+                Start-Sleep -Milliseconds 100
+            } until ((Test-Path -LiteralPath $activationReady -PathType Leaf) -or [DateTimeOffset]::UtcNow -gt $deadline)
+            Require (Test-Path -LiteralPath $activationReady -PathType Leaf) 'Setup did not reach the activation barrier.'
+        }
+        $held = Start-Process -FilePath $heldRuntime -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardError $guardLog
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(10)
+        do {
+            $held.Refresh()
+            Require (-not $held.HasExited) 'The running installation fixture exited too early.'
+            Start-Sleep -Milliseconds 100
+            $ready = (Get-Content -LiteralPath $guardLog -ErrorAction SilentlyContinue -Raw) -match 'lnwjud MCP listening at http://127\.0\.0\.1:'
+        } until ($ready -or [DateTimeOffset]::UtcNow -gt $deadline)
+        Require $ready 'The running installation fixture did not reach readiness.'
+        if ($Late) {
+            Set-Content -LiteralPath $activationContinue -Value 'continue' -Encoding ascii
+            Require ($attempt.WaitForExit(30000)) 'Setup did not exit after the activation barrier.'
+        } else {
+            $attempt = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
+        }
+        Require ($attempt.ExitCode -eq 5) 'Setup did not defer while an installation-owned MCP process was still running.'
+        $held.Refresh()
+        Require (-not $held.HasExited) 'Setup stopped the running installation-owned MCP process.'
+        if (-not $Late) {
+            Require (-not (Test-Path -LiteralPath (Join-Path $install 'native/releases'))) 'A blocked Setup started activating a release.'
+        }
+        Require ((Get-FileHash -LiteralPath $stdioLauncher -Algorithm SHA256).Hash -eq $priorStdio) 'A blocked Setup replaced the MCP launcher.'
+        $restored = $registry.OpenSubKey($uninstallKey)
+        try { Require ($restored.GetValue('DisplayVersion') -ceq $priorVersion) 'A blocked Setup changed the registered version.' }
+        finally { $restored.Dispose() }
+    } finally {
+        if ($attempt) {
+            $attempt.Refresh()
+            if (-not $attempt.HasExited) {
+                Stop-Process -InputObject $attempt
+                $null = $attempt.WaitForExit(4000)
+            }
+            $attempt.Dispose()
+        }
+        if ($held) {
+            $held.Refresh()
+            if (-not $held.HasExited) {
+                Stop-Process -InputObject $held
+                $null = $held.WaitForExit(4000)
+            }
+            $held.Dispose()
+        }
+        Remove-Item -LiteralPath $activationReady,$activationContinue -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $heldRuntime -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $guardToken -ErrorAction SilentlyContinue
+    }
+}
+
+function Run-DesktopUntil([string] $Executable, [string[]] $Arguments, [string] $Marker) {
+    $launched = Start-Process -FilePath $Executable -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+    try {
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+        do {
+            $launched.Refresh()
+            Require (-not $launched.HasExited) 'The installed Desktop exited during first launch.'
+            Start-Sleep -Milliseconds 120
+        } until ((Test-Path -LiteralPath $Marker -PathType Leaf) -or [DateTimeOffset]::UtcNow -gt $deadline)
+        Require (Test-Path -LiteralPath $Marker -PathType Leaf) 'The Desktop launcher did not initialize the profile.'
+    } finally {
+        $launched.Refresh()
+        if (-not $launched.HasExited) {
+            $null = $launched.CloseMainWindow()
+            if (-not $launched.WaitForExit(4000)) {
+                Stop-Process -InputObject $launched
+                $null = $launched.WaitForExit(4000)
+            }
+        }
+        $launched.Dispose()
+    }
+}
+
+try {
+    if ($CleanInstall) {
+        $package = Build-FixturePackage
+        Run-Installer $package.setup
+        Require ((Get-Content -LiteralPath (Join-Path $install 'native/setup-last.log') -Raw) -match 'Activation completed:') 'Successful activation was not logged.'
+        $release = Join-Path $install "native/releases/$($package.releaseId)"
+        $installedRuntime = Join-Path $release 'lnwjud-runtime.exe'
+        $installedDesktop = Join-Path $release $desktopEntry
+        Verify-InstalledPayload $package $release
+        $fresh = Join-Path $evidence 'fresh user profile'
+        Require (Test-Path -LiteralPath $stdioLauncher -PathType Leaf) 'The clean installer omitted the stable MCP launcher.'
+        Require ((Get-ChildItem -LiteralPath $release -File -Filter '*.exe').Count -eq $package.installedExecutables.Where({ $_.path -notmatch '/' }).Count) 'Setup included unexpected executable files.'
+        Require ((Get-Item -LiteralPath $package.setup).VersionInfo.ProductVersion -ceq $package.version) 'Setup version metadata does not match.'
+        if ($ExerciseDesktop) {
+            if ($DesktopDirectory) {
+                $ready = Join-Path $evidence 'clean-desktop-ready'
+                $arguments = @('--data-path', ('"' + $fresh + '"'), '--ready-file', ('"' + $ready + '"'))
+                Run-DesktopUntil $installedDesktop $arguments $ready
+                Require ((Get-Content -LiteralPath $ready -Raw).Trim() -ceq 'ready') 'The original renderer did not report readiness.'
+            } else {
+                $arguments = @('--runtime', ('"' + $installedRuntime + '"'), '--data-path', ('"' + $fresh + '"'))
+                Run-DesktopUntil $installedDesktop $arguments (Join-Path $fresh 'lnwjud.sqlite')
+            }
+        }
+        $env:LNWJUD_SETUP_TEST_EXE = $installedRuntime
+        $env:LNWJUD_SETUP_TEST_PROFILE = $fresh
+        $snapshot = @'
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+const result = spawnSync(process.env.LNWJUD_SETUP_TEST_EXE,
+  ['--desktop-ipc', '--data-path', process.env.LNWJUD_SETUP_TEST_PROFILE], {
+  input: JSON.stringify({ command: 'snapshot', requestId: 1 }) + '\n',
+  windowsHide: true, encoding: 'utf8', timeout: 15000,
+});
+assert.equal(result.status, 0, result.stderr);
+process.stdout.write(result.stdout);
+'@ | node --input-type=module | ConvertFrom-Json
+        Require ($LASTEXITCODE -eq 0 -and $snapshot.value.version -ceq $package.version) 'The clean runtime version does not match.'
+        Require ($snapshot.value.workspaces.Count -eq 0) 'A clean launch imported a workspace without selecting a profile.'
+        Require (@($snapshot.value.optionalProviders | Where-Object enabled).Count -eq 0) 'Fresh setup enabled an optional provider.'
+        Run-Installer (Join-Path $install 'uninstall-native.exe')
+        $staleRegistration = $registry.OpenSubKey($uninstallKey)
+        Require ($null -eq $staleRegistration) 'Clean uninstall left a Windows registration.'
+        Require (-not (Test-Path -LiteralPath $stdioLauncher)) 'Clean uninstall left the MCP launcher.'
+        Require (Test-Path -LiteralPath (Join-Path $fresh 'lnwjud.sqlite')) 'Clean uninstall deleted the user profile.'
+        [ordered]@{
+            fixture = $evidence
+            releaseId = $package.releaseId
+            sizeBytes = $package.sizeBytes
+            setupSha256 = $package.setupSha256
+            cleanInstall = $true
+            separateUserProfile = $true
+            optionalProvidersOff = $true
+            cleanUninstall = $true
+            exercisedDesktopFirstLaunch = [bool]$ExerciseDesktop
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'verified.json') -Encoding utf8
+        Get-Content -LiteralPath (Join-Path $evidence 'verified.json')
+        return
+    }
+
+    Set-Content -LiteralPath $legacyLauncher -Value 'legacy launcher fixture' -Encoding ascii
+    Set-Content -LiteralPath $stdioLauncher -Value '@echo legacy STDIO fixture' -Encoding ascii
+    if ($FlatLegacy) {
+        New-Item -ItemType Directory -Path (Join-Path $install 'resources') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'resources/app.asar') -Value 'flat legacy layout fixture' -Encoding ascii
+    } else {
+        New-Item -ItemType Directory -Path (Join-Path $install 'slots') -Force | Out-Null
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($shortcut)
+    $link.TargetPath = $legacyLauncher
+    $link.Arguments = '--preserve-legacy-argument'
+    $link.Save()
+    $desktopLink = $shell.CreateShortcut($desktopShortcut)
+    $desktopLink.TargetPath = $legacyLauncher
+    $desktopLink.Arguments = '--preserve-desktop-argument'
+    $desktopLink.Save()
+    $oldLink = (Get-FileHash -LiteralPath $shortcut -Algorithm SHA256).Hash
+    $oldDesktopLink = (Get-FileHash -LiteralPath $desktopShortcut -Algorithm SHA256).Hash
+    $oldLauncher = (Get-FileHash -LiteralPath $legacyLauncher -Algorithm SHA256).Hash
+    $oldStdio = (Get-FileHash -LiteralPath $stdioLauncher -Algorithm SHA256).Hash
+    $installed = $registry.CreateSubKey($uninstallKey)
+    $installed.SetValue('DisplayName', 'Legacy lnwjud fixture')
+    $installed.SetValue('DisplayVersion', $LegacyVersion)
+    $installed.SetValue('UninstallString', $legacyUninstall)
+    $installed.Dispose()
+    if (-not $FlatLegacy) {
+        $location = $registry.CreateSubKey($locationKey)
+        $location.SetValue('InstallLocation', $install)
+        $location.Dispose()
+    }
+
+    [Environment]::SetEnvironmentVariable($environmentKey, $evidence, 'Process')
+    Push-Location $repository
+    try {
+        @'
+import { realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+import { openTaggedLegacyProfile } from './scripts/verify-native-legacy-profiles.mjs';
+const root = process.env.LNWJUD_SETUP_TEST_ROOT;
+const database = await openTaggedLegacyProfile(`v${process.argv[2]}`, join(root, 'legacy profile'), join(root, 'migration-source'));
+try {
+  const workspace = await realpath(join(root, 'legacy workspace'));
+  const id = 'windows-upgrade-workspace';
+  database.connection.prepare(`INSERT INTO workspaces
+    (id, display_name, root_path, real_root_path, created_at) VALUES (?, ?, ?, ?, ?)`)
+    .run(id, 'Upgrade fixture', workspace, workspace, new Date().toISOString());
+  const settings = database.connection.prepare('INSERT INTO settings (key, value) VALUES (?, ?)');
+  settings.run('selected_workspace_id', id);
+  settings.run('active_workspace_ids', JSON.stringify([id]));
+  settings.run('ui_locale', 'en');
+  settings.run('close_behavior', 'quit');
+  settings.run('update_auto_check', 'false');
+  settings.run('tunnel_client_path', join(root, 'Manual legacy tools', 'tunnel-client.exe'));
+  settings.run('cloudflared_path', join(root, 'Manual legacy tools', 'cloudflared.exe'));
+} finally {
+  database.close();
+}
+'@ | node --input-type=module - $LegacyVersion
+        Require ($LASTEXITCODE -eq 0) 'Could not create the legacy database fixture.'
+    } finally {
+        Pop-Location
+    }
+    $original = (Get-FileHash -LiteralPath $sourceDb -Algorithm SHA256).Hash
+
+    $package = Build-FixturePackage
+    if ($ExerciseRunningGuard) {
+        Verify-RunningInstallationGuard $package.setup
+        Verify-RunningInstallationGuard $package.setup -Late
+    }
+    $release = Join-Path $install "native/releases/$($package.releaseId)"
+    $desktopPath = Join-Path $release $desktopEntry
+    if ($ExerciseLegacyUpdater) { Verify-LegacyUpdaterLaunch $package.setup $desktopPath }
+    else { Run-Installer $package.setup }
+    $installedRuntime = Join-Path $release 'lnwjud-runtime.exe'
+    $installedDesktop = (Resolve-Path -LiteralPath $desktopPath).Path
+    Verify-InstalledPayload $package $release
+    if ($ExerciseLegacyUpdater) {
+        $unexpectedLegacy = Start-Process -FilePath $package.setup -WindowStyle Hidden -ArgumentList '--updated /S --force-run' -Wait -PassThru
+        Require ($unexpectedLegacy.ExitCode -eq 5) "A legacy updater invocation accepted the already-native install (exit $($unexpectedLegacy.ExitCode))."
+    }
+    Require ($shell.CreateShortcut($shortcut).TargetPath -ieq $installedDesktop) 'The Start menu did not switch to the native application.'
+    Require ($shell.CreateShortcut($desktopShortcut).TargetPath -ieq $installedDesktop) 'The Desktop shortcut did not switch to the native application.'
+    Run-Installer $package.setup
+    Require ((Get-FileHash -LiteralPath $legacyLauncher -Algorithm SHA256).Hash -eq $oldLauncher) 'Setup changed the legacy launch image.'
+
+    # Exercise the exact silent one-click argument shape on a registered
+    # installation with spaces in its path. A mismatched root must fail closed.
+    $wrongRoot = Join-Path $evidence 'unrelated install'
+    $wrong = Start-Process -FilePath $package.setup -WindowStyle Hidden -ArgumentList "/S /oneclick-update /D=$wrongRoot" -Wait -PassThru
+    Require ($wrong.ExitCode -eq 5) "Wrong one-click target returned $($wrong.ExitCode)."
+    Require (-not (Test-Path -LiteralPath $wrongRoot)) 'One-click created an unrelated installation.'
+    $silent = Start-Process -FilePath $package.setup -WindowStyle Hidden -ArgumentList "/S /oneclick-update /D=$install" -Wait -PassThru
+    Require ($silent.ExitCode -eq 0) "One-click silent Setup returned $($silent.ExitCode)."
+    Require ((Get-Content -LiteralPath (Join-Path $install 'native/setup-last.log') -Raw) -match 'Activation completed:') 'One-click activation was not logged.'
+
+    # Simulate failure after a native-to-native activation has changed the registration.
+    $trackedActivation = @($shortcut, $desktopShortcut, $stdioLauncher, (Join-Path $install 'uninstall-native.exe'))
+    $priorHashes = @{}
+    foreach ($file in $trackedActivation) {
+        $priorHashes[$file] = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    }
+    $priorRegistration = $registry.OpenSubKey($uninstallKey)
+    $priorVersion = $priorRegistration.GetValue('DisplayVersion')
+    $priorIcon = $priorRegistration.GetValue('DisplayIcon')
+    $priorRegistration.Dispose()
+    $failed = Start-Process -FilePath $package.setup -WindowStyle Hidden -ArgumentList '/S /fixture-fail-activation' -Wait -PassThru
+    Require ($failed.ExitCode -eq 5) "Injected activation failure returned $($failed.ExitCode)."
+    foreach ($file in $trackedActivation) {
+        Require ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $priorHashes[$file]) "Failed native upgrade changed $file"
+    }
+    $restored = $registry.OpenSubKey($uninstallKey)
+    Require ($restored.GetValue('DisplayVersion') -ceq $priorVersion -and $restored.GetValue('DisplayIcon') -ceq $priorIcon) 'Failed native upgrade restored the wrong version.'
+    $restored.Dispose()
+    Require ((Get-Content -LiteralPath (Join-Path $install 'native/setup-last.log') -Raw) -match 'Previous activation restored') 'Failed activation was not logged.'
+    Run-Installer $package.setup
+
+    Require ((Get-FileHash -LiteralPath $sourceDb -Algorithm SHA256).Hash -eq $original) 'Setup changed the original database before the application started.'
+    if ($ExerciseDesktop) {
+        $pointer = Join-Path $nativeRoot 'active-profile.json'
+        if ($DesktopDirectory) {
+            $ready = Join-Path $evidence 'upgraded-desktop-ready'
+            $arguments = @('--data-root', ('"' + $nativeRoot + '"'), '--legacy-profile', ('"' + $legacyProfile + '"'), '--ready-file', ('"' + $ready + '"'))
+            Run-DesktopUntil $installedDesktop $arguments $ready
+            Require ((Get-Content -LiteralPath $ready -Raw).Trim() -ceq 'ready') 'The original renderer did not report readiness after migration.'
+        } else {
+            $arguments = @('--native-profile-root', ('"' + $nativeRoot + '"'), '--legacy-profile', ('"' + $legacyProfile + '"'))
+            Run-DesktopUntil $installedDesktop $arguments $pointer
+        }
+        $firstLaunch = Get-Content -LiteralPath $pointer -Raw | ConvertFrom-Json
+        Require ($firstLaunch.source -ieq $legacyProfile) 'The Desktop selected a different source profile.'
+    }
+
+    $profile = (& $installedRuntime --initialize-desktop-profile --native-profile-root $nativeRoot --legacy-profile-source $legacyProfile) | ConvertFrom-Json
+    Require ($LASTEXITCODE -eq 0) 'The installed runtime could not initialize the upgrade profile.'
+    $second = (& $installedRuntime --initialize-desktop-profile --native-profile-root $nativeRoot --legacy-profile-source $legacyProfile) | ConvertFrom-Json
+    Require ($LASTEXITCODE -eq 0 -and $profile.dataPath -eq $second.dataPath) 'A retry changed the active profile.'
+    $receipt = Get-Content -LiteralPath $profile.upgradeReceipt -Raw | ConvertFrom-Json
+    Require ((Get-FileHash -LiteralPath $receipt.backupDatabase -Algorithm SHA256).Hash -ieq $receipt.backupSha256) 'The rollback database digest is wrong.'
+    $env:LNWJUD_SETUP_TEST_EXE = $installedRuntime
+    $env:LNWJUD_SETUP_TEST_PROFILE = $profile.dataPath
+    @'
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+const result = spawnSync(process.env.LNWJUD_SETUP_TEST_EXE, ['--desktop-ipc', '--data-path', process.env.LNWJUD_SETUP_TEST_PROFILE], {
+  input: [
+    { command: 'snapshot', requestId: 1 },
+    { command: 'desktopView', page: 'tools', requestId: 2 },
+    { command: 'desktopView', page: 'doctor', requestId: 3 },
+  ].map((frame) => JSON.stringify(frame)).join('\n') + '\n',
+  windowsHide: true, encoding: 'utf8', timeout: 15000,
+});
+assert.equal(result.status, 0, result.stderr);
+const [{ value }, { value: tools }, { value: doctor }] = result.stdout.trim().split('\n').map(JSON.parse);
+assert.equal(value.workspaces[0].displayName, 'Upgrade fixture');
+assert.equal(value.locale, 'en');
+assert.deepEqual(value.activeWorkspaces, [value.workspaces[0].id]);
+assert.deepEqual(value.dependencySettings.tunnel_client, {
+  mode: 'manual', path: join(process.env.LNWJUD_SETUP_TEST_ROOT, 'Manual legacy tools', 'tunnel-client.exe'), present: false,
+});
+assert.ok(tools.rows.some((row) => row.title === 'read_files'));
+assert.ok(!tools.rows.some((row) => row.title === 'read_many_files'));
+assert.ok(doctor.rows.some((row) => row.title === 'SQLite' && row.status === 'passed'));
+'@ | node --input-type=module
+    Require ($LASTEXITCODE -eq 0) 'The installed MCP host lost the legacy workspace or Manual path.'
+
+    Require ((Get-Content -LiteralPath $stdioLauncher -Raw).Contains('lnwjud-runtime.exe" --mcp-stdio')) 'The stable MCP launcher did not select the Rust runtime.'
+    @'
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { join } from 'node:path';
+const evidence = process.env.LNWJUD_SETUP_TEST_ROOT;
+const launcher = join(evidence, 'existing install', 'lnwjud-mcp-stdio.cmd');
+const nativeRoot = join(evidence, 'native profile');
+const workspace = join(evidence, 'legacy workspace');
+const command = `""${launcher}" --native-profile-root "${nativeRoot}" --workspace "${workspace}""`;
+const client = spawn(process.env.ComSpec, ['/D', '/S', '/C', command], {
+  windowsVerbatimArguments: true, windowsHide: true,
+  env: { ...process.env, LNWJUD_DATA_PATH: join(evidence, 'legacy profile') },
+});
+const closed = once(client, 'close');
+const timeout = setTimeout(() => client.kill(), 15000);
+const responses = createInterface({ input: client.stdout })[Symbol.asyncIterator]();
+client.stderr.on('data', (chunk) => process.stderr.write(chunk));
+try {
+  client.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'lnwjud-setup-fixture', version: '1' } },
+  }) + '\n');
+  const initialized = await responses.next();
+  assert.equal(initialized.done, false, 'The stable MCP launcher closed during initialization');
+  assert.equal(JSON.parse(initialized.value).result.serverInfo.name, 'lnwjud');
+  client.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+  client.stdin.write('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n');
+  const tools = await responses.next();
+  assert.equal(tools.done, false);
+  assert.ok(JSON.parse(tools.value).result.tools.some((tool) => tool.name === 'workspace_info'));
+} finally {
+  client.stdin.end();
+  assert.deepEqual(await closed, [0, null]);
+  clearTimeout(timeout);
+}
+'@ | node --input-type=module
+    Require ($LASTEXITCODE -eq 0) 'The existing MCP launcher did not connect to the migrated profile.'
+
+    $unknownFile = Join-Path (Split-Path -Parent $installedDesktop) 'local-user-note.txt'
+    Set-Content -LiteralPath $unknownFile -Value 'Preserve locally added file' -Encoding ascii
+    $rollback = Join-Path $install 'uninstall-native.exe'
+    Run-Installer $rollback
+    # NSIS relaunches its uninstaller from a temporary copy, so the process
+    # can outlive Start-Process. Wait for the rollback to finish before reading
+    # the restored registration and payload.
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
+    while ((Test-Path -LiteralPath $installedDesktop -PathType Leaf) -and [DateTimeOffset]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    $restored = $registry.OpenSubKey($uninstallKey)
+    Require ($restored.GetValue('DisplayVersion') -ceq $LegacyVersion) 'Rollback did not restore the legacy registry version.'
+    Require ($restored.GetValue('UninstallString') -ceq $legacyUninstall) 'Rollback did not restore the legacy uninstaller.'
+    Require ($null -eq $restored.GetValue('InstallLocation')) 'Rollback left a registry value added by the native installer.'
+    $restored.Dispose()
+    Require ((Get-FileHash -LiteralPath $shortcut -Algorithm SHA256).Hash -eq $oldLink) 'Rollback did not restore the original shortcut.'
+    Require ((Get-FileHash -LiteralPath $desktopShortcut -Algorithm SHA256).Hash -eq $oldDesktopLink) 'Rollback did not restore the original Desktop shortcut.'
+    Require ((Get-FileHash -LiteralPath $stdioLauncher -Algorithm SHA256).Hash -eq $oldStdio) 'Rollback did not restore the original MCP launcher.'
+    Require (-not (Test-Path -LiteralPath $installedDesktop)) 'Rollback left the active native image in place.'
+    Require (Test-Path -LiteralPath $unknownFile -PathType Leaf) 'Rollback deleted a file outside the package inventory.'
+    Require (Test-Path -LiteralPath $sourceDb -PathType Leaf) 'Rollback removed the original user data.'
+    Require ((Get-FileHash -LiteralPath $sourceDb -Algorithm SHA256).Hash -eq $original) 'The original database changed.'
+    Require (Test-Path -LiteralPath $profile.dataPath -PathType Container) 'Rollback removed the native user data.'
+    [ordered]@{
+        fixture = $evidence
+        releaseId = $package.releaseId
+        sizeBytes = $package.sizeBytes
+        setupSha256 = $package.setupSha256
+        sourceVersion = $LegacyVersion
+        sourceLayout = if ($FlatLegacy) { 'flat' } else { 'slots' }
+        exactPayloadDigests = $true
+        upgradeRetryKeptProfile = $true
+        preservedManualPath = $true
+        preservedUiLocale = $true
+        verifiedNativeToolsAndDoctor = $true
+        originalDatabaseSha256 = $original
+        preservedShortcutBytes = $true
+        preservedDesktopShortcutBytes = $true
+        preservedMcpLauncherBytes = $true
+        exercisedExistingMcpLauncher = $true
+        restoredOriginalRegistry = $true
+        exercisedDesktopFirstLaunch = [bool]$ExerciseDesktop
+        exercisedLegacyUpdaterRelaunch = [bool]$ExerciseLegacyUpdater
+        deferredWhileOwnedMcpWasRunning = [bool]$ExerciseRunningGuard
+        deferredWhenOwnedMcpStartedDuringActivation = [bool]$ExerciseRunningGuard
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'verified.json') -Encoding utf8
+    Get-Content -LiteralPath (Join-Path $evidence 'verified.json')
+} finally {
+    $registry.DeleteSubKeyTree($uninstallKey, $false)
+    $registry.DeleteSubKeyTree($locationKey, $false)
+    $registry.Dispose()
+    [Environment]::SetEnvironmentVariable($environmentKey, $null, 'Process')
+    Remove-Item -LiteralPath Env:LNWJUD_SETUP_TEST_EXE,Env:LNWJUD_SETUP_TEST_PROFILE -ErrorAction SilentlyContinue
+}

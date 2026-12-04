@@ -11,7 +11,7 @@ export type { ManagedWriterAdmissionPort, ManagedWriterAdmissionLease } from './
 export * from './goal-continuation-service.js';
 export * from './goal-task-cancellation-service.js';
 export * from './goal-request-cancellation-service.js';
-export * from './goal-mutation-fence-service.js';
+export * from './goal-task-liveness-service.js';
 export * from './scheduled-continuation-service.js';
 export * from './tool-availability-service.js';
 export * from './machine-root-sync.js';

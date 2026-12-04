@@ -14,8 +14,6 @@ import type {
   InstallActivitySnapshot,
   PermissionProfileName,
   PdfProviderInstallResult,
-  PonytailModeOverride,
-  PonytailPolicyContext,
   UiLocale,
   UpdateStatus,
   UserSettings,
@@ -85,17 +83,18 @@ export function App(): ReactElement {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const updateStatusEventRevisionRef = useRef(new UpdateStatusEventRevision());
   const [installActivity, setInstallActivity] = useState<InstallActivitySnapshot>(EMPTY_INSTALL_ACTIVITY);
+  const tunnelClientUpdating = installActivity.operations.some(({ kind }) => kind === 'tunnel-client');
+  const cloudflaredUpdating = installActivity.operations.some(({ kind }) => kind === 'cloudflared');
+  const lastDependencyActivity = useRef({ tunnelClientUpdating, cloudflaredUpdating });
   const updateInstallTransitionRef = useRef(false);
   const operatorUpdateIntentRef = useRef(new OperatorUpdateIntent());
   const [firstRunTunnelTipOpen, setFirstRunTunnelTipOpen] = useState(false);
   const [guidedTunnelSetupOpen, setGuidedTunnelSetupOpen] = useState(false);
   const [startupDoctorReady, setStartupDoctorReady] = useState(false);
   const [requestedSettingsSection, setRequestedSettingsSection] = useState<{ readonly section: SettingsSection; readonly focus?: SettingsFocusTarget; readonly requestId: number } | undefined>(undefined);
-  const [ponytailPolicyContext, setPonytailPolicyContext] = useState<PonytailPolicyContext | null>(null);
-  const [ponytailPolicyBusy, setPonytailPolicyBusy] = useState(false);
-  const [ponytailPolicyError, setPonytailPolicyError] = useState<string | null>(null);
   const incidentBusyRef = useRef(false);
   const refreshBusyRef = useRef(false);
+  const workLogRevisionRef = useRef(0);
   const mcpDashboardStateRef = useRef(new McpDashboardState());
   const logIds = useRef<Set<number>>(new Set());
   const pendingLogLines = useRef<LogLine[]>([]);
@@ -107,7 +106,6 @@ export function App(): ReactElement {
   const t = createTranslator(locale);
   const appVersion = dashboard?.appVersion ?? null;
   const selectedWorkspaceId = dashboard?.selectedWorkspace?.id ?? null;
-  const globalPonytailMode = dashboard?.settings.ponytailMode ?? 'off';
   const projectWorkspaces = workspaces.filter((workspace) => workspace.kind !== 'machine_root' && (workspace.archivedAt === undefined || workspace.archivedAt === null));
 
   const flushPendingLogLines = useCallback((): void => {
@@ -270,6 +268,7 @@ export function App(): ReactElement {
   const refresh = useCallback(async (): Promise<void> => {
     if (refreshBusyRef.current || updateInstallTransitionRef.current) return;
     refreshBusyRef.current = true;
+    const workLogRevision = workLogRevisionRef.current;
     const mcpStatusRevision = mcpDashboardStateRef.current.captureRevision();
     try {
       const [dashboardResult, workspacesResult] = await Promise.allSettled([
@@ -281,7 +280,10 @@ export function App(): ReactElement {
         // A dashboard request can start before Stop/Restart and finish afterward.
         // Its MCP state must not replace the result of the user's action.
         if (mcpDashboardStateRef.current.isCurrent(mcpStatusRevision)) {
-          setDashboard(dashboardResult.value);
+          setDashboard((previous) => {
+            if (previous === null || workLogRevision === workLogRevisionRef.current) return dashboardResult.value;
+            return { ...dashboardResult.value, workLog: previous.workLog, inFlight: previous.inFlight, ...(previous.workLogSessions === undefined ? {} : { workLogSessions: previous.workLogSessions }) };
+          });
           setLocale(dashboardResult.value.locale);
         }
       } else {
@@ -297,6 +299,14 @@ export function App(): ReactElement {
       refreshBusyRef.current = false;
     }
   }, [locale]);
+
+  useEffect(() => {
+    const previous = lastDependencyActivity.current;
+    lastDependencyActivity.current = { tunnelClientUpdating, cloudflaredUpdating };
+    if ((previous.tunnelClientUpdating && !tunnelClientUpdating) || (previous.cloudflaredUpdating && !cloudflaredUpdating)) {
+      void refresh();
+    }
+  }, [tunnelClientUpdating, cloudflaredUpdating, refresh]);
 
   useEffect(() => {
     if (updateStatus?.phase === 'installing') {
@@ -321,28 +331,6 @@ export function App(): ReactElement {
       document.removeEventListener('visibilitychange', refreshOnVisibility);
     };
   }, [refresh, updateStatus?.phase]);
-
-  useEffect(() => {
-    if (selectedWorkspaceId === null) {
-      setPonytailPolicyContext(null);
-      setPonytailPolicyError(null);
-      return;
-    }
-    let disposed = false;
-    setPonytailPolicyBusy(true);
-    void window.lnwjud.getPonytailPolicyContext({ workspaceId: selectedWorkspaceId }).then((context) => {
-      if (disposed) return;
-      setPonytailPolicyContext(context);
-      setPonytailPolicyError(null);
-    }).catch((cause: unknown) => {
-      if (disposed) return;
-      setPonytailPolicyContext(null);
-      setPonytailPolicyError(errorMessage(cause, t('app.ponytailProjectLoadError')));
-    }).finally(() => {
-      if (!disposed) setPonytailPolicyBusy(false);
-    });
-    return (): void => { disposed = true; };
-  }, [selectedWorkspaceId, globalPonytailMode, locale]);
 
   useEffect(() => {
     if (dashboard === null || !startupDoctorReady) return;
@@ -622,6 +610,15 @@ export function App(): ReactElement {
         ...(scope.workspaceId === null ? {} : { workspaceId: scope.workspaceId }),
         ...(scope.sessionId === null ? {} : { sessionId: scope.sessionId }),
       });
+      ++workLogRevisionRef.current;
+      const matches = (entry: { readonly workspaceId: string | null; readonly sessionId: string | null }): boolean =>
+        (scope.workspaceId === null || workspaceScopeMatches(workspaces, entry.workspaceId, scope.workspaceId)) &&
+        (scope.sessionId === null || scope.sessionId === entry.sessionId);
+      setDashboard((current) => current === null ? current : {
+        ...current,
+        workLog: current.workLog.filter((entry) => !matches(entry)),
+        ...(current.workLogSessions === undefined ? {} : { workLogSessions: current.workLogSessions.filter((entry) => !matches(entry)) }),
+      });
       await refresh();
     } catch (cause: unknown) {
       setError(errorMessage(cause, t('error.workLogClear')));
@@ -795,38 +792,6 @@ export function App(): ReactElement {
     }
   }
 
-  async function setWorkspacePonytailMode(mode: PonytailModeOverride): Promise<void> {
-    if (selectedWorkspaceId === null) return;
-    setPonytailPolicyBusy(true);
-    setPonytailPolicyError(null);
-    try {
-      const context = await window.lnwjud.setWorkspacePonytailMode({ workspaceId: selectedWorkspaceId, mode });
-      setPonytailPolicyContext(context);
-    } catch (cause: unknown) {
-      const message = errorMessage(cause, t('app.ponytailProjectSaveError'));
-      setPonytailPolicyError(message);
-      throw cause;
-    } finally {
-      setPonytailPolicyBusy(false);
-    }
-  }
-
-  async function setGoalPonytailMode(goalId: string, expectedRevision: number, mode: PonytailModeOverride): Promise<void> {
-    if (selectedWorkspaceId === null) return;
-    setPonytailPolicyBusy(true);
-    setPonytailPolicyError(null);
-    try {
-      const context = await window.lnwjud.setGoalPonytailMode({ workspaceId: selectedWorkspaceId, goalId, expectedRevision, mode });
-      setPonytailPolicyContext(context);
-    } catch (cause: unknown) {
-      const message = errorMessage(cause, t('app.ponytailGoalSaveError'));
-      setPonytailPolicyError(message);
-      throw cause;
-    } finally {
-      setPonytailPolicyBusy(false);
-    }
-  }
-
   async function chooseTunnelClientPath(): Promise<string | null> {
     const result = await window.lnwjud.chooseTunnelClientPath();
     return result.clientPath;
@@ -968,7 +933,8 @@ export function App(): ReactElement {
     }
   }
 
-  const installBusy = installActivity.operations.length > 0;
+  const blockingInstallActivity = { operations: installActivity.operations.filter(({ kind }) => kind !== 'tunnel-client' && kind !== 'cloudflared') };
+  const installBusy = blockingInstallActivity.operations.length > 0;
 
   if (dashboard === null) {
     return (
@@ -987,7 +953,7 @@ export function App(): ReactElement {
             )}
           </div>
         </div>
-        <GlobalInstallProgressModal locale={locale} activity={installActivity} />
+        <GlobalInstallProgressModal locale={locale} activity={blockingInstallActivity} />
       </>
     );
   }
@@ -1030,6 +996,7 @@ export function App(): ReactElement {
           mcpBusy={mcpBusy}
           tunnelBusy={tunnelBusy}
           tunnelStartPending={tunnelStartPending}
+          tunnelClientUpdating={tunnelClientUpdating}
           tunnelStopPending={tunnelStopPending}
           onRefresh={refresh}
           onStopMcp={stopMcp}
@@ -1124,11 +1091,6 @@ export function App(): ReactElement {
           onSaveTunnelApiKey={saveTunnelApiKey}
           onSetTunnelClientPath={setTunnelClientPath}
           onUserSettingsChange={setUserSettings}
-          ponytailPolicyContext={ponytailPolicyContext}
-          ponytailPolicyBusy={ponytailPolicyBusy}
-          ponytailPolicyError={ponytailPolicyError}
-          onWorkspacePonytailModeChange={setWorkspacePonytailMode}
-          onGoalPonytailModeChange={setGoalPonytailMode}
           onInstallPdfProvider={installPdfProvider}
           onChooseTunnelClientPath={chooseTunnelClientPath}
           onConfigureTunnelProfile={configureTunnelProfile}
@@ -1136,6 +1098,8 @@ export function App(): ReactElement {
           onStopTunnel={stopTunnel}
           tunnelBusy={tunnelBusy}
           tunnelStartPending={tunnelStartPending}
+          tunnelClientUpdating={tunnelClientUpdating}
+          cloudflaredUpdating={cloudflaredUpdating}
           tunnelStopPending={tunnelStopPending}
           onBeginTunnelOAuthLogin={beginTunnelOAuthLogin}
           onGetTunnelOAuthLoginStatus={getTunnelOAuthLoginStatus}
@@ -1180,7 +1144,7 @@ export function App(): ReactElement {
       ) : null}
         </AppShell>
       </div>
-      <GlobalInstallProgressModal locale={locale} activity={installActivity} />
+      <GlobalInstallProgressModal locale={locale} activity={blockingInstallActivity} />
     </>
   );
 }

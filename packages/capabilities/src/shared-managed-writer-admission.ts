@@ -23,6 +23,30 @@ export interface ManagedWriterAdmissionLease {
  */
 export class SharedManagedWriterAdmission {
   private readonly index: DurableShellTaskIndex;
+  private reconciliationCursor = '';
+  private reconciliationPending: Promise<void> | undefined;
+
+  /** One bounded pass; concurrent ticks share the same observation. */
+  reconcileTerminalReservations(): Promise<void> {
+    if (this.reconciliationPending) return this.reconciliationPending;
+    this.reconciliationPending = this.index.reconcileNativeReservations(this.reconciliationCursor)
+      .then(cursor => { this.reconciliationCursor = cursor; })
+      .finally(() => { this.reconciliationPending = undefined; });
+    return this.reconciliationPending;
+  }
+
+  /** Owned by the host lifecycle, not by an individual MCP session. */
+  startTerminalReconciliation(onFailure: () => void): () => Promise<void> {
+    if (this.platform !== 'win32' && this.platform !== 'darwin') return async (): Promise<void> => {};
+    const tick = (): void => { void this.reconcileTerminalReservations().catch(onFailure); };
+    const timer = setInterval(tick, 15_000);
+    timer.unref();
+    tick();
+    return async (): Promise<void> => {
+      clearInterval(timer);
+      await this.reconciliationPending?.catch(onFailure);
+    };
+  }
 
   constructor(taskDirectory: string, private readonly nativeAuthority?: WindowsNativeAuthority, private readonly platform: NodeJS.Platform = process.platform,
     private readonly macosNativeAuthority?: import('@lnwjud/process').MacosNativeAuthority,
@@ -34,6 +58,7 @@ export class SharedManagedWriterAdmission {
       capacityClass: 'managed_writer',
       inspectTask: (taskId, owner): ReturnType<DurableShellTaskStore['inspectForWriterAdmission']> =>
         store.inspectForWriterAdmission(taskId, owner),
+      verifyTerminalForMaintenance: (taskId, owner): Promise<boolean> => store.verifyTerminalForMaintenance(taskId, owner),
       inspectNativeWriter: (reservation): Promise<NativeWriterInspection> => this.inspectNativeWriter(reservation),
       ...(workspaceRoot === undefined ? {} : { areWorkspacesDisjoint: async (leftId, rightId): Promise<boolean> => {
         const [left, right] = await Promise.all([workspaceRoot(leftId), workspaceRoot(rightId)]);
@@ -116,8 +141,15 @@ export class SharedManagedWriterAdmission {
     if (this.platform === 'darwin' && nativeBinding !== undefined && !await this.macosNativeAuthority?.register(nativeBinding)) {
       return err(appError('CONFLICT', 'macOS native process owner could not register this attempt; no reservation was created'));
     }
-    if (windowsContained && nativeBinding !== undefined && !await this.nativeAuthority?.registerManagedWriter(nativeBinding)) {
-      return err(appError('CONFLICT', 'Windows containment service could not register this writer. Check the matching all-users installation before retrying.'));
+    if (windowsContained && nativeBinding !== undefined) {
+      const registration = await this.nativeAuthority?.registerManagedWriter(nativeBinding);
+      if (registration !== true) {
+        const diagnostic = typeof registration === 'string' ? ` (${registration})` : '';
+        const nextAction = registration === 'ATTEMPT_STORE_SIZE_LIMIT'
+          ? 'Recover unresolved containment attempts through the service to free active ledger capacity.'
+          : 'Check the matching all-users installation before retrying.';
+        return err(appError('CONFLICT', `Windows containment service could not register this writer${diagnostic}. ${nextAction}`));
+      }
     }
     const reserved = await this.index.reserve({
       taskId: id,

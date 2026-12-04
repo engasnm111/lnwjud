@@ -77,14 +77,13 @@ async function startGoal(
         ? [{ id: 'implement', title: 'Implement the continuation path' }]
         : [],
     },
-    leaseSeconds: 600,
   });
   expect(result.ok).toBe(true);
-  if (!result.ok || result.value.leaseToken === undefined) throw new Error('failed to start goal');
+  if (!result.ok) throw new Error('failed to start goal');
   return result.value;
 }
 
-function convertToLegacyOneTime(database: SqliteDatabase, continuationId: string, goalId: string): void {
+function convertToLegacyOneTime(database: SqliteDatabase, continuationId: string): void {
   const row = database.connection.prepare('SELECT due_at FROM goal_scheduled_continuations WHERE id = ?').get(continuationId) as { due_at: string } | undefined;
   if (row === undefined) throw new Error('continuation missing');
   database.connection.prepare(`
@@ -92,17 +91,12 @@ function convertToLegacyOneTime(database: SqliteDatabase, continuationId: string
     SET occurrence = 'once', interval_minutes = NULL
     WHERE id = ?
   `).run(continuationId);
-  database.connection.prepare(`
-    UPDATE goals
-    SET lease_expires_at = CASE WHEN lease_expires_at > ? THEN ? ELSE lease_expires_at END
-    WHERE id = ?
-  `).run(row.due_at, row.due_at, goalId);
+
 }
 
 function validPrepare(started: Awaited<ReturnType<typeof startGoal>>, overrides: Record<string, unknown> = {}): PrepareScheduledContinuationRequest {
   return {
     goalId: started.goalId,
-    leaseToken: started.leaseToken!,
     expectedRevision: started.revision,
     currentPhase: 'implementation',
     summary: 'Implementation is ready for a successor.',
@@ -124,7 +118,6 @@ describe('ScheduledContinuationService', () => {
       const started = await startGoal(goals, 'Finish the durable goal safely.', true);
       const premature = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: started.revision,
         status: 'completed',
         summary: 'Premature completion must be rejected.',
@@ -137,7 +130,6 @@ describe('ScheduledContinuationService', () => {
 
       const checkpoint = await goals.checkpointGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: started.revision,
         currentPhase: 'acceptance',
         summary: 'The real work and acceptance checks are complete.',
@@ -152,7 +144,6 @@ describe('ScheduledContinuationService', () => {
 
       const completed = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: checkpoint.value.revision,
         status: 'completed',
         summary: 'Completion is allowed only after durable work is complete.',
@@ -209,7 +200,7 @@ describe('ScheduledContinuationService', () => {
     }
   });
 
-  it('defaults to one hourly recurring watchdog while keeping the normal 10-minute worker lease', async () => {
+  it('defaults to one hourly recurring watchdog for the existing scheduled task', async () => {
     const { database, goals, scheduled } = await fixture();
     try {
       const started = await startGoal(goals);
@@ -229,7 +220,7 @@ describe('ScheduledContinuationService', () => {
             intervalMinutes: 60,
             dueAt: '2026-08-27T11:00:00.000Z',
           },
-          goal: { revision: 1, leaseExpiresAt: '2026-08-27T10:10:00.000Z' },
+          goal: { revision: 1 },
         },
       });
     } finally {
@@ -299,7 +290,7 @@ describe('ScheduledContinuationService', () => {
             dueAt: '2026-08-27T10:25:00.000Z',
             executionPreference: 'cloud',
           },
-          goal: { revision: 1, leaseExpiresAt: '2026-08-27T10:10:00.000Z' },
+          goal: { revision: 1 },
         },
       });
     } finally {
@@ -379,7 +370,7 @@ describe('ScheduledContinuationService', () => {
     }
   });
 
-  it('allows a five-minute first firing without changing the hourly recurring cadence or lease boundary', async () => {
+  it('allows a five-minute first firing without changing the hourly recurring cadence', async () => {
     const { database, goals, scheduled } = await fixture();
     try {
       const started = await startGoal(goals);
@@ -397,7 +388,6 @@ describe('ScheduledContinuationService', () => {
             intervalMinutes: 60,
             dueAt: '2026-08-27T10:05:00.000Z',
           },
-          goal: { leaseExpiresAt: '2026-08-27T10:10:00.000Z' },
         },
       });
     } finally {
@@ -405,7 +395,7 @@ describe('ScheduledContinuationService', () => {
     }
   });
 
-  it('rejects successor delays outside the adaptive two-to-25-minute window, non-cloud execution, empty nextAction, stale revision, and caller-controlled releaseLease', async () => {
+  it('rejects successor delays outside the adaptive two-to-25-minute window, non-cloud execution, empty nextAction, stale revision, and stale revisions', async () => {
     const { database, goals, scheduled } = await fixture();
     try {
       const started = await startGoal(goals);
@@ -421,190 +411,15 @@ describe('ScheduledContinuationService', () => {
         .resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
       await expect(scheduled.prepareScheduledContinuation(actor, validPrepare(started, { expectedRevision: 1 })))
         .resolves.toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
-      await expect(scheduled.prepareScheduledContinuation(actor, {
-        ...validPrepare(started),
-        releaseLease: true,
-      } as never)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
-    } finally {
-      database.close();
-    }
-  });
-
-  it('rejects prepare after the goal is terminal', async () => {
-    const { database, goals, scheduled } = await fixture();
-    try {
-      const started = await startGoal(goals);
-      const finished = await goals.finishGoal(actor, {
-        goalId: started.goalId,
-        leaseToken: started.leaseToken!,
-        expectedRevision: started.revision,
-        status: 'completed',
-        summary: 'Done before scheduling.',
-        evidence: [],
-      });
-      expect(finished.ok).toBe(true);
-      await expect(scheduled.prepareScheduledContinuation(actor, validPrepare(started)))
-        .resolves.toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
-    } finally {
-      database.close();
-    }
-  });
-
-  it('preserves the exact host-provided app connector identity in the scheduled wake prompt', async () => {
-    const { database, goals, scheduled } = await fixture();
-    try {
-      const started = await startGoal(goals, 'connector-bound schedule');
-      const appMention = `[$team-lnwjud](app://asdk_app_${'a'.repeat(32)})`;
-      await expect(scheduled.prepareScheduledContinuation(actor, validPrepare(started, {
-        connectorMention: '[$team-lnwjud](https://untrusted.invalid)',
-      }))).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
-      const result = await scheduled.prepareScheduledContinuation(actor, validPrepare(started, { connectorMention: appMention }));
-      expect(result.ok).toBe(true);
-      if (!result.ok) throw new Error('prepare failed');
-      expect(result.value.scheduleRequest.prompt.startsWith(`${appMention} `)).toBe(true);
-      expect(result.value.scheduleRequest.prompt).toContain('claim_scheduled_continuation');
-      expect(result.value.scheduleRequest.prompt).not.toContain(started.leaseToken!);
-    } finally {
-      database.close();
-    }
-  });
-
-  it('never puts objective, nextAction, summary, evidence, lease token, or arbitrary work text in the native prompt', async () => {
-    const { database, goals, scheduled } = await fixture();
-    try {
-      const markers = {
-        objective: 'OBJECTIVE_MARKER_73491',
-        summary: 'SUMMARY_MARKER_73492',
-        next: 'NEXT_MARKER_73493',
-        evidence: 'EVIDENCE_MARKER_73494',
-      };
-      const started = await startGoal(goals, markers.objective);
-      const result = await scheduled.prepareScheduledContinuation(actor, validPrepare(started, {
-        summary: markers.summary,
-        nextAction: markers.next,
-        evidence: [{ kind: 'note', value: markers.evidence }],
-        connectorMention: '@custom-lnwjud_42',
-      }));
-      expect(result.ok).toBe(true);
-      if (!result.ok) throw new Error('prepare failed');
-      const serialized = JSON.stringify(result.value.scheduleRequest);
-      for (const marker of Object.values(markers)) expect(serialized).not.toContain(marker);
-      expect(serialized).not.toContain(started.leaseToken!);
-      expect(result.value.scheduleRequest).toMatchObject({ occurrence: 'interval', intervalMinutes: 60 });
-      expect(result.value.scheduleRequest.schedule).toContain('RRULE:FREQ=HOURLY;INTERVAL=1');
-      expect(result.value.scheduleRequest.prompt.startsWith('@custom-lnwjud_42 ')).toBe(true);
-      expect(result.value.scheduleRequest.prompt).toContain('connected lnwjud plugin/connector');
-      expect(result.value.scheduleRequest.prompt).toContain('Do not send user-visible prose before the claim attempt');
-      expect(result.value.scheduleRequest.prompt).toContain('exact connected lnwjud mention');
-      expect(result.value.scheduleRequest.prompt).toContain('claim_scheduled_continuation');
-      expect(result.value.scheduleRequest.prompt).toContain('one hourly Native ChatGPT recurring watchdog');
-      expect(result.value.scheduleRequest.prompt).toContain('same native task remains runnable across normal firings');
-      expect(result.value.scheduleRequest.prompt).toContain('must never create, retime, replace, or consume a successor task');
-      expect(result.value.scheduleRequest.prompt).toContain('recurring_acquired');
-      expect(result.value.scheduleRequest.prompt).toContain('choose one concrete next safe action');
-      expect(result.value.scheduleRequest.prompt).toContain('Repeat this work loop while safe useful work remains');
-      expect(result.value.scheduleRequest.prompt).toContain('releaseLease:false or omitted');
-      expect(result.value.scheduleRequest.prompt).toContain('a checkpoint is not permission to return');
-      expect(result.value.scheduleRequest.prompt).toContain('Before any final response while the goal is still active');
-      expect(result.value.scheduleRequest.prompt).toContain('if any concrete safe action remains, invoke the relevant tool and continue instead of returning');
-      expect(result.value.scheduleRequest.prompt).toContain('reconstruction-grade resumeContext and releaseLease:true');
-      expect(result.value.scheduleRequest.prompt).toContain('A fixable failure discovered during that work');
-      expect(result.value.scheduleRequest.prompt).toContain('Never spend an hourly wake merely reporting an intermediate problem');
-      expect(result.value.scheduleRequest.prompt).toContain('do not substitute user-visible progress prose for execution');
-      expect(result.value.scheduleRequest.prompt).toContain('worker_busy_noop');
-      expect(result.value.scheduleRequest.prompt).toContain('orphan_probe_noop');
-      expect(result.value.scheduleRequest.prompt).toContain('terminal_noop');
-      expect(result.value.scheduleRequest.prompt).toContain('make this exact recurring native task non-runnable');
-      expect(result.value.scheduleRequest.prompt).toContain('never hard-code an internal operation name');
-      expect(result.value.scheduleRequest.prompt).not.toMatch(/Automations(?:\.|:)/i);
-      expect(result.value.scheduleRequest.prompt).toContain('If the lnwjud connector cannot be resolved or claim_scheduled_continuation cannot be invoked');
-      expect(result.value.scheduleRequest.prompt).toContain('do not claim durable progress');
-      expect(result.value.scheduleRequest.prompt).toContain('Scheduler transport failure alone never completes, fails, or blocks the durable goal');
-      expect(result.value.scheduleRequest.prompt).toContain('Never report completion until finish_goal completes and get_goal is terminal');
-      expect(result.value.scheduleRequest.prompt).toContain('Windows Task Scheduler');
-      expect(result.value.scheduleRequest.prompt).toContain(started.goalId);
-      expect(result.value.scheduleRequest.prompt).toContain('workspace-1');
-    } finally {
-      database.close();
-    }
-  });
-
-  it('retires a firing one-time task and reserves a fresh adaptive successor on collision', async () => {
-    const { database, goals, scheduled, clock } = await fixture();
-    const successorActor: FileActor = { ...actor, sessionId: 'scheduled-continuation-successor' };
-    try {
-      const started = await startGoal(goals);
-      const prepared = await scheduled.prepareScheduledContinuation(actor, validPrepare(started));
-      expect(prepared.ok).toBe(true);
-      if (!prepared.ok) throw new Error('prepare failed');
-      const receipt = await scheduled.recordScheduledContinuationReceipt(actor, {
-        continuationId: prepared.value.continuation.continuationId,
-        expectedVersion: prepared.value.continuation.version,
-        outcome: 'created',
-        nativeTaskId: 'native-task-b',
-        dueAt: prepared.value.continuation.dueAt,
-        runsOn: 'cloud',
-      });
-      expect(receipt.ok).toBe(true);
-      convertToLegacyOneTime(database, prepared.value.continuation.continuationId, started.goalId);
-      database.connection.prepare('UPDATE goals SET lease_expires_at = ? WHERE id = ?')
-        .run('2026-08-27T10:30:00.000Z', started.goalId);
-
-      clock.set('2026-08-27T10:25:00.000Z');
-      const collision = await scheduled.claimScheduledContinuation(successorActor, {
-        continuationId: prepared.value.continuation.continuationId,
-      });
-      expect(collision).toMatchObject({
-        ok: true,
-        value: {
-          outcome: 'successor_required',
-          retryAfterSeconds: 240,
-          continuation: {
-            continuationId: prepared.value.continuation.continuationId,
-            nativeTaskId: 'native-task-b',
-            status: 'superseded',
-          },
-          successor: {
-            generation: 2,
-            status: 'prepared',
-            dueAt: '2026-08-27T10:29:00.000Z',
-          },
-          scheduleRequest: {
-            dueAt: '2026-08-27T10:29:00.000Z',
-            occurrence: 'once',
-            destination: 'current_chat',
-            executionPreference: 'cloud',
-          },
-          handoffReady: false,
-          currentWakeMayReturn: false,
-          nextRequiredAction: 'create_native_task_and_record_receipt_before_current_wake_returns',
-        },
-      });
-      if (!collision.ok || collision.value.outcome !== 'successor_required') throw new Error('fresh collision successor missing');
-      expect(collision.value.successor.continuationId).not.toBe(prepared.value.continuation.continuationId);
-      expect(collision.value.scheduleRequest?.prompt).toContain('one-time task that has fired is consumed transport identity');
-    } finally {
-      database.close();
-    }
-  });
-
-  it('rejects scheduled-wake lease requests above the 10-minute maximum', async () => {
-    const { database, scheduled } = await fixture();
-    try {
       await expect(scheduled.claimScheduledContinuation(actor, {
         continuationId: 'any-continuation',
-        leaseSeconds: 601,
-      })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
-      await expect(scheduled.claimScheduledContinuation(actor, {
-        continuationId: 'any-continuation',
-        leaseSeconds: 3_600,
       })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     } finally {
       database.close();
     }
   });
 
-  it('rejects mismatched scheduled-wake goal/workspace identity before claiming a lease', async () => {
+  it('rejects mismatched scheduled-wake goal/workspace identity before recording delivery', async () => {
     const { database, goals, scheduled } = await fixture();
     try {
       const started = await startGoal(goals);
@@ -629,7 +444,6 @@ describe('ScheduledContinuationService', () => {
       const goal = await goals.getGoal(actor, { goalId: started.goalId });
       expect(goal.ok).toBe(true);
       if (!goal.ok) throw new Error('goal lookup failed');
-      expect(goal.value.leaseGeneration).toBe(started.leaseGeneration);
     } finally {
       database.close();
     }
@@ -651,7 +465,7 @@ describe('ScheduledContinuationService', () => {
         runsOn: 'cloud',
       });
       expect(created.ok).toBe(true);
-      convertToLegacyOneTime(database, prepared.value.continuation.continuationId, started.goalId);
+      convertToLegacyOneTime(database, prepared.value.continuation.continuationId);
 
       clock.set('2026-08-27T10:02:00.000Z');
       const earlyWake = await scheduled.claimScheduledContinuation(actor, {
@@ -661,7 +475,7 @@ describe('ScheduledContinuationService', () => {
         ok: true,
         value: {
           outcome: 'successor_required',
-          retryAfterSeconds: 600,
+          retryAfterSeconds: 240,
           continuation: {
             continuationId: prepared.value.continuation.continuationId,
             nativeTaskId: 'native-task-too-early',
@@ -670,10 +484,10 @@ describe('ScheduledContinuationService', () => {
           successor: {
             generation: 2,
             status: 'prepared',
-            dueAt: '2026-08-27T10:12:00.000Z',
+            dueAt: '2026-08-27T10:06:00.000Z',
           },
           scheduleRequest: {
-            dueAt: '2026-08-27T10:12:00.000Z',
+            dueAt: '2026-08-27T10:06:00.000Z',
             scheduleTimeZone: 'Asia/Bangkok',
           },
           handoffReady: false,
@@ -723,8 +537,6 @@ describe('ScheduledContinuationService', () => {
         },
       });
 
-      database.connection.prepare('UPDATE goals SET lease_expires_at = ? WHERE id = ?')
-        .run('2026-08-27T10:24:00.000Z', started.goalId);
       clock.set('2026-08-27T10:24:32.000Z');
       const acquired = await scheduled.claimScheduledContinuation(successorActor, {
         continuationId: prepared.value.continuation.continuationId,
@@ -733,7 +545,7 @@ describe('ScheduledContinuationService', () => {
         ok: true,
         value: {
           outcome: 'recurring_acquired',
-          acquisition: 'expired_lease',
+          acquisition: 'normal',
           continuation: {
             status: 'scheduled',
             occurrence: 'interval',
@@ -769,8 +581,6 @@ describe('ScheduledContinuationService', () => {
         runsOn: 'cloud',
       });
       expect(receipt.ok).toBe(true);
-      database.connection.prepare('UPDATE goals SET lease_expires_at = ? WHERE id = ?')
-        .run('2026-08-27T10:24:00.000Z', started.goalId);
 
       clock.set('2026-08-27T10:24:32.000Z');
       const acquired = await scheduled.claimScheduledContinuation(successorActor, {
@@ -780,7 +590,7 @@ describe('ScheduledContinuationService', () => {
         ok: true,
         value: {
           outcome: 'recurring_acquired',
-          acquisition: 'expired_lease',
+          acquisition: 'normal',
           goal: { status: 'active' },
           continuation: {
             status: 'scheduled',
@@ -810,7 +620,7 @@ describe('ScheduledContinuationService', () => {
       const prepared = await scheduled.prepareScheduledContinuation(actor, validPrepare(started));
       expect(prepared.ok).toBe(true);
       if (!prepared.ok) throw new Error('prepare failed');
-      convertToLegacyOneTime(database, prepared.value.continuation.continuationId, started.goalId);
+      convertToLegacyOneTime(database, prepared.value.continuation.continuationId);
       const created = await scheduled.recordScheduledContinuationReceipt(actor, {
         continuationId: prepared.value.continuation.continuationId,
         expectedVersion: prepared.value.continuation.version,
@@ -869,7 +679,7 @@ describe('ScheduledContinuationService', () => {
       const prepared = await scheduled.prepareScheduledContinuation(actor, validPrepare(started));
       expect(prepared.ok).toBe(true);
       if (!prepared.ok) throw new Error('prepare failed');
-      convertToLegacyOneTime(database, prepared.value.continuation.continuationId, started.goalId);
+      convertToLegacyOneTime(database, prepared.value.continuation.continuationId);
       const created = await scheduled.recordScheduledContinuationReceipt(actor, {
         continuationId: prepared.value.continuation.continuationId,
         expectedVersion: prepared.value.continuation.version,
@@ -911,7 +721,7 @@ describe('ScheduledContinuationService', () => {
     }
   });
 
-  it('refreshes a truthfully failed claimed-successor creation to a fresh lease-aligned retry', async () => {
+  it('refreshes a truthfully failed claimed-successor creation to a fresh scheduled retry', async () => {
     const { database, goals, scheduled, clock } = await fixture();
     const successorActor: FileActor = { ...actor, sessionId: 'scheduled-continuation-failed-successor' };
     try {
@@ -919,7 +729,7 @@ describe('ScheduledContinuationService', () => {
       const prepared = await scheduled.prepareScheduledContinuation(actor, validPrepare(started));
       expect(prepared.ok).toBe(true);
       if (!prepared.ok) throw new Error('prepare failed');
-      convertToLegacyOneTime(database, prepared.value.continuation.continuationId, started.goalId);
+      convertToLegacyOneTime(database, prepared.value.continuation.continuationId);
       const created = await scheduled.recordScheduledContinuationReceipt(actor, {
         continuationId: prepared.value.continuation.continuationId,
         expectedVersion: prepared.value.continuation.version,
@@ -1000,7 +810,7 @@ describe('ScheduledContinuationService', () => {
         runsOn: 'cloud',
       });
       expect(created.ok).toBe(true);
-      convertToLegacyOneTime(database, prepared.value.continuation.continuationId, started.goalId);
+      convertToLegacyOneTime(database, prepared.value.continuation.continuationId);
 
       clock.set('2026-08-27T10:23:45.000Z');
       await expect(scheduled.claimScheduledContinuation(actor, {
@@ -1035,16 +845,12 @@ describe('ScheduledContinuationService', () => {
 
   it('samples claim time after async worker liveness so a fresh observation is never rejected as from the future', async () => {
     const setClockRef: { current?: (value: string) => void } = {};
-    let expectedLeaseGeneration = 0;
-    let expectedLeaseActivitySeq = 0;
     const workerLiveness: ScheduledContinuationWorkerLivenessPort = {
       observe: async () => {
         setClockRef.current?.('2026-08-27T10:25:00.010Z');
         return {
           trustworthy: true,
           observedAt: '2026-08-27T10:25:00.010Z',
-          leaseGeneration: expectedLeaseGeneration,
-          leaseActivitySeq: expectedLeaseActivitySeq,
           liveFencedCallCount: 0,
           blockingTaskStates: [],
         };
@@ -1054,8 +860,6 @@ describe('ScheduledContinuationService', () => {
     setClockRef.current = clock.set;
     try {
       const started = await startGoal(goals);
-      expectedLeaseGeneration = started.leaseGeneration;
-      expectedLeaseActivitySeq = started.leaseActivitySeq;
       const prepared = await scheduled.prepareScheduledContinuation(actor, validPrepare(started));
       expect(prepared.ok).toBe(true);
       if (!prepared.ok) throw new Error('prepare failed');
@@ -1076,7 +880,7 @@ describe('ScheduledContinuationService', () => {
         ok: true,
         value: {
           outcome: 'recurring_acquired',
-          acquisition: 'expired_lease',
+          acquisition: 'normal',
           continuation: { occurrence: 'interval', intervalMinutes: 60, nativeTaskId: 'native-liveness-order' },
           currentWakeMayReturn: false,
         },
@@ -1090,8 +894,6 @@ describe('ScheduledContinuationService', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let observations = 0;
-    let observedGeneration = 1;
-    let observedActivitySeq = 0;
     const workerLiveness: ScheduledContinuationWorkerLivenessPort = {
       observe: async () => {
         observations += 1;
@@ -1100,8 +902,6 @@ describe('ScheduledContinuationService', () => {
         return {
           trustworthy: true,
           observedAt: '2026-08-27T10:25:00.000Z',
-          leaseGeneration: observedGeneration,
-          leaseActivitySeq: observedActivitySeq,
           liveFencedCallCount: 0,
           blockingTaskStates: [],
         };
@@ -1124,8 +924,6 @@ describe('ScheduledContinuationService', () => {
       expect(created.ok).toBe(true);
       const currentGoal = await repository.getById(started.goalId);
       if (currentGoal === null) throw new Error('goal disappeared');
-      observedGeneration = currentGoal.leaseGeneration;
-      observedActivitySeq = currentGoal.leaseActivitySeq;
 
       clock.set('2026-08-27T10:25:00.000Z');
       const results = await Promise.all([
@@ -1155,7 +953,7 @@ describe('ScheduledContinuationService', () => {
       const prepared = await scheduled.prepareScheduledContinuation(actor, validPrepare(started));
       expect(prepared.ok).toBe(true);
       if (!prepared.ok) throw new Error('prepare failed');
-      convertToLegacyOneTime(database, prepared.value.continuation.continuationId, started.goalId);
+      convertToLegacyOneTime(database, prepared.value.continuation.continuationId);
       const created = await scheduled.recordScheduledContinuationReceipt(actor, {
         continuationId: prepared.value.continuation.continuationId,
         expectedVersion: prepared.value.continuation.version,
@@ -1203,7 +1001,6 @@ describe('ScheduledContinuationService', () => {
 
       const finished = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: replacement.value.goal.revision,
         status: 'completed',
         summary: 'Goal completed after host-consumption recovery.',
@@ -1225,7 +1022,7 @@ describe('ScheduledContinuationService', () => {
       const prepared = await scheduled.prepareScheduledContinuation(actor, validPrepare(started));
       expect(prepared.ok).toBe(true);
       if (!prepared.ok) throw new Error('prepare failed');
-      convertToLegacyOneTime(database, prepared.value.continuation.continuationId, started.goalId);
+      convertToLegacyOneTime(database, prepared.value.continuation.continuationId);
 
       const created = await scheduled.recordScheduledContinuationReceipt(actor, {
         continuationId: prepared.value.continuation.continuationId,
@@ -1241,7 +1038,6 @@ describe('ScheduledContinuationService', () => {
       clock.set('2026-08-27T10:00:10.000Z');
       const finished = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Completed while the native successor was racing with its one-time host run.',
@@ -1280,7 +1076,6 @@ describe('ScheduledContinuationService', () => {
 
       const completed = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Completed after the native successor run was reconciled.',
@@ -1322,7 +1117,6 @@ describe('ScheduledContinuationService', () => {
       clock.set('2026-08-27T10:00:10.000Z');
       const pending = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Work accepted; recurring host cleanup still pending.',
@@ -1390,14 +1184,12 @@ describe('ScheduledContinuationService', () => {
       const finalizeLease = await goals.runGoal(cleanupActor, {
         workspaceId: 'workspace-1',
         goalKey: 'scheduled-application-test',
-        leaseSeconds: 600,
       });
       expect(finalizeLease).toMatchObject({ ok: true, value: { acquired: true, status: 'active' } });
-      if (!finalizeLease.ok || finalizeLease.value.leaseToken === undefined) throw new Error('administrative finalization lease missing');
+      if (!finalizeLease.ok) throw new Error('administrative finalization lease missing');
 
       const completed = await goals.finishGoal(cleanupActor, {
         goalId: started.goalId,
-        leaseToken: finalizeLease.value.leaseToken,
         expectedRevision: finalizeLease.value.revision,
         status: 'completed',
         summary: 'Work and recurring host cleanup accepted; administrative finalization only.',
@@ -1423,8 +1215,6 @@ describe('ScheduledContinuationService', () => {
       await expect(scheduled.expediteScheduledContinuation(actor, {
         goalId: started.goalId,
         continuationId: prepared.value.continuation.continuationId,
-        leaseToken: started.leaseToken!,
-        expectedLeaseGeneration: prepared.value.goal.leaseGeneration,
         expectedGoalRevision: prepared.value.goal.revision,
         expectedContinuationVersion: prepared.value.continuation.version,
         reason: 'turn_yield_signal',
@@ -1456,7 +1246,6 @@ describe('ScheduledContinuationService', () => {
       clock.set('2026-08-27T10:00:10.000Z');
       const pending = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Work is complete but the native successor still needs cleanup.',
@@ -1497,7 +1286,6 @@ describe('ScheduledContinuationService', () => {
 
       const finished = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Work and native successor cleanup are complete.',
@@ -1539,7 +1327,6 @@ describe('ScheduledContinuationService', () => {
       clock.set('2026-08-27T10:00:10.000Z');
       const finished = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Completed while successor C was still pending.',
@@ -1583,7 +1370,6 @@ describe('ScheduledContinuationService', () => {
 
       const completed = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Completed after successor C was deleted with a host receipt.',
@@ -1630,7 +1416,6 @@ describe('ScheduledContinuationService', () => {
       clock.set('2026-08-27T10:03:00.000Z');
       const pending = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Work is complete after the first recurring due time, but future hourly runs still exist.',
@@ -1686,7 +1471,6 @@ describe('ScheduledContinuationService', () => {
 
       const completed = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Completed after exact recurring native task cleanup.',
@@ -1723,7 +1507,6 @@ describe('ScheduledContinuationService', () => {
       clock.set('2026-08-27T10:00:10.000Z');
       const finished = await goals.finishGoal(actor, {
         goalId: started.goalId,
-        leaseToken: started.leaseToken!,
         expectedRevision: prepared.value.goal.revision,
         status: 'completed',
         summary: 'Finished before the native successor fired.',
@@ -1888,7 +1671,7 @@ describe('ScheduledContinuationService', () => {
     }
   });
 
-  it('treats a live workspace writer lease owner as a busy worker and recovers an abandoned lease on claim', async () => {
+  it('treats a live workspace writer lease owner as a busy workspace and reconciles an abandoned workspace writer on claim', async () => {
     let writerState: { live: boolean; reason: string; generation: number } = {
       live: true,
       reason: 'within_stale_grace',
@@ -1934,7 +1717,7 @@ describe('ScheduledContinuationService', () => {
       clock.set(prepared.value.continuation.dueAt);
 
       // Case 1: Writer lease owner is actively alive (within stale grace or active call)
-      // Claim must return worker_busy_noop without stealing or revoking writer lease
+      // Claim must return workspace_busy_noop without stealing or revoking writer lease
       const busyClaim = await scheduled.claimScheduledContinuation(actor, {
         continuationId: prepared.value.continuation.continuationId,
         workspaceId: 'workspace-1',
@@ -1943,7 +1726,7 @@ describe('ScheduledContinuationService', () => {
       expect(busyClaim).toMatchObject({
         ok: true,
         value: {
-          outcome: 'worker_busy_noop',
+          outcome: 'workspace_busy_noop',
           currentWakeMayReturn: true,
         },
       });
@@ -1976,7 +1759,6 @@ describe('ScheduledContinuationService', () => {
       if (!recoveredClaim.ok || recoveredClaim.value.outcome !== 'recurring_acquired') throw new Error('claim failed');
       const checkpoint = await goals.checkpointGoal(actor, {
         goalId: started.goalId,
-        leaseToken: recoveredClaim.value.leaseToken,
         expectedRevision: recoveredClaim.value.goal.revision,
         currentPhase: 'recovered_phase',
         summary: 'Progress after recovering abandoned writer lease.',

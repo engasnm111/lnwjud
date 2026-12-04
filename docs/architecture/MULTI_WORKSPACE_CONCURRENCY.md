@@ -1,14 +1,10 @@
 # Multi-Workspace / Multi-Session Concurrency Upgrade
 
-Status: **complete; full verification passed**
+Status: **published 5.x implementation and verification record**
 Owner scope: lnwjud desktop, HTTP MCP, STDIO/tunnel MCP, activity/audit/logging  
 Primary invariant: **one lnwjud installation can serve many concurrent AI sessions and many workspaces while all user settings remain global.**
 
-The dated phase evidence below preserves the catalog counts that were measured
-at each historical checkpoint (including the earlier 214/208 baseline). The
-current v5.9.7 runtime contract is 286 total definitions, 274 advertised by
-default, and all 286 when Codex delegation plus Agent Swarm is enabled; see the current catalog and
-release checklist for the authoritative release count.
+The dated records preserve the measured catalog and concurrency evidence at each 5.x checkpoint. The current source's TypeScript tool inventory and Rust release checks are documented separately. [Tool contract](TOOL_CONTRACT.md) · [Release process](../development/RELEASE_PROCESS.md)
 
 ## Goal
 
@@ -226,9 +222,7 @@ is:
 ```
 
 `automation_status` and `automation_events` require the matching actor and
-workspace. Create/run/control/finalize additionally require the exact current
-root Goal lease and revision compare-and-swap; a same MCP session or Full Bypass
-authorization is not ownership proof. `blocking_job` milestones participate in
+workspace. Create checks the authenticated root Goal owner. Run, control, and finalize also check the exact root Goal ID and use compare-and-swap on the automation revision. `blocking_job` milestones participate in
 Goal liveness. `supporting_service` milestones remain observable but do not keep
 the Goal alive, and `cancelWithGoal` decides whether Goal cancellation owns their
 termination.
@@ -237,12 +231,9 @@ The only implemented provider is `shell`. Launch recovery binds the exact
 durable task ID and request digest. A reserved dispatch may launch only after
 exact absence is proven; a found task is reattached, and an unknown result stays
 `dispatched_unresolved` and blocked. These tools are excluded from generic
-`tool_batch` so a batch cannot obscure lease, revision, recovery, or evidence
-boundaries.
+`tool_batch` so a batch cannot obscure ownership, revision, and evidence checks.
 
-Automation never creates a scheduler entry. A rolling Goal continues through
-the one existing hourly recurring Native ChatGPT scheduled task, and automation
-adds only a bounded resume hint to that Goal's continuation state.
+Automation never creates a scheduler entry. An authorized Native ChatGPT Scheduled Task can deliver an hourly wake for the same Goal. Automation adds a bounded resume hint to that Goal’s continuation state.
 
 ## Implementation phases
 
@@ -601,9 +592,8 @@ the shared index, so zero visible tasks provides no terminal proof.
 For an authorized transfer, save the exact checkout, commands, validation,
 review findings, and pending work with `checkpoint_goal`. Stop or transfer any
 active work through the host, make scheduled continuation historical if
-configured, then release the goal lease with `releaseLease: true` and release the
-owned workspace writer lease. Use `session_handoff` with `workspaceId`, `goalId`,
-and `verifyTransfer: true`. The host checks tracked blocking jobs, fenced calls,
+configured, then release the owned workspace writer lease. Use `session_handoff` with `workspaceId`, `goalId`,
+and `verifyTransfer: true`. The host checks tracked blocking jobs, pending managed writes,
 the writer index, and the current HEAD and source digest. Transfer the resulting
 state only to the authorized executor. It must acquire its own writer lease
 and run the outstanding gates. Source changes require fresh evidence.

@@ -14,11 +14,11 @@ const ponytailSkillNames = [
 ] as const;
 
 describe('cross-platform desktop packaging', () => {
-  it('[version-contract] pins the product release to v5.9.7', async () => {
+  it('[version-contract] pins the product release to v6.0.0', async () => {
     const rootPackage = JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8')) as { version?: unknown };
     const desktopPackage = JSON.parse(await readFile(path.join(desktopRoot, 'package.json'), 'utf8')) as { version?: unknown };
-    expect(rootPackage.version).toBe('5.9.7');
-    expect(desktopPackage.version).toBe('5.9.7');
+    expect(rootPackage.version).toBe('6.0.0');
+    expect(desktopPackage.version).toBe('6.0.0');
   });
 
   it('[version-contract] keeps every workspace package and runtime version aligned', async () => {
@@ -41,12 +41,21 @@ describe('cross-platform desktop packaging', () => {
     }
     for (const packagePath of packagePaths) {
       const packageJson = JSON.parse(await readFile(packagePath, 'utf8')) as { version?: unknown };
-      expect(packageJson.version, packagePath).toBe('5.9.7');
+      expect(packageJson.version, packagePath).toBe('6.0.0');
     }
     const ipcContracts = await readFile(path.join(repositoryRoot, 'packages', 'ipc-contracts', 'src', 'index.ts'), 'utf8');
     const shared = await readFile(path.join(repositoryRoot, 'packages', 'shared', 'src', 'index.ts'), 'utf8');
-    expect(ipcContracts).toContain("APP_VERSION = '5.9.7'");
-    expect(shared).toContain("APP_VERSION = '5.9.7'");
+    expect(ipcContracts).toContain("APP_VERSION = '6.0.0'");
+    expect(shared).toContain("APP_VERSION = '6.0.0'");
+    const version = (JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8')) as { version: string }).version;
+    for (const [directory, name] of [
+      ['runtime', 'lnwjud-runtime'], ['desktop-preview', 'lnwjud-desktop-preview'], ['desktop', 'lnwjud-desktop'],
+    ] as const) {
+      for (const manifest of ['Cargo.toml', 'Cargo.lock']) {
+        const cargo = await readFile(path.join(repositoryRoot, 'native', directory, manifest), 'utf8');
+        expect(cargo.replace(/\r\n/g, '\n')).toContain(`name = "${name}"\nversion = "${version}"`);
+      }
+    }
   });
 
   it('[version-contract] keeps source-version and latest-published documentation explicit and aligned', async () => {
@@ -71,8 +80,7 @@ describe('cross-platform desktop packaging', () => {
       ['docs/INSTALL_MACOS.md', `v${version} native macOS release target`],
       ['.github/RELEASE_CHECKLIST.md', `**Current version:** \`v${version}\``],
       ['docs/development/PACKAGING_WINDOWS.md', `current v${version} packaging contract`],
-      ['docs/LNWJUD_CAPABILITIES.md', `lnwjud v${version}`],
-      ['docs/architecture/MULTI_WORKSPACE_CONCURRENCY.md', `current v${version} runtime contract`],
+      ['docs/LNWJUD_CAPABILITIES.md', `ใน source \`v${version}\` สำหรับตรวจ`],
       ['docs/architecture/TOOL_CONTRACT.md', `snapshot synchronized for \`v${version}\``],
       ['docs/architecture/UPGRADE_ARCHITECTURE.md', `checkpoint synchronized for \`v${version}\``],
       ['packages/application/src/agent-swarm-service.ts', `Agent swarm v${version} supports read_only access only`],
@@ -101,7 +109,7 @@ describe('cross-platform desktop packaging', () => {
       repository?: { type?: unknown; url?: unknown };
     };
 
-    expect(desktopPackage.description).toBe('Cross-platform local AI-agent runtime and MCP gateway with 298 total tool definitions.');
+    expect(desktopPackage.description).toBe('Cross-platform local AI-agent runtime and MCP gateway with 289 total tool definitions.');
     expect(desktopPackage.author).toBe('Adisorn');
     expect(desktopPackage.homepage).toBe('https://github.com/engasnm111/lnwjud#readme');
     expect(desktopPackage.repository).toEqual({ type: 'git', url: 'https://github.com/engasnm111/lnwjud.git' });
@@ -194,12 +202,7 @@ describe('cross-platform desktop packaging', () => {
     expect(config).toContain('from: ../../.agents/skills/lnwjud-scheduled-continuation');
     expect(config).toContain('to: agent-skills/lnwjud-scheduled-continuation');
     for (const skillName of ponytailSkillNames) {
-      expect(config).toContain(`from: ../../.agents/skills/${skillName}`);
-      expect(config).toContain(`to: agent-skills/${skillName}`);
-      const vendoredRoot = path.join(repositoryRoot, '.agents', 'skills', skillName);
-      await access(path.join(vendoredRoot, 'SKILL.md'));
-      await access(path.join(vendoredRoot, 'LICENSE'));
-      await access(path.join(vendoredRoot, 'SOURCE.md'));
+      expect(config).not.toContain(`to: agent-skills/${skillName}`);
     }
     expect(config).toContain('from: build/native-host/macos');
     expect(config).toContain('to: native-host/macos');

@@ -21,22 +21,25 @@ describe('019_native_automation migration', () => {
     roots.push(root);
     const filename = path.join(root, 'lnwjud.sqlite');
     const initial = new SqliteDatabase(filename);
-    initial.connection.prepare(`INSERT INTO workspaces (id, display_name, root_path, real_root_path, created_at)
-      VALUES (?, ?, ?, ?, ?)`).run('workspace-a', 'Workspace A', root, root, now);
-    const goals = new SqliteGoalRepository(initial);
-    const plan = { steps: [{ id: 'step-a', title: 'Step A', status: 'pending' as const }] };
-    await goals.acquire({
-      goalId: 'goal-a', workspaceId: 'workspace-a', goalKey: 'goal-a', ownerClientId: 'client-a', ownerSessionId: 'session-a',
-      objective: 'Upgrade safely', plan, leaseTokenHash: 'lease-hash', leaseSeconds: 600, now,
-    });
-    await goals.prepareScheduledContinuation({
-      continuationId: 'continuation-a', checkpointId: 'checkpoint-a', goalId: 'goal-a',
-      ownerClientId: 'client-a', ownerSessionId: 'session-a', leaseTokenHash: 'lease-hash', expectedRevision: 0,
-      plan, currentPhase: 'upgrade', summary: 'preserve schedule', stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [],
-      activeTaskIds: [], trackedTasks: [], dueAt: '2026-09-20T11:00:00.000Z', occurrence: 'interval', intervalMinutes: 60,
-      executionPreference: 'cloud', requestFingerprint: 'fingerprint-a', now,
-    });
-    initial.close();
+    try {
+      initial.connection.prepare(`INSERT INTO workspaces (id, display_name, root_path, real_root_path, created_at)
+        VALUES (?, ?, ?, ?, ?)`).run('workspace-a', 'Workspace A', root, root, now);
+      const goals = new SqliteGoalRepository(initial);
+      const plan = { steps: [{ id: 'step-a', title: 'Step A', status: 'pending' as const }] };
+      await goals.acquire({
+        goalId: 'goal-a', workspaceId: 'workspace-a', goalKey: 'goal-a', ownerClientId: 'client-a',
+        objective: 'Upgrade safely', plan, now,
+      });
+      await goals.prepareScheduledContinuation({
+        continuationId: 'continuation-a', checkpointId: 'checkpoint-a', goalId: 'goal-a',
+        ownerClientId: 'client-a', ownerSessionId: 'session-a', expectedRevision: 0,
+        plan, currentPhase: 'upgrade', summary: 'preserve schedule', stepUpdates: [], nextAction: 'continue', blockers: [], evidence: [],
+        activeTaskIds: [], trackedTasks: [], dueAt: '2026-09-20T11:00:00.000Z', occurrence: 'interval', intervalMinutes: 60,
+        executionPreference: 'cloud', requestFingerprint: 'fingerprint-a', now,
+      });
+    } finally {
+      initial.close();
+    }
 
     const raw = new DatabaseSync(filename);
     raw.exec('PRAGMA foreign_keys = OFF;');
@@ -113,11 +116,13 @@ describe('019_native_automation migration', () => {
       });
       const snapshot = await backup.create('manual');
       snapshotId = snapshot.id;
-      expect(snapshot.dataSchemaVersion).toBe(26);
+      expect(snapshot.dataSchemaVersion).toBe(27);
       expect(upgraded.connection.prepare("SELECT id FROM schema_migrations WHERE id = '025_goal_contract_compatibility'").get())
         .toEqual({ id: '025_goal_contract_compatibility' });
       expect(upgraded.connection.prepare("SELECT id FROM schema_migrations WHERE id = '026_goal_events'").get())
         .toEqual({ id: '026_goal_events' });
+      expect(upgraded.connection.prepare('PRAGMA table_info(goals)').all().map(row => row.name))
+        .not.toContain('lease_token_hash');
       await backup.scheduleRestore(snapshot.id);
     } finally {
       upgraded.close();

@@ -1,31 +1,19 @@
-# คู่มือใช้งาน lnwjud v5.9.7 (ภาษาไทย)
+# คู่มือใช้งาน lnwjud v6.0.0 (ภาษาไทย)
 
 lnwjud คือ cross-platform local AI-agent runtime / MCP gateway สำหรับให้ ChatGPT, Codex และ MCP client อื่นทำงานกับเครื่องของคุณ เช่น อ่าน/ค้น/แก้ไฟล์, Git, รันโปรเซส และเครื่องมือพัฒนาอื่น ๆ โดยงานจริงยังทำบนเครื่องของคุณ ความสามารถ Windows-only เช่น WSL, Registry และ Windows Sandbox จะไม่แสดงเป็นพร้อมใช้งานบน macOS/Linux
 
-คู่มือนี้อัปเดตตาม source `v5.9.7`; public release `v5.9.7` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v5.9.7)
+คู่มือนี้อัปเดตตาม source `v6.0.0` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release `v5.9.7` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v5.9.7)
 
-> สำหรับผู้ใช้ package ของ lnwjud **ไม่ต้องติดตั้ง Node.js และไม่ต้องดาวน์โหลด `tunnel-client` เอง** ตัว build จาก source `v5.8.1` รวม official OpenAI `tunnel-client v0.0.16` ที่ตรงกับ OS/architecture พร้อม SHA-256/provenance ส่วน release รุ่นก่อนหน้าอาจ bundle เวอร์ชันต่างกัน ให้ยึดหลักฐานของไฟล์ที่ดาวน์โหลดจริง
+รุ่น Rust ใช้ Tauri เปิดหน้า React Agent Control Center เดิม การทดสอบแบบแยกข้อมูลบน Windows ครอบคลุมการติดตั้งใหม่และการอัปเกรดโปรไฟล์ 5.x ทั้งแบบ flat และ slots โปรแกรมทำงานบนโปรไฟล์ใหม่พร้อมสำรองข้อมูลที่ตรวจ SHA-256 แล้ว เมื่อย้อนกลับ ระบบคืนทางลัดและตัวเปิด MCP เดิมพร้อมเก็บโปรไฟล์ทั้งสองไว้ [การทดสอบตัวติดตั้ง Windows](development/PACKAGING_WINDOWS.md)
 
-## Auto Updater v5.9.2: ติดตั้งอัปเดตได้จากในแอป ด้วยการยืนยันหนึ่งครั้ง
+โหมด **Auto** ของรุ่น Rust ตรวจสอบและดาวน์โหลด OpenAI หรือ Cloudflare tunnel dependency ที่ขาดให้ตรงสถาปัตยกรรม โหมด **Manual** เก็บพาธที่ผู้ใช้ตั้งไว้ หากเตรียมไฟล์อัปเดตแล้วและ Tunnel กำลังทำงาน โปรแกรมจะรอให้ผู้ใช้ยืนยันก่อนรีสตาร์ต Tunnel การเผยแพร่รุ่น Rust ยังต้องผ่านการทดสอบความสามารถ Desktop และ MCP ที่คงไว้ รวมถึงการติดตั้งทดสอบจากผู้ใช้ [ขั้นตอนเผยแพร่](development/RELEASE_PROCESS.md)
 
-v5.9.2 ใช้ **ปุ่มเลขเวอร์ชันมุมซ้ายบนเพียงจุดเดียว** สำหรับตรวจ GitHub Releases ดาวน์โหลดแพ็กเกจรุ่นใหม่ และขอให้ยืนยันเวอร์ชันเป้าหมายหนึ่งครั้ง เมื่อยืนยันแล้ว lnwjud จะรอให้งานที่กำลังทำจบ หยุด Tunnel ตรวจไฟล์ที่ดาวน์โหลดด้วย SHA-256 ที่บันทึกไว้ตอนดาวน์โหลด ติดตั้งแบบ Silent ผ่านตัวติดตั้งของแพลตฟอร์ม แล้วเปิดแอปใหม่ให้เอง UAC หรือสิทธิ์ของระบบปฏิบัติการยังต้องอนุญาตตามปกติ
+แพ็กเกจที่เผยแพร่แล้วมี runtime สำหรับ Desktop และตัวเปิด MCP ในตัว ผู้ใช้จึงเปิดแอปได้โดยไม่ต้องติดตั้ง Node.js แยกหรือดาวน์โหลด `tunnel-client` เอง ให้ยึดเวอร์ชันและหลักฐานของไฟล์บนหน้า Release ที่ดาวน์โหลดจริง
 
-การติดตั้งอัตโนมัติแบบ zero-click (ติดตั้งเองเมื่อปิดโปรแกรมโดยไม่มีการยืนยัน) ยัง **ปิดอยู่** และ macOS ยังไม่มีการปล่อยไบนารีจนกว่าการทดสอบ native containment ของ #216 จะผ่าน Windows Setup ใช้ `latest.yml` ส่วน Portable ใช้ `portable.yml` และแทนที่ไฟล์ตัวเองแทนการใช้ตัวติดตั้ง
-
-## ข้อจำกัดและสถานะรับมอบ v5.9.0
-
-Issue #213–#217 และ #219 ยังไม่รับมอบครบทั้งชุด โดย #216 ยังขาด native containment ที่ควบคุม process ลูกซึ่งหลุด process group บน macOS ได้อย่างปลอดภัย ปัจจุบัน macOS จึงปฏิเสธ durable shell และ managed process writer ใหม่ก่อนเปิด process และเก็บ reservation ที่ยังพิสูจน์ไม่ได้ ส่วน Windows ยังต้องตรวจ installer และบริการจากโค้ดสุดท้าย ดู [สถานะรับมอบและหลักฐานตามรุ่น](codebase/2026-10-20-v5.9.0-issues-213-217-acceptance.md)
-
-## Ponytail สำหรับงานเขียนโค้ด (รวมใน Source v5.9.0)
-
-Source รุ่น v5.9.0 มี Skill แบบเอกสารของ [Ponytail v5.3.2](https://github.com/DietrichGebert/ponytail/releases/tag/v5.3.2) รุ่น Stable ล่าสุด ณ 21 ตุลาคม 2026 ครบ 6 รายการ ได้แก่ `ponytail`, `ponytail-review`, `ponytail-audit`, `ponytail-debt`, `ponytail-gain` และ `ponytail-help` โดยตรึง Commit และ MIT License เพื่อให้ตรวจสอบแหล่งที่มาได้ ไม่ติดตั้ง Hook หรือสคริปต์ภายนอกโดยอัตโนมัติ
-
-โหมดเริ่มต้นคือ **OFF** ผู้ใช้เลือก Lite, Full หรือ Ultra ได้ผ่านการตั้งค่าที่รองรับ โดยลำดับการตั้งค่าคือ **Goal > Workspace > Global** โหมด Ponytail ไม่ข้าม Writer Lease หรือข้อบังคับความปลอดภัย การทดสอบการทำงานบนแพ็กเกจที่ติดตั้งยังเป็นส่วนหนึ่งของ Release Acceptance v5.9.0 และ **ไม่ได้ถือว่าผ่าน** เพียงเพราะมี Skill อยู่ใน Source อ่านรายละเอียดได้ใน [คู่มือ Ponytail](PONYTAIL.md)
-
-คู่มือ target ใหม่:
+คู่มือติดตั้งแพ็กเกจที่เผยแพร่แล้ว
 
 - [ติดตั้งบน macOS 13+](INSTALL_MACOS.md) (arm64/x64)
-- [ติดตั้งบน Linux](INSTALL_LINUX.md) (Ubuntu 24.04 LTS x64; arm64 เป็น preview ที่ใช้ artifact ตรงสถาปัตยกรรม)
+- [ติดตั้งบน Linux](INSTALL_LINUX.md) (Ubuntu 24.04 LTS x64 และ arm64)
 
 ทั้งสามระบบใช้ core MCP/Workspace ชุดเดียวกันและเลือก provider ตาม host ตอน
 เริ่มโปรแกรม ส่วน WSL, Registry, Windows Sandbox, Windows PDF installer และ
@@ -40,7 +28,7 @@ Outlook/COM ยังคงเป็น Windows-only และจะรายง
 
 - Windows 10/11 x64
 - macOS 13+ arm64/x64
-- Linux x64 บน Ubuntu 24.04 LTS (Linux arm64 มี artifact แยก แต่ยังเป็น preview)
+- Linux x64 หรือ arm64 บน Ubuntu 24.04 LTS
 
 สำหรับ v4.11.0 ตัวโปรแกรมแยก compatibility profile ตามระบบ: Windows 10 x64 ใช้ software rendering เป็นค่าเริ่มต้นเพื่อลดปัญหาหน้าจอ Electron/Chromium ค้าง, วาดไม่ครบ หรือบาง control กดไม่ได้บน GPU/driver รุ่นเก่า ส่วน Windows 11 x64 ยังใช้ hardware acceleration ตามปกติ
 
@@ -57,7 +45,7 @@ Outlook/COM ยังคงเป็น Windows-only และจะรายง
 - การโหลด ZIP `tunnel-client` เอง
 - การพิมพ์ `tunnel-client init` ใน PowerShell เอง
 
-Windows release ปัจจุบันเป็น **x64 เท่านั้น** ไม่รองรับ Windows 32-bit และไม่ได้ทำ target สำหรับ Windows 7/8/8.1. macOS มี package arm64/x64 และ Linux มี package x64 พร้อม Linux arm64 preview ที่ต้องเลือก artifact ให้ตรงสถาปัตยกรรม
+Windows release ปัจจุบันเป็น **x64 เท่านั้น** ไม่รองรับ Windows 32-bit และไม่ได้ทำ target สำหรับ Windows 7/8/8.1. macOS มี package arm64/x64 และ Linux มีแพ็กเกจ x64 และ arm64 ให้เลือกตามสถาปัตยกรรม
 
 Node.js, pnpm และ Git จำเป็นเฉพาะกรณีพัฒนา/build จาก source ตามหัวข้อท้ายเอกสาร
 
@@ -87,11 +75,10 @@ Portable ของ lnwjud หมายถึง **ตัวโปรแกรม
 
 ### ตรวจและติดตั้งอัปเดตตามชนิดแพ็กเกจ
 
-- Windows Setup และ Portable ใช้ metadata คนละไฟล์ คือ `latest.yml` และ `portable.yml` ตามลำดับ ไฟล์เหล่านี้แยกช่องทางของแพ็กเกจ แต่ไม่ได้ยืนยันว่าติดตั้งอัปเดตอัตโนมัติได้
-- macOS ใช้ `latest-mac.yml` และ Linux AppImage ใช้ `latest-linux.yml` สำหรับ x64 กับ `latest-linux-arm64.yml` สำหรับ arm64 ส่วน DEB ใช้ package manager
-- ค่า **ตรวจอัปเดตอัตโนมัติ** และ **ดาวน์โหลดอัปเดตอัตโนมัติ** ควบคุมการตรวจและดาวน์โหลด ไม่ได้สั่งติดตั้ง
-- เมื่อตัวอัปเดตดาวน์โหลดเสร็จแล้ว ให้กด version badge เพื่อสั่งติดตั้งด้วยตนเอง หากแพ็กเกจนั้นรองรับการติดตั้ง
-- การติดตั้งอัตโนมัติยังปิดอยู่ทุกแพ็กเกจ และการอัปเดตที่เซ็นจริง การเปิดโปรแกรมใหม่ การตรวจสุขภาพ และ rollback ยังไม่ผ่านการรับมอบ ห้ามถือว่าการสร้าง metadata หรือการดาวน์โหลดเป็นผลทดสอบครบวงจร
+- Native Windows Setup: กดเลขเวอร์ชันครั้งเดียวเพื่อให้โปรแกรมตรวจรุ่นใหม่ ดาวน์โหลด Setup จาก GitHub Release ทางการ และตรวจ SHA-256 กับขนาดที่ GitHub ระบุ จากนั้นรอให้งานที่กำลังทำอยู่เสร็จ ปิด Desktop, MCP/Tunnel และ STDIO ของโปรไฟล์เดียวกันเอง เรียก Setup แบบ silent และเปิดรุ่นที่ลงทะเบียนใหม่กลับขึ้นมา ไม่ต้องกด Next หรือยืนยันการปิดซ้ำ
+- การตรวจอัปเดตตามกำหนดเวลาไม่เริ่มติดตั้งเอง ต้องมีการกดเลขเวอร์ชันจากผู้ใช้ก่อน หากงานจริงยังไม่หยุดภายในเวลาที่กำหนด หรือพบ Runtime อื่นที่ไม่สามารถยืนยันว่า idle ได้ จะไม่บังคับฆ่า process หรือเปลี่ยนไฟล์ติดตั้ง
+- Windows อาจแสดง UAC เพื่ออนุญาตให้ติดตั้งใน Program Files ตามสิทธิ์ระบบปฏิบัติการ ไม่ใช่หน้าต่างยืนยันของ lnwjud ไม่ต้องซื้อใบรับรอง Code Signing แต่ release ต้องมี GitHub asset digest ที่ตรวจสอบได้
+- Portable, macOS, Linux และการรันแบบโปรไฟล์ทดสอบยังเปิดหน้าดาวน์โหลด GitHub แทนการติดตั้ง silent การทดสอบจริงจาก stable release รุ่นหนึ่งไปอีกรุ่นหนึ่งต้องมี asset รุ่นใหม่ที่เผยแพร่แล้ว ไม่ถือว่าการสร้างไฟล์ Setup เพียงอย่างเดียวเป็นผลทดสอบครบวงจร
 
 ข้อมูลและ Settings ต่อผู้ใช้ Windows ใช้ชุดเดิมทั้ง Installer และ Portable
 
@@ -249,6 +236,10 @@ ChatGPT → OpenAI Secure MCP Tunnel → bundled tunnel-client → lnwjud Deskto
 
 หน้า **บันทึกการทำงาน / Work Log** แสดง TASK / RESULT / ERROR พร้อม Workspace และ Session เพื่อแยกงานหลายแชท/หลายโปรเจกต์
 
+ใน Native Runtime รุ่น 6.0.0 รายการใหม่ของ shell, project runner, Git และ managed process เก็บรายละเอียดที่เกี่ยวข้อง เช่น คำสั่ง, executable, arguments, working directory, exit code, timeout, stdout/stderr หรือ process log แบบจำกัดขนาด กดดูเพิ่มเพื่ออ่านหลายบรรทัด ค้นหา คัดลอก หรือส่งออกข้อมูลที่บันทึกไว้ได้ การแก้ไฟล์จะแสดงพาธ จำนวน bytes/บรรทัด และตัวอย่างข้อความก่อน–หลังแบบจำกัดขนาดเมื่อไม่พบลักษณะข้อมูลอ่อนไหว ไม่เก็บเนื้อหาไฟล์ที่เขียนทั้งหมด
+
+คำสั่งและผลลัพธ์ที่ตรวจพบลักษณะ credential จะถูกละไว้ทั้งฟิลด์ การตรวจนี้เป็น best-effort ไม่สามารถรับประกันว่าจะตรวจพบความลับทุกรูปแบบ ข้อมูลละเอียดถูกเก็บใน local audit database และอาจอยู่ในไฟล์ export/backup ที่ผู้ใช้สร้าง ควรตรวจข้อมูลก่อนแชร์ ไม่ควรใส่ความลับลงในคำสั่งหรือ output โดยตรง ประวัติที่เคยเก็บเพียงจำนวน bytes ไม่สามารถกู้ข้อความเดิมย้อนหลังจาก Work Log ได้
+
 ตั้งแต่ v4.61.0 เมื่อเริ่มพิมพ์ค้นหา Work Log ระบบจะตรึงรายการเป็น snapshot ณ ตอนเริ่มค้นหา ข้อความใหม่ที่เข้ามาจะไม่แทรกหรือดันผลลัพธ์ให้กระโดดระหว่างค้นหา; เมื่อล้างคำค้นจึงกลับไปแสดง feed ล่าสุดทันที. Live Logs ทุกแท็บใช้พฤติกรรมเดียวกัน และปุ่ม **Pause** จะตรึง feed จริง ๆ; **Follow** จะกลับไปรับรายการใหม่เมื่อไม่มีคำค้นค้างอยู่. ตั้งแต่ v4.62.0 snapshot จะตรึงข้อมูล Workspace ที่ใช้กรอง/แสดงผลไปพร้อมกันด้วย จึงไม่เกิดการโหลด full-detail search ซ้ำทุกครั้งที่ dashboard refresh ขณะกำลังค้นหา
 
 ใน v4.11.0:
@@ -269,7 +260,7 @@ v4.11.0 เพิ่มเครื่องมือ `run_goal`, `get_goal`, `c
 
 - Goal ถูกเก็บใน SQLite ด้วย `workspaceId + goalKey` ที่คงที่
 - checkpoint เป็นประวัติ append-only และแต่ละการแก้ state ใช้ revision compare-and-swap เพื่อกันสอง turn เขียนทับกัน
-- lease มี timeout และ takeover หลัง expiry ตามปกติ แต่ recurring mainline สามารถกู้ still-valid stale lease ใน hourly tick เดิมได้หลัง bounded stale-heartbeat grace 60 วินาที เมื่อ trustworthy liveness ยืนยันว่าไม่มี live fenced call และไม่มี `blocking_job` ที่ running/unknown; raw lease token ไม่ถูกเก็บลงฐานข้อมูล มีเฉพาะ SHA-256 hash
+- Durable Goal เก็บแผน งานที่ติดตาม Checkpoint และหลักฐานการทำงาน สิทธิ์ลงมือแก้ไขใช้การยืนยันตัวตนและสิทธิ์ Workspace ของแต่ละคำสั่ง
 - owner ผูกกับ stable MCP `clientId` จึง resume ต่อได้แม้ session/tunnel reconnect เปลี่ยนไป แต่ client อื่นไม่สามารถแย่ง goal ได้
 - `get_goal_plan` แสดง authoritative plan และ `update_goal_plan` อัปเดต plan/step progress ชุดเดียวกันที่ Watcher ใช้แสดงผล ดังนั้นเมื่อสถานะ step เปลี่ยนต้องอัปเดตทันที ไม่สร้าง planner หรือ progress state แยกอีกชุด
 - `trackedTasks` เป็นรูปแบบใหม่ที่เก็บความสัมพันธ์ระหว่าง goal กับงานพื้นหลัง โดยแต่ละรายการมี `taskId`, `provider` (`process`/`codex`/`shell`), `role` (`blocking_job` หรือ `supporting_service`) และ `cancelWithGoal`. เฉพาะ `blocking_job` เท่านั้นที่ใช้ตัดสิน liveness; service กลาง เช่น MariaDB ไม่ block continuation และไม่ถูกยกเลิกเว้นแต่ระบุว่า goal เป็นเจ้าของ lifecycle. `activeTaskIds` ยังรับได้เพื่อ backward compatibility และจะถูก decode เป็น legacy blocking job แบบ conservative
@@ -281,13 +272,13 @@ v4.11.0 เพิ่มเครื่องมือ `run_goal`, `get_goal`, `c
 
 ### ใช้ recurring Native ChatGPT watchdog ตัวเดียวต่อ durable goal
 
-ตั้งแต่ v4.53.0 `prepare_scheduled_continuation` จะ checkpoint แล้ว **ensure recurring Native ChatGPT watchdog เพียง 1 ตัว** ต่อ active durable goal. Watchdog ใหม่ใช้ `occurrence=interval`, `intervalMinutes=60`, current chat และ request cloud execution. ถ้าไม่ระบุ `successorDelayMinutes` รอบแรกจะอยู่ที่ประมาณ 60 นาที; ค่า legacy 2–25 นาทีที่ยังส่งมาได้จะเปลี่ยนเฉพาะ **first firing** เท่านั้น แต่ cadence หลังจากนั้นยังเป็นทุก 1 ชั่วโมง. `dueAt` ของ recurring row จึงเป็นเวลารอบแรก ไม่ใช่ handoff deadline และไม่ตัด lease 600 วินาทีของ worker ที่กำลังทำงาน. ถ้ามี v4.52.x one-time watchdog เดิมที่ยัง live อยู่ ระบบจะ reuse ตัวเดิมจนเป็น historical ก่อนและห้ามสร้าง recurring ซ้อน. หลัง host สร้าง task ต้อง record native task ID กับ dueAt จริงทันที; `runsOn: cloud` ใช้ได้เมื่อ host ยืนยันจริง ส่วน host ที่ยืนยัน task/schedule แต่ไม่เปิด execution mode ให้เก็บ `unverified`. ถ้า host คืน explicit lookup/dispatch failure เช่น `Resource not found` ที่พิสูจน์ว่า create ยังไม่ dispatch ให้ re-resolve Native Scheduled Task operation จาก host surface ปัจจุบัน 1 ครั้งและ retry exact operation เดิม 1 ครั้ง; ambiguous possible-success ห้าม retry. ถ้ายังสร้างไม่ได้ให้ record `create_failed` ตามจริงและคง goal เป็น `active` เพราะ scheduler transport degradation ไม่ใช่ผลลัพธ์ของงาน. ห้าม fallback ไป lnwjud scheduler, Windows Task Scheduler, cron, shell timer, DOM/browser automation หรือ scheduler ภายนอก.
+ตั้งแต่ v4.53.0 `prepare_scheduled_continuation` จะ checkpoint แล้ว **ensure recurring Native ChatGPT watchdog เพียง 1 ตัว** ต่อ active durable goal. Watchdog ใหม่ใช้ `occurrence=interval`, `intervalMinutes=60`, current chat และ request cloud execution. ถ้าไม่ระบุ `successorDelayMinutes` รอบแรกจะอยู่ที่ประมาณ 60 นาที; ค่า legacy 2–25 นาทีที่ยังส่งมาได้จะเปลี่ยนเฉพาะ **first firing** เท่านั้น แต่ cadence หลังจากนั้นยังเป็นทุก 1 ชั่วโมง. `dueAt` ของ recurring row จึงเป็นเวลารอบแรก ไม่ใช่ handoff deadline. ถ้ามี v4.52.x one-time watchdog เดิมที่ยัง live อยู่ ระบบจะ reuse ตัวเดิมจนเป็น historical ก่อนและห้ามสร้าง recurring ซ้อน. หลัง host สร้าง task ต้อง record native task ID กับ dueAt จริงทันที; `runsOn: cloud` ใช้ได้เมื่อ host ยืนยันจริง ส่วน host ที่ยืนยัน task/schedule แต่ไม่เปิด execution mode ให้เก็บ `unverified`. ถ้า host คืน explicit lookup/dispatch failure เช่น `Resource not found` ที่พิสูจน์ว่า create ยังไม่ dispatch ให้ re-resolve Native Scheduled Task operation จาก host surface ปัจจุบัน 1 ครั้งและ retry exact operation เดิม 1 ครั้ง; ambiguous possible-success ห้าม retry. ถ้ายังสร้างไม่ได้ให้ record `create_failed` ตามจริงและคง goal เป็น `active` เพราะ scheduler transport degradation ไม่ใช่ผลลัพธ์ของงาน. ห้าม fallback ไป lnwjud scheduler, Windows Task Scheduler, cron, shell timer, DOM/browser automation หรือ scheduler ภายนอก.
 
-เมื่อ recurring Scheduled turn ตื่นขึ้น ต้องเรียก `claim_scheduled_continuation` เป็น **lnwjud action แรกก่อน mutation**. ตั้งแต่ v5.5.0 การอ่านสถานะ blocking task ระหว่างตรวจ worker liveness มีเวลารอแบบ bounded; ถ้า provider ไม่ตอบจะคืนสถานะ `unknown` แบบ fail-closed แทนการปล่อย `claim_scheduled_continuation` ค้างไม่มีกำหนด และจะไม่ถือว่า task หายเพื่อแย่ง lease อย่างไม่ปลอดภัย. Mainline v4.53 มีผลลัพธ์สำคัญดังนี้: `recurring_acquired` = ได้ lease ใหม่และทำงานต่อโดยใช้ native task ID เดิม; `worker_busy_noop` = มี worker/blocking work อยู่หรือ liveness ยังไม่แน่นอน ให้คืนตัวโดยไม่ mutate และไม่แตะ Scheduled Task; `already_claimed` = true concurrent/stale duplicate ที่ observation ยังตามหลัง lease acquisition เดิมอยู่เท่านั้น; การมี runKey ของ tick เดิมอย่างเดียว **ห้าม** ใช้สรุปว่ามี worker และ same-interval retry ที่เห็น lease ปัจจุบันต้องตรวจ liveness/stale recovery ต่อ; `terminal_cleanup_required` = ทำ cleanup เท่านั้น ห้าม resume งาน และต้องทำ exact recurring task ให้ non-runnable; `terminal_noop` = ไม่มีงานให้ทำ. Recurring tick ปกติ **ห้ามสร้าง successor, ห้าม consume task, ห้าม retime cadence**. ทุก mutation ที่ได้ `recurring_acquired` ต้องแนบ `goalLease` token/generation ของ run ปัจจุบัน. Full Bypass ไม่ข้าม durable-goal ownership fence. ถ้า lease ยังไม่หมดแต่ trustworthy liveness ยืนยันว่าไม่มี live fenced call และไม่มี blocking job ที่ running/unknown แล้ว และ heartbeat เก่ากว่า bounded stale-recovery grace 60 วินาที ระบบต้อง takeover เป็น `recurring_acquired`/`orphan_recovered` **ใน hourly tick เดิมทันที** ห้ามรอ lease หมด ห้ามรอ probe รอบชั่วโมงถัดไป และห้ามสร้าง native task ใหม่. `orphan_probe_noop` เหลือไว้เฉพาะ compatibility กับข้อมูล pre-hardening เท่านั้น. สำหรับ historical `occurrence=once` จึงยังคง two-probe orphan fence และ path `acquired`, `successor_required`, `reschedule_required`, consumed receipt กับ fresh one-time successor ตาม compatibility v4.52.x.
+เมื่อ Scheduled Task รายชั่วโมงทำงาน ให้เรียก `claim_scheduled_continuation` พร้อม continuation ID, Goal ID และ workspace ID เดิม หากได้ `recurring_acquired` ให้อ่าน Checkpoint ล่าสุดและทำงานที่ผู้ใช้อนุญาตต่อ หากได้ `workspace_busy_noop` หรือ `already_claimed` ให้จบการปลุกครั้งนั้นโดยเก็บ task เดิมไว้ หากได้ `terminal_cleanup_required` ให้ยกเลิกหรือปิด Schedule ตัวเดิมผ่าน Native Scheduled Task และบันทึก receipt เมื่ออัปเดต Goal ให้ใช้ revision ปัจจุบัน การตรวจสิทธิ์ Workspace และ process ownership ยังคงทำงานตามปกติ
 
-Worker ของ recurring v4.53 เป็นแบบ **work-conserving**: `checkpoint_goal` มีไว้บันทึก progress ไม่ใช่คำสั่งจบรอบ. หลัง checkpoint ปกติ worker ต้องทำงานที่ยังมีประโยชน์ต่อใน turn เดิม; transient status/log/result/poll error ต้อง retry/re-resolve ก่อน, background task ที่ terminal แล้วต้องอ่านผลและจัดการต่อทันที, และ lease 600 วินาทีไม่ใช่เวลาสูงสุดของการทำงาน—ถ้า lease หมดระหว่าง run ให้ reacquire goal เดิมอย่างปลอดภัยแล้วทำต่อเมื่อไม่มี owner ใหม่ที่ live. ChatGPT host ไม่รับประกันรอบละ 22/25 นาที แต่ worker ไม่ควรหยุดเองเพียงเพราะ checkpoint หรือ tool สะดุดชั่วคราว.
+`checkpoint_goal` บันทึกความคืบหน้าและงานที่ต้องติดตาม หลัง checkpoint ให้ทำงานที่ยังมีประโยชน์ต่อใน turn เดิม หากอ่านสถานะหรือผลของงานพื้นหลังไม่สำเร็จ ให้ตรวจจาก provider เดิมอีกครั้ง เมื่อได้ผล terminal ให้อ่านผลจริงก่อนตัดสินใจดำเนินงานต่อ.
 
-`expedite_scheduled_continuation` ใน v4.53 ใช้ได้เฉพาะ **historical `occurrence=once` ที่ยัง pending** เท่านั้น; recurring `occurrence=interval` ห้าม expedite เพราะ cadence ถูกล็อกไว้ทุก 1 ชั่วโมงและ host contract ไม่มี immediate-run operation ที่พิสูจน์ได้. ระหว่างมี `trackedTasks` ให้ bounded wait เฉพาะ `blocking_job` จนอ่าน terminal result จริง ห้ามสรุป completion จาก progress log. เมื่อ acceptance ครบจริง, durable plan ทุก step เป็น `completed`, `blockers` ว่าง, ไม่มี blocking task ค้าง และถ้า Engineering Harness มีผล required engineering gates/review findings ต้องผ่านหรือ resolve จาก evidence จริง จึงเรียก `finish_goal(status: completed)` ได้; `failed`/`blocked` ต้องเป็นผลลัพธ์ของงานจริง ไม่ใช่ทางหนีจาก `create_failed` หรือ `Resource not found`. ถ้า `finish_goal` คืน `status=active` กับ `completionState=pending_native_cleanup`, ต้องทำ **exact recurring native task เดิม** ให้ non-runnable ผ่าน host operation ที่ expose จริง: prefer true delete; ถ้ามีเพียง disable ให้ใช้ host-confirmed disable และ record operation/state ตามจริง. การที่ recurring task ยิงไปหนึ่งรอบ **ไม่ใช่** consumed cleanup proof และห้ามใช้ `consumed` เพื่อปิด interval task. ถ้า hourly wake รอบถัดไปพบ `terminal_cleanup_required` ให้ทำ cleanup อย่างเดียว ห้าม resume goal work. หลัง cleanup ถ้า lease ของ worker ที่เริ่ม completion หมดแล้ว ให้ `run_goal` ด้วย workspace/goalKey เดิมเพื่อ reacquire lease สำหรับ **administrative finalization เท่านั้น** และห้ามกลับไปทำ workspace work จากนั้นเรียก `finish_goal` ซ้ำทันทีและอ่าน `get_goal` จนยืนยัน terminal ก่อนรายงานสำเร็จ. ใช้เฉพาะ Native ChatGPT Scheduled Tasks; ห้าม lnwjud scheduler, Windows Task Scheduler, `schtasks.exe`, cron, shell timer, browser automation หรือ undocumented OpenAI API.
+`expedite_scheduled_continuation` ใน v4.53 ใช้ได้เฉพาะ **historical `occurrence=once` ที่ยัง pending** เท่านั้น; recurring `occurrence=interval` ห้าม expedite เพราะ cadence ถูกล็อกไว้ทุก 1 ชั่วโมงและ host contract ไม่มี immediate-run operation ที่พิสูจน์ได้. ระหว่างมี `trackedTasks` ให้ bounded wait เฉพาะ `blocking_job` จนอ่าน terminal result จริง ห้ามสรุป completion จาก progress log. เมื่อ acceptance ครบจริง, durable plan ทุก step เป็น `completed`, `blockers` ว่าง, ไม่มี blocking task ค้าง และถ้า Engineering Harness มีผล required engineering gates/review findings ต้องผ่านหรือ resolve จาก evidence จริง จึงเรียก `finish_goal(status: completed)` ได้; `failed`/`blocked` ต้องเป็นผลลัพธ์ของงานจริง ไม่ใช่ทางหนีจาก `create_failed` หรือ `Resource not found`. ถ้า `finish_goal` คืน `status=active` กับ `completionState=pending_native_cleanup`, ต้องทำ **exact recurring native task เดิม** ให้ non-runnable ผ่าน host operation ที่ expose จริง: prefer true delete; ถ้ามีเพียง disable ให้ใช้ host-confirmed disable และ record operation/state ตามจริง. การที่ recurring task ยิงไปหนึ่งรอบ **ไม่ใช่** consumed cleanup proof และห้ามใช้ `consumed` เพื่อปิด interval task. ถ้า hourly wake รอบถัดไปพบ `terminal_cleanup_required` ให้ทำ cleanup อย่างเดียว ห้าม resume goal work. หลัง cleanup ให้อ่าน Goal revision ล่าสุด เรียก `finish_goal` ซ้ำ แล้วอ่าน `get_goal` เพื่อยืนยันว่า Goal จบจริงก่อนรายงาน. ใช้เฉพาะ Native ChatGPT Scheduled Tasks; ห้าม lnwjud scheduler, Windows Task Scheduler, `schtasks.exe`, cron, shell timer, browser automation หรือ undocumented OpenAI API.
 
 ## 8A. Engineering Harness — Senior coding workflow
 
@@ -310,11 +301,11 @@ Engineering Harness เป็น workflow สำหรับงานเขี�
 6. Requirement ใหม่จะเพิ่ม `userIntentRevision` และทำให้เฉพาะ gate ที่ได้รับผลกระทบเป็น `stale`; งานที่พิสูจน์แล้วและไม่เกี่ยวข้องยังคงอยู่
 7. `finish_goal(completed)` จะถูกบล็อกถ้ายังมี required gate Pending/Running/Failed/Blocked/Stale หรือมี blocking review finding ที่ยังไม่ resolve
 
-ตั้งแต่ source v5.8.5 การ resume Goal เดิมจะ reconcile workflow classification และ gate contract จาก acquired snapshot ภายใต้ Goal lease แม้ policy digest ไม่เปลี่ยน. Gate ที่สัญญาไม่เปลี่ยนจะเก็บ evidence ที่ยังใช้ได้ ส่วน gate ที่เปลี่ยนจะกลับเป็น stale. การตรวจ source, deployment ที่มีอยู่ หรือ release history แบบอ่านอย่างเดียวไม่ใช่คำสั่งให้ deploy หรือ release; ระบุ action ปลายทางแยกให้ชัดเมื่อร้องขอ delivery.
+ตั้งแต่ source v5.8.5 การ resume Goal เดิมจะ reconcile workflow classification และ gate contract จาก Goal snapshot และ revision ปัจจุบัน แม้ policy digest ไม่เปลี่ยน. Gate ที่สัญญาไม่เปลี่ยนจะเก็บ evidence ที่ยังใช้ได้ ส่วน gate ที่เปลี่ยนจะกลับเป็น stale. การตรวจ source, deployment ที่มีอยู่ หรือ release history แบบอ่านอย่างเดียวไม่ใช่คำสั่งให้ deploy หรือ release; ระบุ action ปลายทางแยกให้ชัดเมื่อร้องขอ delivery.
 
 หน้า Settings แสดง Effective policy, เหตุผลที่ Harness inactive, Task kind, Risk, Phase, Next action และ Required checks พร้อมสถานะ **Pending / Running / Passed / Failed / Blocked / Needs re-check**. สี/สถานะ Passed ต้องมาจากหลักฐานจริง ไม่ใช่เพราะมีข้อความสรุปว่า “เสร็จแล้ว”.
 
-**ขอบเขต enforcement ใน v5.7.0:** first-party development routes ถูก guard เชิงกล แต่ `mcp_call` ไป external MCP, Office ทั่วไป, web และ native UI routes ยังเป็น advisory ของ Engineering Harness และยังคงใช้ permission/security control เดิมของ lnwjud. Engineering Harness ไม่ได้เพิ่มสิทธิ์และไม่ข้าม Active Project, Recovery, approval, Full Bypass semantics หรือ rolling `goalLease` ownership fence.
+**ขอบเขต enforcement ใน v5.7.0:** first-party development routes ถูก guard เชิงกล แต่ `mcp_call` ไป external MCP, Office ทั่วไป, web และ native UI routes ยังเป็น advisory ของ Engineering Harness และยังคงใช้ permission/security control เดิมของ lnwjud. Engineering Harness ไม่ได้เพิ่มสิทธิ์และไม่ข้าม Active Project, Recovery, approval, Full Bypass semantics.
 
 การเปิด Harness หรือเปิด Preview ของ project profile **ไม่เขียนไฟล์โปรเจกต์, ไม่ commit/push/deploy และไม่สร้าง Scheduled Task เอง**. Scheduled continuation เป็นการตัดสินใจแยกต่างหากของผู้ใช้; ถ้าผู้ใช้ปิด scheduler ต้องทำงานต่อแบบ manual/durable โดยไม่เปิดกลับเอง.
 
@@ -347,9 +338,9 @@ Profile หลัก:
 - **Desktop Full Bypass** — ใช้กับ Desktop HTTP MCP และ Secure Tunnel
 - **STDIO Full Bypass** — ใช้กับ direct local STDIO เท่านั้น
 
-ทั้งคู่เริ่มต้นเป็น OFF และเปิดได้เฉพาะเมื่อ profile ของ transport นั้นเป็น Full. เมื่อ OFF งานทั่วไปของ Full Access ไม่ถาม แต่ tool ที่กำหนดว่าต้องยืนยันเสมอ, deletion/data loss, destructive command, protected path, Active Project/Strict Roots และ `goalLease` ยังใช้ policy/approval ปกติ.
+ทั้งคู่เริ่มต้นเป็น OFF และเปิดได้เฉพาะเมื่อ profile ของ transport นั้นเป็น Full. เมื่อ OFF งานทั่วไปของ Full Access ไม่ถาม แต่ tool ที่กำหนดว่าต้องยืนยันเสมอ, deletion/data loss, destructive command, protected path, Active Project/Strict Roots ยังคงใช้ policy/approval ปกติ.
 
-เมื่อ ON lnwjud จะไม่ถามอีกและข้าม application-level confirmation, native host approval, profile/command policy, always-confirm tools, Active Project/allowed roots/protected path และ `goalLease`. Absolute path หรือ cwd นอกโปรเจกต์ส่งต่อได้โดยไม่ถาม แต่ relative traversal ยังเป็น input ผิด. Work Log/Audit จะแสดง `FULL BYPASS ON` / `authorizationMode: full_bypass` โดยไม่ปลอมว่าผู้เรียกส่ง `userConfirmed: true`.
+เมื่อ ON lnwjud จะไม่ถามอีกและข้าม application-level confirmation, native host approval, profile/command policy, always-confirm tools, Active Project/allowed roots/protected path. Absolute path หรือ cwd นอกโปรเจกต์ส่งต่อได้โดยไม่ถาม แต่ relative traversal ยังเป็น input ผิด. Work Log/Audit จะแสดง `FULL BYPASS ON` / `authorizationMode: full_bypass` โดยไม่ปลอมว่าผู้เรียกส่ง `userConfirmed: true`.
 
 Full Bypass ไม่ได้ทำให้ Windows ACL/UAC, antivirus, file lock, schema/input validation, file/process existence, process ownership, runtime ที่หาย, API credential, remote service หรือ child MCP policy หายไป. การแก้/ลบนอก workspace อาจถาวรเพราะไม่มี Recovery Trash/checkpoint.
 
@@ -433,38 +424,8 @@ lnwjud-mcp-stdio.cmd --workspace E:\projects\my-app
 
 ครั้งแรกต้องระบุ `--workspace` (หรือเพิ่มโปรเจกต์ไว้ก่อน) ระบบจะไม่เดา drive เริ่มต้นจาก `C:`/home/current directory
 
-launcher ใช้ packaged Electron host และไม่ต้องลง Node.js system-wide
+สำหรับรุ่นเผยแพร่ 5.9.7 launcher ใช้ Electron host; สำหรับ source 6.0.0 launcher ใช้ `lnwjud-runtime.exe --mcp-stdio` โดยตรง ทั้งสองแบบไม่ต้องลง Node.js system-wide สำหรับการใช้งาน MCP ที่ติดตั้งแล้ว
 
-## 15. Build จาก source
+## 15. Build Rust จาก source
 
-เฉพาะนักพัฒนา:
-
-- Windows 10/11 x64
-- Node.js 24.x
-- Git
-- Corepack
-- pnpm 10.15.0 ตาม repo
-
-```powershell
-git clone https://github.com/engasnm111/lnwjud.git
-Set-Location .\lnwjud
-corepack enable
-corepack pnpm@10.15.0 install --frozen-lockfile
-corepack pnpm@10.15.0 typecheck
-corepack pnpm@10.15.0 test
-corepack pnpm@10.15.0 build
-corepack pnpm@10.15.0 package:windows
-```
-
-`package:windows`, `package:macos` และ `package:linux` จะเลือกและดาวน์โหลด official OpenAI tunnel-client v0.0.16 สำหรับ **OS/architecture target นั้น** เท่านั้น ตรวจ SHA-256/provenance/version ที่ pin ไว้ แล้ว bundle binary เข้า package อัตโนมัติ ถ้า target tuple ไม่ตรงหรือหลักฐานไม่ผ่าน build จะหยุดทันที End user ที่ใช้ release ไม่ต้องทำขั้นตอนนี้
-
-ไฟล์ที่ได้จะอยู่ที่:
-
-```text
-apps/desktop/dist/installers/lnwjud-Setup-5.9.7.exe
-apps/desktop/dist/installers/lnwjud-Portable-5.9.7.exe
-apps/desktop/dist/installers/latest.yml
-apps/desktop/dist/installers/portable.yml
-```
-
-ดูรายละเอียด architecture/tool catalog เพิ่มเติมที่ `README.md`, `docs/mcp/MCP_TOOL_CATALOG.md` และ `docs/architecture/`
+ทำตามขั้นตอนใน [คู่มือ build Rust Desktop](../FULL_README.md#build-the-rust-desktop-from-source) เพื่อเปิดแอปด้วยโปรไฟล์แยกสำหรับทดสอบ จากนั้นใช้ [คู่มือแพ็กเกจ Windows](development/PACKAGING_WINDOWS.md) เพื่อตรวจตัวติดตั้งและการย้อนกลับ รุ่นที่เผยแพร่แล้วมีขั้นตอน build จาก tag ของตัวเอง [Build the published 5.x reference](../FULL_README.md#build-the-published-5x-reference)

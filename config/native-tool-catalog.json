@@ -1,0 +1,406 @@
+{
+  "schemaVersion": 1,
+  "version": "6.0.0",
+  "tools": [
+    {
+      "name": "affected_modules",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "call_hierarchy",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "cancel_scheduled_continuation",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "capabilities",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "checkpoint_goal",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "claim_scheduled_continuation",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "context_expand",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "dependency_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "edit_file",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "engineering_get_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "engineering_inspect_diff",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "engineering_prepare_task",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "engineering_start_task",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "find_definition",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "find_implementations",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "find_references",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "finish_goal",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "get_goal",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "get_scheduled_continuation",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "git",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "git_blame_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "git_diff",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "git_history_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "git_log",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "git_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "list_checkpoints",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "list_goals",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "live_logs_query",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "live_logs_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "permission_check",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "permission_profile",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "prepare_scheduled_continuation",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "process_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "process_logs",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "process_start",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "process_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "process_stop",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "project_build",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "project_lint",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "project_test",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "project_typecheck",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "read_file",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "read_file_page",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "read_file_page_continue",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "read_files",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "record_scheduled_continuation_receipt",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "repo_map",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "restore_checkpoint",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "review_changes",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "revise_goal_intent",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "route_intent",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "run_goal",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "search_files",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "search_text",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "shell",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "symbol_search",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "tool_aliases",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "tool_categories",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "tool_describe",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "tool_dynamic_filter",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "tool_function_find",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "tool_schema_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "tool_search",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "type_search",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "update_goal_acceptance",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_context_continue",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_full_scan",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_full_scan_continue",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_index",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_index_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_info",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_snapshot",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_tree",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_writer_lease_acquire",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_writer_lease_release",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_writer_lease_renew",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_writer_lease_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "write_file",
+      "permission": "WRITE",
+      "scope": "default"
+    }
+  ]
+}

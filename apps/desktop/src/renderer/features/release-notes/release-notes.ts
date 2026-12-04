@@ -1,4 +1,5 @@
 import type { MessageKey } from '../../i18n/messages.js';
+import nativeRelease from './v6.0.0.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
   readonly id: string;
@@ -20,6 +21,28 @@ export interface ReleaseNote {
 }
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: nativeRelease.version,
+    categories: [
+      {
+        id: 'experience',
+        titleKey: 'whatsNew.category.experience',
+        items: [
+          { id: 'windows-desktop', titleKey: 'whatsNew.600.runtime.title', descriptionKey: 'whatsNew.600.runtime.description', badge: 'improved' },
+          { id: 'removed-extensions', titleKey: 'whatsNew.600.extensions.title', descriptionKey: 'whatsNew.600.extensions.description', badge: 'improved' },
+        ],
+      },
+      {
+        id: 'safety',
+        titleKey: 'whatsNew.category.safety',
+        items: [
+          { id: 'native-tunnel-updates', titleKey: 'whatsNew.600.tunnel.title', descriptionKey: 'whatsNew.600.tunnel.description', badge: 'improved' },
+          { id: 'windows-upgrade', titleKey: 'whatsNew.600.windowsUpgrade.title', descriptionKey: 'whatsNew.600.windowsUpgrade.description', badge: 'fixed' },
+          { id: 'durable-goals', titleKey: 'whatsNew.600.durableGoals.title', descriptionKey: 'whatsNew.600.durableGoals.description', badge: 'improved' },
+        ],
+      },
+    ],
+  },
   {
     version: '5.9.7',
     categories: [

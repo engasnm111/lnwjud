@@ -61,15 +61,13 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
             workspaceId: input.workspaceId,
             goalKey: input.goalKey,
             objective: input.objective,
-            ...(input.leaseSeconds === undefined ? {} : { leaseSeconds: input.leaseSeconds }),
           });
           if (!resumed.ok) return resumed;
           const resumedGoal = resumed.value;
-          const leaseToken = resumedGoal.leaseToken;
-          if (!resumedGoal.acquired || leaseToken === undefined) return ok(resumedGoal);
+          if (!resumedGoal.acquired) return ok(resumedGoal);
           let current = resumedGoal;
           const existingEngineering = resumedGoal.engineering;
-          const releaseAcquiredLease = (summary: string, failureDetail: string): ReturnType<typeof goals.checkpointGoal> => {
+          const checkpointPreparationFailure = (summary: string, failureDetail: string): ReturnType<typeof goals.checkpointGoal> => {
             const previousResumeContext = resumedGoal.lastCheckpoint?.resumeContext ?? {
               changedFiles: [],
               commands: [],
@@ -117,7 +115,6 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
             }
             return goals.checkpointGoal(context.actor, {
               goalId: resumedGoal.goalId,
-              leaseToken,
               expectedRevision: resumedGoal.revision,
               expectedUserIntentRevision: resumedGoal.userIntentRevision,
               currentPhase: resumedGoal.currentPhase,
@@ -128,12 +125,11 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
               evidence: resumedGoal.lastCheckpoint?.evidence ?? [],
               trackedTasks: resumedGoal.trackedTasks,
               resumeContext,
-              releaseLease: true,
             });
           };
           if (existingEngineering === undefined) {
-            const released = await releaseAcquiredLease(
-              'Released Engineering Harness lease because the acquired goal metadata was missing.',
+            const released = await checkpointPreparationFailure(
+              'Recorded Engineering preparation failure because the acquired goal metadata was missing.',
               'The acquired Engineering Harness goal is missing its metadata.',
             );
             return released.ok ? err(appError('INTERNAL_ERROR', 'Acquired Engineering Harness goal is missing its metadata')) : released;
@@ -141,8 +137,8 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
           if (input.scopedPath === undefined && existingEngineering.scopedPath !== effectiveScopedPath) {
             const acquiredScopePrepared = await preparation.prepare(input.workspaceId, input.objective, existingEngineering.scopedPath);
             if (!acquiredScopePrepared.ok) {
-              const released = await releaseAcquiredLease(
-                'Released Engineering Harness lease after acquired-scope preparation failed.',
+              const released = await checkpointPreparationFailure(
+                'Recorded Engineering preparation failure after acquired-scope preparation failed.',
                 `Acquired-scope Engineering preparation failed (${acquiredScopePrepared.error.code}): ${acquiredScopePrepared.error.message}`,
               );
               return released.ok ? acquiredScopePrepared : released;
@@ -152,8 +148,8 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
             continuingThroughProjectOptOut = !prepared.value.policy.enabled && prepared.value.policy.source === 'project';
             if (!prepared.value.policy.enabled && !continuingThroughProjectOptOut) {
               const inactive = err(appError('INVALID_INPUT', `Engineering Harness is inactive: ${prepared.value.policy.reasons.join(' ')}`));
-              const released = await releaseAcquiredLease(
-                'Released Engineering Harness lease because the acquired scope is no longer enabled.',
+              const released = await checkpointPreparationFailure(
+                'Recorded Engineering preparation failure because the acquired scope is no longer enabled.',
                 `Acquired-scope Engineering preparation is disabled: ${prepared.value.policy.reasons.join(' ')}`,
               );
               return released.ok ? inactive : released;
@@ -165,7 +161,6 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
             const checkpointDetails = engineeringMetadataCheckpointDetails(existingEngineering, reconciled, resumedGoal.lastCheckpoint?.resumeContext ?? undefined);
             const checkpointed = await goals.checkpointGoal(context.actor, {
               goalId: resumedGoal.goalId,
-              leaseToken,
               expectedRevision: resumedGoal.revision,
               expectedUserIntentRevision: resumedGoal.userIntentRevision,
               currentPhase: resumedGoal.currentPhase,
@@ -179,8 +174,8 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
               engineering: reconciled,
             });
             if (!checkpointed.ok) {
-              const released = await releaseAcquiredLease(
-                'Released Engineering Harness lease after metadata reconciliation failed.',
+              const released = await checkpointPreparationFailure(
+                'Recorded Engineering preparation failure after metadata reconciliation failed.',
                 `Engineering metadata reconciliation failed (${checkpointed.error.code}): ${checkpointed.error.message}`,
               );
               return released.ok ? checkpointed : released;
@@ -190,7 +185,6 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
           return ok({
             ...current,
             acquired: true,
-            leaseToken,
             engineeringTask: {
               goalId: current.goalId,
               policyDigest: current.engineering?.policyDigest ?? prepared.value.policy.policyDigest,
@@ -208,10 +202,9 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
           objective: input.objective,
           plan: { steps: prepared.value.workflow.workflow.map((step) => ({ id: step.id, title: step.title })) },
           engineering: engineeringGoalMetadata(prepared.value.policy.policyDigest, prepared.value.workflow, effectiveScopedPath),
-          ...(input.leaseSeconds === undefined ? {} : { leaseSeconds: input.leaseSeconds }),
         });
         if (!started.ok) return started;
-        if (!started.value.acquired || started.value.leaseToken === undefined) return ok(started.value);
+        if (!started.value.acquired) return ok(started.value);
         return ok({
           ...started.value,
           engineeringTask: {
@@ -286,7 +279,7 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
       permission: 'EXECUTE',
       annotations: { readOnlyHint: false, destructiveHint: false },
       inputSchema: engineeringBuildArtifactSchema,
-      handler: async (input, signal, authorization, internal) => context.services.engineeringCapture === undefined ? missingService() : context.services.engineeringCapture.start(context.actor, { ...input, goalLease: internal?.checkedInvocation?.goalLease ?? input.goalLease }, signal, authorization),
+      handler: async (input, signal, authorization) => context.services.engineeringCapture === undefined ? missingService() : context.services.engineeringCapture.start(context.actor, input, signal, authorization),
     }),
     defineTool({
       name: 'engineering_complete_build',
@@ -294,7 +287,7 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
       permission: 'WRITE',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       inputSchema: engineeringCaptureHandleSchema,
-      handler: async (input, _signal, _authorization, internal) => context.services.engineeringCapture === undefined ? missingService() : context.services.engineeringCapture.complete(context.actor, { ...input, goalLease: internal?.checkedInvocation?.goalLease ?? input.goalLease }),
+      handler: async (input) => context.services.engineeringCapture === undefined ? missingService() : context.services.engineeringCapture.complete(context.actor, input),
     }),
     defineTool({
       name: 'engineering_upload_worker',
@@ -302,7 +295,7 @@ export function engineeringTools(context: McpToolContext): McpToolDefinition[] {
       permission: 'EXECUTE',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       inputSchema: engineeringUploadWorkerSchema,
-      handler: async (input, _signal, _authorization, internal) => context.services.engineeringCapture === undefined ? missingService() : context.services.engineeringCapture.uploadWorker(context.actor, { ...input, goalLease: internal?.checkedInvocation?.goalLease ?? input.goalLease }),
+      handler: async (input) => context.services.engineeringCapture === undefined ? missingService() : context.services.engineeringCapture.uploadWorker(context.actor, input),
     }),
   ];
 }

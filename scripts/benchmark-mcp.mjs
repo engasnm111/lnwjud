@@ -1,10 +1,13 @@
 /* global AbortController, Buffer, clearTimeout, fetch, process, setTimeout */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -31,6 +34,7 @@ function parseArgs(args) {
     retries: defaultRetries,
     timeoutMs: defaultTimeoutMs,
     outputPath: defaultOutputPath,
+    nativeExecutable: null,
     json: false,
   };
 
@@ -51,6 +55,10 @@ function parseArgs(args) {
       options.outputPath = path.resolve(repositoryRoot, value);
     } else if (arg === '--no-output') {
       options.outputPath = null;
+    } else if (arg === '--native-executable') {
+      const value = args[++index];
+      if (value === undefined || value.trim().length === 0) throw new Error('--native-executable requires a path');
+      options.nativeExecutable = path.resolve(value);
     } else if (arg === '--json') {
       options.json = true;
     } else if (arg === '--help' || arg === '-h') {
@@ -87,6 +95,7 @@ function printUsage() {
     '  --output <path>   Markdown output path (default: docs/benchmarks/BASELINE.md)',
     '  --no-output       Print the report without writing a file',
     '  --json            Print machine-readable JSON instead of Markdown',
+    '  --native-executable <path>  Run the shared scenarios with the Rust runtime',
   ].join('\n') + '\n');
 }
 
@@ -95,6 +104,23 @@ async function runBenchmark(options) {
   let runtime;
   let server;
   try {
+    if (options.nativeExecutable !== null) {
+      server = await startNativeBenchmark(options.nativeExecutable, fixture);
+      const client = new McpHttpClient(server.endpoint, options.timeoutMs, options.retries, server.token);
+      const discovery = await client.discover();
+      const response = await client.request('tools/call', { name: 'workspace_list', arguments: {} });
+      const workspace = response.result?.structuredContent?.workspaces?.[0];
+      if (typeof workspace?.id !== 'string') throw new Error('The native benchmark workspace could not be identified');
+      const available = new Set(discovery.tools.map((tool) => tool.name));
+      const scenarios = buildScenarios(workspace.id).filter((scenario) =>
+        scenario.steps.every((step) => available.has(step.tool)));
+      const scenarioReports = [];
+      for (const scenario of scenarios) {
+        scenarioReports.push(await runScenario(client, scenario, options.runs));
+      }
+      return benchmarkReport(options, client, discovery, scenarioReports,
+        'loopback Streamable HTTP (native Rust runtime, bearer authentication)');
+    }
     const [{ createStdioMcpRuntime }, { startMcpHttp }, { SqliteDatabase, SqliteWorkspaceRepository }, { WorkspaceService }] = await Promise.all([
       import(pathToFileURL(path.join(repositoryRoot, 'apps', 'cli', 'dist', 'runtime', 'stdio-mcp-runtime.js')).href),
       import('@lnwjud/mcp-server'),
@@ -125,7 +151,17 @@ async function runBenchmark(options) {
       scenarioReports.push(await runScenario(client, scenario, options.runs));
     }
 
-    return {
+    return benchmarkReport(options, client, discovery, scenarioReports,
+      'loopback Streamable HTTP (legacy-compatible claim-less MCP route)');
+  } finally {
+    await server?.close().catch(() => undefined);
+    await runtime?.close().catch(() => undefined);
+    await rm(fixture.rootPath, { recursive: true, force: true });
+  }
+}
+
+async function benchmarkReport(options, client, discovery, scenarioReports, transport) {
+  return {
       generatedAt: new Date().toISOString(),
       repository: {
         branch: await readGitValue(['branch', '--show-current']),
@@ -135,7 +171,7 @@ async function runBenchmark(options) {
         node: process.version,
         platform: process.platform,
         arch: process.arch,
-        transport: 'loopback Streamable HTTP (legacy-compatible claim-less MCP route)',
+        transport,
         bind: '127.0.0.1 (ephemeral port)',
         fixture: 'temporary synthetic repository; deleted after the run',
       },
@@ -155,11 +191,45 @@ async function runBenchmark(options) {
       },
       scenarios: scenarioReports,
       totals: summarizeTotals(scenarioReports, discovery, client),
-    };
-  } finally {
-    await server?.close().catch(() => undefined);
-    await runtime?.close().catch(() => undefined);
-    await rm(fixture.rootPath, { recursive: true, force: true });
+  };
+}
+
+async function startNativeBenchmark(executable, fixture) {
+  const token = randomBytes(32).toString('hex');
+  const tokenFile = path.join(fixture.rootPath, 'native-token');
+  await writeFile(tokenFile, token, { mode: 0o600 });
+  const child = spawn(executable, ['--data-path', fixture.dataPath, '--workspace', fixture.workspacePath,
+    '--listen', '127.0.0.1:0', '--http-token-file', tokenFile], {
+    windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  const lines = createInterface({ input: child.stderr });
+  const close = async () => {
+    lines.close();
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
+      child.kill();
+      await exited;
+    }
+  };
+  try {
+    await once(child, 'spawn');
+    const endpoint = await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('The native MCP listener did not start')), 15000);
+      lines.on('line', (line) => {
+        const address = /lnwjud MCP listening at (http:\/\/127\.0\.0\.1:\d+\/mcp)/.exec(line)?.[1];
+        if (address === undefined) return;
+        clearTimeout(deadline);
+        resolve(address);
+      });
+      lines.once('close', () => {
+        clearTimeout(deadline);
+        reject(new Error('The native MCP listener exited during startup'));
+      });
+    });
+    return { endpoint, token, close };
+  } catch (error) {
+    await close();
+    throw error;
   }
 }
 
@@ -380,10 +450,11 @@ function summarizeTotals(scenarios, discovery, client) {
 }
 
 class McpHttpClient {
-  constructor(endpoint, timeoutMs, maxRetries) {
+  constructor(endpoint, timeoutMs, maxRetries, token = null) {
     this.endpoint = endpoint;
     this.timeoutMs = timeoutMs;
     this.maxRetries = maxRetries;
+    this.token = token;
     this.nextId = 1;
     this.sessionId = null;
     this.protocolRequests = 0;
@@ -391,7 +462,7 @@ class McpHttpClient {
 
   async discover() {
     const initialize = await this.request('initialize', {
-      protocolVersion: '2026-07-28',
+      protocolVersion: this.token === null ? '2026-07-28' : '2025-11-25',
       capabilities: {},
       clientInfo: { name: 'lnwjud-baseline-benchmark', version: '1.0.0' },
     });
@@ -451,6 +522,7 @@ class McpHttpClient {
         const headers = {
           accept: 'application/json, text/event-stream',
           'content-type': 'application/json',
+          ...(this.token === null ? {} : { authorization: `Bearer ${this.token}`, 'mcp-protocol-version': '2025-11-25' }),
           ...(this.sessionId === null ? {} : { 'mcp-session-id': this.sessionId }),
         };
         const response = await fetch(this.endpoint, {

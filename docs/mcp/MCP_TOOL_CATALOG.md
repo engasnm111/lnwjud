@@ -2,10 +2,7 @@
 
 Target protocol: MCP `2026-07-28` using TypeScript SDK v2.
 
-Current runtime registry: **242 total tool definitions**, with **235 advertised by default**
-and **all 242 advertised when the six `codex_*` delegation tools plus `agent_swarm_run` are enabled**. Those seven Codex/Agent Swarm definitions are opt-in; every other current first-party definition is present in normal `tools/list` and reports dependency/setup state truthfully at runtime. The historical 184-tool
-snapshot remains a compatibility baseline; the narrative below is intentionally
-not a complete generated list.
+This narrative records the 5.x tool contracts and earlier examples. The generated TypeScript list is the compatibility inventory for the current source. A Rust profile reports its available tools through `tools/list` according to the provider and policy settings. Release evidence checks every retained name and behavior against that compatibility inventory. [Generated tool contract](../architecture/TOOL_CONTRACT.md) · [Published v5.9.7 catalog](https://github.com/engasnm111/lnwjud/blob/v5.9.7/docs/architecture/TOOL_CONTRACT.md)
 
 All tools return structured JSON-compatible output plus concise text where useful. Tool catalog order is deterministic. Desktop MCP uses the selected permission profile. Packaged standalone/headless STDIO keeps `full` as its backward-compatible default but supports `safe`, `balanced`, `full`, and `custom`; Secure Tunnel uses the running Desktop MCP permission profile and Active Project.
 

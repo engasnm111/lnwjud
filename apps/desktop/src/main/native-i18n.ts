@@ -1,12 +1,18 @@
 ﻿import type { UiLocale, UpdateStatus } from '@lnwjud/ipc-contracts';
 
 export interface NativeMessages {
+  readonly tunnelUpdateTitle: string;
+  readonly tunnelUpdateDownloaded: (version: string) => string;
+  readonly tunnelUpdateRestartQuestion: string;
+  readonly tunnelUpdateLater: string;
+  readonly tunnelUpdateRestart: string;
   readonly trayOpen: string;
   readonly trayCheckUpdates: string;
   readonly trayQuit: string;
   readonly trayTooltip: string;
   readonly updaterUnavailablePackagedOnly: string;
   readonly updaterUnavailablePlatform: string;
+  readonly updaterUnavailableFeed: string;
   readonly updaterUnavailableMacosUnsigned: string;
   readonly updaterDownloadOpenFailed: string;
   updaterDownloadPackage(version: string): string;
@@ -65,8 +71,14 @@ const th: NativeMessages = {
   trayCheckUpdates: 'ตรวจอัปเดต',
   trayQuit: 'ปิดโปรแกรม',
   trayTooltip: 'lnwjud — ทำงานเบื้องหลัง',
+  tunnelUpdateTitle: 'อัปเดต Tunnel',
+  tunnelUpdateDownloaded: (version) => `ดาวน์โหลด Tunnel ${version} แล้ว`,
+  tunnelUpdateRestartQuestion: 'เริ่ม Tunnel ใหม่เพื่อใช้อัปเดตตอนนี้ไหม?',
+  tunnelUpdateLater: 'ภายหลัง',
+  tunnelUpdateRestart: 'เริ่ม Tunnel ใหม่',
   updaterUnavailablePackagedOnly: 'ระบบอัปเดตทำงานในแอปที่ติดตั้งจาก Release',
   updaterUnavailablePlatform: 'รูปแบบการติดตั้งนี้ให้ระบบปฏิบัติการจัดการอัปเดตเอง จึงปิดการอัปเดตอัตโนมัติของ lnwjud',
+  updaterUnavailableFeed: 'ชุดติดตั้งนี้ไม่มีข้อมูลแหล่งอัปเดต ให้ตรวจรุ่นล่าสุดจากหน้า GitHub Releases ของ lnwjud',
   updaterUnavailableMacosUnsigned: 'macOS เวอร์ชันนี้ใช้ลายเซ็น ad-hoc ที่อัปเดตข้ามเวอร์ชันไม่ได้ กรุณาดาวน์โหลดจาก GitHub Releases แล้วติดตั้งทับด้วยตนเอง (ข้อมูลเดิมไม่ถูกลบ)',
   updaterDownloadOpenFailed: 'เปิดลิงก์ดาวน์โหลดจาก GitHub ไม่สำเร็จ กรุณาตรวจอัปเดตอีกครั้ง',
   updaterDownloadPackage: (version) => `พบ v${version} กดอีกครั้งเพื่อดาวน์โหลดแพ็กเกจสำหรับเครื่องนี้จาก GitHub`,
@@ -125,8 +137,14 @@ const en: NativeMessages = {
   trayCheckUpdates: 'Check for Updates',
   trayQuit: 'Quit',
   trayTooltip: 'lnwjud — running in background',
+  tunnelUpdateTitle: 'Tunnel update',
+  tunnelUpdateDownloaded: (version) => `Tunnel ${version} has been downloaded`,
+  tunnelUpdateRestartQuestion: 'Restart the Tunnel now to apply the update?',
+  tunnelUpdateLater: 'Later',
+  tunnelUpdateRestart: 'Restart Tunnel',
   updaterUnavailablePackagedOnly: 'Updates are available in an installed Release build',
   updaterUnavailablePlatform: 'This installation format is updated by the operating system package manager; lnwjud automatic updates are disabled.',
+  updaterUnavailableFeed: 'This installation is missing its update source. Check the lnwjud GitHub Releases page for the latest version.',
   updaterUnavailableMacosUnsigned: 'This macOS build has an ad-hoc signature incompatible with in-place updates. Download from GitHub Releases and manually replace the app; your data is preserved.',
   updaterDownloadOpenFailed: 'Could not open the GitHub download. Check for updates again.',
   updaterDownloadPackage: (version) => `v${version} is available. Select the update again to download the package for this computer from GitHub.`,
@@ -192,6 +210,7 @@ export function localizedUpdateStatusMessage(status: UpdateStatus, locale: UiLoc
       if (status.message === th.updaterUnavailableMacosUnsigned || status.message === en.updaterUnavailableMacosUnsigned) return messages.updaterUnavailableMacosUnsigned;
       if (status.message === th.updaterUnavailableTransactionAuthority || status.message === en.updaterUnavailableTransactionAuthority) return messages.updaterUnavailableTransactionAuthority;
       if (status.message === th.updaterUnavailablePlatform || status.message === en.updaterUnavailablePlatform) return messages.updaterUnavailablePlatform;
+      if (status.message === th.updaterUnavailableFeed || status.message === en.updaterUnavailableFeed) return messages.updaterUnavailableFeed;
       return messages.updaterUnavailablePackagedOnly;
     case 'checking': return messages.updaterChecking;
     case 'available':

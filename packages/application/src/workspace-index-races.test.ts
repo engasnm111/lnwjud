@@ -413,8 +413,12 @@ describe('workspace index races', () => {
     const closed = new Set<FSWatcher>();
     vi.mocked(watch).mockImplementation((...args) => {
       const watcher = actual.watch(...args);
-      watcher.on('close', () => closed.add(watcher));
-      created.push(watcher);
+      const [root, options] = args;
+      // On Linux the recursive watcher calls fs.watch again for individual paths.
+      if (root === setup.root && typeof options === 'object' && options?.recursive === true) {
+        watcher.on('close', () => closed.add(watcher));
+        created.push(watcher);
+      }
       return watcher;
     });
     try {
@@ -423,7 +427,9 @@ describe('workspace index races', () => {
       expect(started.every((result) => result.ok)).toBe(true);
       expect(created).toHaveLength(2);
       const retained = created[1];
-      if (retained === undefined) throw new Error('Native watcher missing');
+      const superseded = created[0];
+      if (superseded === undefined || retained === undefined) throw new Error('Native watcher missing');
+      await vi.waitFor(() => expect(closed).toEqual(new Set([superseded])));
       retained.emit('error', new Error('Fixture native watcher failed'));
       await expect(service.status(setup.workspace.id)).resolves.toMatchObject({ ok: true, value: { freshness: 'watching_degraded', watcherError: expect.any(String) } });
       expect((await service.indexWorkspace(setup.workspace.id, { rebuild: true })).ok).toBe(true);

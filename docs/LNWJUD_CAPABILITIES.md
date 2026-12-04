@@ -1,6 +1,6 @@
 # lnwjud — สรุปความสามารถทั้งหมด
 
-สถานะเอกสาร: สรุปจาก source candidate และ runtime contract ปัจจุบันของ lnwjud v5.9.7 (มีทั้งหมด 299 definitions; advertise 287 tools โดยปริยายก่อนใช้ per-tool override และครบ 299 tools เมื่อเปิด Codex delegation กับ Agent Swarm)
+เอกสารนี้อธิบายความสามารถของรุ่น 5.x ที่เผยแพร่แล้วและชุดอ้างอิง TypeScript ใน source `v6.0.0` สำหรับตรวจความเข้ากันได้ ชุดอ้างอิงมีทั้งหมด 289 definitions; advertise 277 tools โดยปริยายก่อนใช้ per-tool override และครบ 289 tools เมื่อเปิด Codex delegation กับ Agent Swarm
 ขอบเขต: ความสามารถของ gateway, MCP tools, การเชื่อมต่อ AI, สิทธิ์, Live Logs และข้อจำกัดในการใช้งาน
 เอกสารนี้ถูกติดตามใน repository และต้องสอดคล้องกับ source, runtime contract และ release ปัจจุบัน
 
@@ -8,7 +8,7 @@
 
 lnwjud ไม่ใช่ AI model และไม่ใช่ provider API aggregator แต่เป็น cross-platform local development gateway ที่เปิดความสามารถของเครื่องและ workspace บน Windows, macOS และ Linux ให้ AI host ที่พูดภาษา Model Context Protocol (MCP) ได้ โดย capability ที่เป็น OS-specific จะเปิดเฉพาะเมื่อ host รองรับจริง
 
-ความสามารถหลักใน v5.9.7 source/runtime ปัจจุบัน คือ:
+รายการนี้อธิบายความสามารถในรุ่นที่เผยแพร่แล้ว รุ่น Rust ยังอยู่ระหว่างตรวจว่ารองรับงานเดิมครบ [สถานะการเผยแพร่รุ่น Rust](development/RELEASE_PROCESS.md)
 
 - เปิด workspace และ machine roots ให้ AI อ่าน ค้นหา วิเคราะห์ และแก้ไขไฟล์ได้
 - ใช้ Context Economy Engine ลด I/O/token จากการค้นหาอัตโนมัติ โดยยังอ่าน .env, .git, dist และ node_modules ได้เมื่อร้องขอแบบ explicit และอยู่ในขอบเขตที่ workspace/path policy อนุญาต
@@ -21,14 +21,13 @@ lnwjud ไม่ใช่ AI model และไม่ใช่ provider API aggr
 - ใช้ recipe, dry-run, execution plan, route intent, dev_context และ affected-test context
 - ควบคุม browser/UI/Windows/media/Office/scheduler ผ่าน capability facade
 - ต่อ child MCP servers และ local skills ผ่าน bridge
-- มี Native Ponytail coding policy แบบ `OFF / LITE / FULL / ULTRA` โดยค่าเริ่มต้นเป็น OFF, resolve ตาม `Current Goal > Workspace > Global`, บังคับ exact bundled `ponytail` ก่อน code mutation เมื่อเปิดใช้งาน และใน FULL/ULTRA ต้องมี bundled `ponytail-review` ที่สดกับ code mutation ล่าสุดก่อนปิด durable coding goal; การหา skill ด้วย `skill_match` ไม่ใช่ dependency ของเส้นทางนี้ และ Full Bypass ไม่ข้าม correctness gate
 - มี task/delegation/session/checkpoint/handoff สำหรับงานต่อเนื่องและหลาย agent
 - มี Permission v2, lifecycle hooks, audit, Live Logs v2, telemetry, Context Ledger/diff/dedupe, recovery และ capability discovery รวมถึง incident diagnostics แบบ bounded ที่เก็บ session heartbeat, local Crashpad metadata, current per-process memory และ runtime trend ย้อนหลังสูงสุดประมาณ 6 ชั่วโมง (1 นาทีต่อ sample) สำหรับ RSS/V8 heap/external/ArrayBuffer, Browser/Tab/GPU/Utility working/private bytes, system RAM, CPU/event-loop, active Node resources, retained LogHub line/byte/dedupe counters, MCP activity/error/in-flight และจำนวน `toolAvailabilityService` listeners โดยไม่แนบ raw heap dump อัตโนมัติ
 - รองรับ visual adapter สำหรับ screenshot, DOM/layout, Excel และ PDF
 - มี **LNWJUD Watcher API v1** แบบ read-only แยกจาก MCP command surface: authenticated snapshot + WebSocket activity, dedicated protected token, loopback-only pairing, Desktop auto-start และ sanitized state ของทุก Active Project/ทุก active Durable Goal พร้อม Agent/activity/Git แยก workspace สำหรับ Watcher Web/PWA/Android/iOS โดยยังคง top-level goal/git ของ Primary Project เพื่อ backward compatibility
 - หน้า Git Desktop รองรับ native X/Y scrolling ในรายการไฟล์และ Split/Unified Diff เพื่ออ่าน source line ยาว ๆ โดยไม่บีบ layout
 - ปิด Native ChatGPT recurring watchdog ก่อน terminal completion เป็นเส้นทางหลัก และกู้ exact pending cleanup locator จาก durable state ได้หาก host surface/turn หลุดระหว่างปิดงาน; terminal cleanup-only wake ไม่มีสิทธิ์กลับไปแก้ workspace
-- รัน Native Goal automation แบบ milestone ที่ตรวจหลักฐานได้ โดยใช้ durable shell เดิม, current Goal lease และ recurring watchdog เดิมหนึ่งรายการ โดยไม่สร้าง scheduler ใหม่หรือ replay งานที่ผลลัพธ์ยังไม่ทราบ
+- รัน Native Goal automation แบบ milestone ที่ตรวจหลักฐานได้ โดยใช้ durable shell, Goal ที่อยู่ใน Workspace เดียวกัน และ Schedule รายชั่วโมงที่ผู้ใช้อนุญาต โดยไม่สร้าง scheduler ใหม่หรือ replay งานที่ผลลัพธ์ยังไม่ทราบ
 - เปิด/ปิด first-party tool รายตัวได้แบบ persisted โดยแยก `userPreference`, `systemEligible`, `effectiveExposed` ออกจาก readiness/permission; state เดียวกันบังคับทั้ง `tools/list`, `tools/call`, batch และ discovery/ranking โดย per-tool override ไม่สามารถข้าม Settings/runtime prerequisite ได้ เช่น `codex_*` และ `agent_swarm_run` จะยังไม่ถูก expose จนกว่า Codex Delegation จะเปิดและ runtime ที่จำเป็นพร้อม
 - MCP connection ที่ค้างอยู่รับการเปลี่ยน tool list ผ่าน SDK `notifications/tools/list_changed`; stdio process เห็น state จาก SQLite ร่วมด้วย bounded watcher โดยไม่ต้อง restart
 
@@ -134,7 +133,7 @@ Bridge นี้ทำให้ lnwjud เป็น MCP gateway ได้ แต
 4. เรียก tool จริง เช่น workspace_list หรือ workspace_info
 5. ตรวจผลใน Live Logs, process logs หรือ tunnel log
 
-สำหรับ runtime contract ปัจจุบัน full registry มี 299 tool definitions; ค่า default โฆษณา 287 tools และครบ 299 tools เมื่อเปิด `codex_*` กับ `agent_swarm_run` แบบ opt-in. การเห็น catalog เป็นหลักฐานของ runtime ที่ทดสอบ ไม่ได้ยืนยันว่า tunnel หรือ client ภายนอกกำลังเชื่อมอยู่ในขณะนั้น
+สำหรับ TypeScript reference registry (ไม่ใช่ Native Rust runtime) full registry มี 289 tool definitions; ค่า default โฆษณา 277 tools และครบ 289 tools เมื่อเปิด `codex_*` กับ `agent_swarm_run` แบบ opt-in. การเห็น catalog เป็นหลักฐานของ runtime ที่ทดสอบ ไม่ได้ยืนยันว่า tunnel หรือ client ภายนอกกำลังเชื่อมอยู่ในขณะนั้น
 
 ถ้า Start Tunnel เชื่อมแล้วหลุดวน:
 
@@ -171,7 +170,7 @@ Bridge นี้ทำให้ lnwjud เป็น MCP gateway ได้ แต
 
 ## Native Goal automation
 
-> **ข้อกำหนดก่อนใช้:** ต้องมี Durable Goal ที่ active, อยู่ใน workspace เดียวกัน และถือ `goalLease` ปัจจุบันของ Goal นั้น การอยู่ใน MCP session เดียวกันหรือเปิด Full Bypass ไม่ถือเป็นหลักฐาน ownership แทน lease
+> **ข้อกำหนดก่อนใช้:** ใช้ Durable Goal ที่ยัง active ใน Workspace เดียวกันและใช้ revision ปัจจุบันของ automation run
 
 Native Goal automation เป็น execution layer ใต้ Goal ไม่ใช่ scheduler แยกต่างหาก:
 
@@ -326,7 +325,7 @@ Audit ถูกเก็บแบบ NDJSON ที่ redacted และไม�
 | Permission class | แยก filesystem.read/write/delete, shell, Git, process, browser, network และ system operation |
 | Profile | safe, balanced, full หรือ custom กำหนดค่าเริ่มต้นของ READ/WRITE/EXECUTE/DANGEROUS |
 | Standard-mode hard block | เมื่อ Full Bypass ปิด ปฏิเสธ action ที่ policy ของ lnwjud ห้ามแม้ full profile จะอนุญาต เช่น disk format หรือ shutdown/reboot |
-| Full Bypass | toggle แยก Desktop/STDIO ที่ใช้ได้เฉพาะ profile full; ข้าม approval, host prompt, profile/command policy และ Active Project/roots/protected path แต่ไม่ข้าม live rolling Goal ownership fence |
+| Full Bypass | toggle แยก Desktop/STDIO ที่ใช้ได้เฉพาะ profile full; ข้าม approval, host prompt, profile/command policy และ Active Project/roots/protected path การตรวจ process ownership และ managed writer ยังทำงานตามปกติ |
 | Audit | บันทึก operation metadata ที่ผ่าน redaction และเชื่อมกับ Live Logs |
 
 ค่า profile โดยสรุป:
@@ -340,7 +339,7 @@ Audit ถูกเก็บแบบ NDJSON ที่ redacted และไม�
 
 Desktop HTTP MCP และ Secure Tunnel ใช้ Desktop profile/Full Bypass เดียวกัน ส่วน packaged direct STDIO ใช้ STDIO profile/Full Bypass แยกต่างหาก โดย default profile ยังคงเป็น `full` เพื่อ backward compatibility และสามารถเลือก `safe`, `balanced`, `full`, `custom` พร้อม Strict Roots ได้. Full Bypass ทั้งสองตัวเริ่ม OFF และไม่เปิดเองจากการเลือก Full.
 
-เมื่อ Full Bypass ปิด การลบไฟล์และคำสั่ง destructive ต้องผ่าน confirmation/operation policy. เมื่อเปิด lnwjud จะข้าม application approval, always-confirm families, host approval และ command/scope/protected-path checks พร้อมยอมรับ explicit absolute outside path โดยไม่ปลอม `userConfirmed`. แต่ถ้ามี rolling scheduled Goal ที่ live งาน workspace mutation และ Native Goal automation ยังต้องส่ง exact current `goalLease` goal/token/generation เพื่อกัน worker เก่าทำงานหลัง handoff. Schema/input, relative traversal, process/task/worktree ownership, Windows ACL/UAC, provider/runtime, remote service และ child MCP policy ยังมีผล; งานนอก workspace อาจไม่มี Recovery Trash.
+เมื่อ Full Bypass ปิด การลบไฟล์และคำสั่ง destructive ต้องผ่าน confirmation/operation policy. เมื่อเปิด lnwjud จะข้าม application approval, always-confirm families, host approval และ command/scope/protected-path checks พร้อมยอมรับ explicit absolute outside path โดยไม่ปลอม `userConfirmed`. Schema/input, relative traversal, process/task/worktree ownership, Windows ACL/UAC, provider/runtime, remote service และ child MCP policy ยังมีผล; งานนอก workspace อาจไม่มี Recovery Trash.
 
 ## Capability discovery และ extensibility
 
@@ -354,7 +353,9 @@ skill_match และ skill_load โหลด local skill ตาม intent ผ�
 
 ## รายชื่อ MCP tools ใน runtime snapshot
 
-runtime contract ปัจจุบันมีทั้งหมด 299 tool definitions; ค่า default ส่งกลับ 287 tools และส่งกลับครบ 299 tools เมื่อเปิด `codex_*` กับ `agent_swarm_run` แบบ opt-in. Planned และ feature-disabled definitions ยังคงอยู่ใน complete inventory แต่ไม่ถูก advertise. รายชื่อ full registry ตามลำดับ canonical มีดังนี้:
+รายการนี้สร้างจาก TypeScript `ToolRegistry` ใช้อ้างอิงขณะตรวจความเข้ากันได้ของ Rust
+
+TypeScript reference registry (ไม่ใช่ Native Rust runtime) มีทั้งหมด 289 tool definitions; ค่า default ส่งกลับ 277 tools และส่งกลับครบ 289 tools เมื่อเปิด `codex_*` กับ `agent_swarm_run` แบบ opt-in. Planned และ feature-disabled definitions ยังคงอยู่ใน complete inventory แต่ไม่ถูก advertise. รายชื่อ full registry ตามลำดับ canonical มีดังนี้:
 
 ~~~text
 workspace_list
@@ -435,7 +436,6 @@ wsl_exec
 wsl_fs
 skills_list
 skills_read
-ponytail_session
 mcp_list
 mcp_describe
 mcp_call
@@ -640,15 +640,6 @@ docx_merge
 self_heal_plan
 self_heal_apply
 skills_import
-ecc_status
-ecc_catalog
-ecc_load
-ecc_configure
-ecc_security_scan
-ecc_memory_save
-ecc_memory_search
-ecc_memory_read
-ecc_memory_doctor
 tool_batch
 automation_create
 automation_status
@@ -713,8 +704,8 @@ codex_status -> codex_run -> codex_task_status/codex_task_logs -> git_diff -> te
 - [UPGRADE_ARCHITECTURE.md](architecture/UPGRADE_ARCHITECTURE.md) — runtime topology และ invariants
 - [MCP_TOOL_CATALOG.md](mcp/MCP_TOOL_CATALOG.md) — รายละเอียด narrative ของ core tools
 - [PHASE-05.md](benchmarks/PHASE-05.md) — historical runtime benchmark ของ foundation catalog
-- [README.md: Connect a local Codex client](../README.md#connect-a-local-codex-client) — Codex discovery/delegation boundary
-- [README.md: Configure the local desktop application](../README.md#configure-the-local-desktop-application) — local HTTP และ desktop workflow
+- [ตัวเปิด STDIO สำหรับ Codex และ IDE](../FULL_README.md#the-packaged-stdio-launcher)
+- [วิธีเชื่อมต่อ MCP ผ่าน Desktop](../FULL_README.md#connection-modes)
 - [PACKAGING_WINDOWS.md](development/PACKAGING_WINDOWS.md) — installer และ packaged runtime
 - [mcp-stdio.ts](../apps/cli/src/bin/mcp-stdio.ts) — direct stdio entrypoint
 - [http.ts](../packages/mcp-server/src/http.ts) — loopback Streamable HTTP boundary

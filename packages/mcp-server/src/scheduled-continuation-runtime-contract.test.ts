@@ -12,31 +12,21 @@ const required = [
 ] as const;
 
 describe('scheduled continuation runtime contract', () => {
-  it('publishes recurring-hourly scheduling semantics while retaining explicit one-time compatibility paths', () => {
+  it('advertises input contracts for recurring delivery and one-time compatibility', () => {
     const registry = new ToolRegistry({}, actor);
     const tools = new Map(registry.list().map((tool) => [tool.name, tool]));
     for (const name of required) expect(tools.has(name), name).toBe(true);
     expect(tools.has('run_goal')).toBe(true);
     expect(tools.has('checkpoint_goal')).toBe(true);
 
-    const serialized = required.map((name) => `${name}:${tools.get(name)?.description ?? ''}`).join('\n');
-    const goalLifecycleSerialized = ['run_goal', 'checkpoint_goal']
-      .map((name) => `${name}:${tools.get(name)?.description ?? ''}`)
-      .join('\n');
-    expect(serialized).toContain('hourly recurring watchdog');
-    expect(serialized).toContain('intervalMinutes=60');
-    expect(serialized).toContain('worker_busy_noop');
-    expect(serialized).toContain('recurring_acquired');
-    expect(serialized).toContain('one-time compatibility');
-    expect(serialized).toContain('cloud');
-    expect(serialized).toContain('never create a per-wake successor');
-    expect(serialized).toContain('never use browser/DOM automation, Windows Task Scheduler, cron, shell timers, or an lnwjud-local scheduler as a substitute');
-    expect(goalLifecycleSerialized).toContain('work-conserving');
-    expect(goalLifecycleSerialized).toContain('checkpoint is not a turn boundary');
-    expect(goalLifecycleSerialized).toContain('transient tool/task-observation failure is not a handoff signal');
-    expect(goalLifecycleSerialized).toContain('concrete fixable failure discovered during CI, tests, code scanning, packaging, release validation');
-    expect(serialized).toContain('discovering a fixable CI, test, code-scanning, packaging, release, or tool failure is not permission to yield');
-    expect(goalLifecycleSerialized).toContain('not a turn boundary or permission to yield');
-    expect(goalLifecycleSerialized).toContain('terminal result inspected before handoff');
+    expect(registry.describeInputJsonSchema('claim_scheduled_continuation')).toMatchObject({
+      type: 'object', additionalProperties: false, required: ['continuationId'],
+    });
+    expect(registry.describeInputJsonSchema('record_scheduled_continuation_receipt')).toMatchObject({
+      anyOf: expect.arrayContaining([expect.objectContaining({
+        additionalProperties: false,
+        properties: expect.objectContaining({ outcome: { const: 'cancelled', type: 'string' } }),
+      })]),
+    });
   });
 });

@@ -4,7 +4,27 @@ This document is the canonical release sequence for lnwjud maintainers and
 coding agents. If another planning note, old handoff, or historical checklist
 conflicts with this file, follow this file for release sequencing.
 
-Canonical sequence: `dev -> PR -> main CI -> tag -> Release -> dev sync`.
+The canonical sequence starts with local verification on `dev`. Push `dev` and verify its exact CI run. Then open or update the `dev` to `main` pull request. Merge after branch protection passes. Verify exact-commit `main` CI and artifact provenance before tagging. Verify the GitHub Release before synchronizing published documentation and repository About metadata.
+
+## Rust cutover status
+
+The published release is v5.9.7. The v6 source includes the original React renderer in Tauri and a Rust runtime shared by Desktop and direct STDIO. The Windows fixture verifies clean installation, 5.x profile preservation, startup, and rollback. The tag workflow consumes five `native-production-<target>-<main merge SHA>` bundles from the successful exact-main push CI. The native collector validates package inventory, digest-bound provenance, renderer and MCP parity, and installed acceptance. Missing native production artifacts fail publication. The exact-main CI still needs target jobs that perform full parity and installed acceptance and upload the resulting bundles before the v6 tag can be created.
+
+On a native runner in the protected main push CI job, stage a bundle after both receipts pass. Provide the actual binaries, the directory containing the exact tested packages, and the two receipts:
+
+```sh
+node scripts/collect-native-release-assets.mjs --stage-target \
+  --desktop "$DESKTOP" --runtime "$RUNTIME" --packages "$PACKAGES" \
+  --parity "$PARITY_RECEIPT" --acceptance "$INSTALLED_RECEIPT" --output "$BUNDLE"
+```
+
+The staging command reads the release build identity from the executable and binds the canonical packages and both receipts to the clean checkout, target, workflow run and attempt. The production upload must use that staging directory. The tag workflow verifies the published release and the native update feed after upload, including the downloaded-asset URLs, sizes and SHA-256 values reported by GitHub.
+
+The Native Rust Candidate workflow checks Windows x64, macOS x64 and arm64, and Linux x64 and arm64. It builds the Rust binaries, runs the native contract and 5.x migration tests, and records the original React first launch for the checked-out commit. The evidence artifact records candidate startup and hashes. The publication workflow uses its own exact-commit package and provenance gates. [Native candidate workflow](../../.github/workflows/native-rust-candidate.yml)
+
+The candidate workflow also runs the three isolated native MCP suites and requires their digest-bound union to cover every default catalog tool. `mcp-coverage.json` records exactly which behavioral fixture covered each name, matching the source commit, target, version and runtime SHA-256. This baseline does not certify all input combinations, legacy feature equivalence, live scheduled tasks, or full renderer parity. Unix candidates exercise extracted DEB packages and macOS ZIP/DMG bundle layout, launch, launcher and ad-hoc signature; all fixture package filenames have a `-candidate` suffix and the reports explicitly retain `releaseParity: false`. AppImage candidate layout and launch checks are also present; system installation/upgrade, production signing and production publication require separate acceptance evidence.
+
+For this cutover, give the user the completed local installer and SHA-256 after local acceptance. Wait for the user's installed test result before pushing `dev`, opening the release pull request, tagging, publishing, or updating GitHub About. [Windows packaging](PACKAGING_WINDOWS.md)
 
 The release is built once on the host that owns each target. Windows, macOS,
 and Linux are separate trust boundaries: a green result on one operating
@@ -22,7 +42,9 @@ system is never evidence for another.
    job for that exact `main` SHA has succeeded. As a race-condition safeguard,
    the tag-triggered Release workflow also waits up to 60 minutes for the exact
    `main` SHA CI run to finish; it still refuses publication if that CI run fails.
-5. The authoritative CI artifacts are named
+5. For Rust v6 and later, the authoritative CI artifacts must be named
+   `native-production-<target>-<main merge SHA>` for each of the five supported targets.
+   A candidate or legacy package is never a substitute. The historical 5.x CI artifacts are named
    `windows-release-<main merge SHA>`,
    `native-darwin-arm64-<main merge SHA>`,
    `native-darwin-x64-<main merge SHA>`,
@@ -72,6 +94,45 @@ system is never evidence for another.
     those components and real target-native acceptance are verified.
 
 **v5.9.2 in-app install scope:** This release advertises an operator-confirmed install from inside the app for Windows x64 and Linux x64/arm64; macOS is withheld pending Issue #216. The version-locked `config/release-scope.json` records `installationMode: in-app` with `automaticUpdaterEnabled: false`, and `scripts/verify-manual-release-scope.mjs` requires every Desktop install path to be gated on a packaged operator confirmation with zero-click installation off. The app binds the downloaded package to the SHA-256 recorded at download time, waits for active work, stops the Tunnel, and hands off to the platform installer. Exact-main security/packaging tests, artifact provenance/hashes, and protected PRs remain mandatory. Signed zero-click installation, automatic rollback and authenticated update receipts remain mandatory before any **future release enables** unattended updates.
+**v6.0.0 native one-click install:** The version-badge click authorizes the selected version. The updater checks the official GitHub release, exact package length and SHA-256, then waits for profile-owned work and shuts down Desktop and its services before the worker installs. Windows Setup uses NSIS `/S /oneclick-update /D=...` and retains OS elevation when required. Windows Portable and user-owned Linux AppImage use a worker with the original user permissions. The worker keeps a verified predecessor and starts the candidate against a copy of the profile. The Linux DEB and community macOS distributions open the corresponding release downloads for installation by the user. Installed acceptance must observe a genuinely newer version, a quiet installation, renderer health, retained profile, original Tunnel connectivity, and verified recovery after an injected failure. Background checks only look for a newer release.
+
+
+**Testing an update into v6.0.0 before publication:** The updater in the
+installed predecessor discovers and launches the target. On a disposable
+Windows runner, use a QA build of the tagged v5.9.7 Setup client configured
+for a private staging feed and serve the exact v6.0.0 candidate. Keep the
+release signature and integrity checks in the test. The v5.9.7 Windows Setup
+client expects `latest.yml`. Prepare it for staging with
+`node scripts/collect-native-release-assets.mjs --prepare-windows-feed --setup <Setup.exe> --sha256 <verified-sha256> --size <bytes> --output <staging/latest.yml>`.
+The release collector requires an installed acceptance receipt binding the
+same feed and Setup bytes before publishing the feed for v6.0.0. Keep the
+public feed and production client trust settings unchanged during the test.
+For Linux AppImage, exercise the tagged predecessor with the exact
+architecture's private feed. Prepare `latest-linux.yml` for x64 or
+`latest-linux-arm64.yml` for arm64 using `--prepare-appimage-feed --arch <arch>
+--appimage <AppImage> --sha256 <verified-sha256> --size <bytes> --output <feed>`
+with the same collector. Production staging checks each feed against its own
+installed acceptance receipt and checks the native successor updater separately.
+The installed v6.0.0 trial has already exercised Setup and first launch. To
+exercise the updater that ships inside v6.0.0 itself, use a separate native
+update pair with strictly increasing versions in the isolated test environment.
+
+Use the disposable runner to observe the actual update click, silent install,
+automatic app restart, retained profile, and reconnection using the original QA
+Tunnel identity. Repeat from a clean snapshot with a controlled post-install
+health failure and verify that the previous app and its Tunnel recover. Run
+macOS Intel/Apple Silicon and Linux ARM64 acceptance on the corresponding
+hosted runners. Validate the public updater feed after publication.
+
+For native Windows successors, the installed app stages the new Setup and
+the exact published predecessor Setup before shutdown. The predecessor's
+GitHub asset digest and the published Windows provenance must bind it to the
+installed runtime and Desktop bytes. The worker starts the candidate with an
+isolated profile copy and selects that copy after renderer readiness. If the
+candidate fails before selection, the previous profile stays active and the
+worker can reinstall the verified predecessor. An isolated renderer launch
+proves profile selection behavior. It does not prove the protected all-users
+service rollback or restored Tunnel across a real updater transaction.
 
 ## Post-publication documentation synchronization
 
@@ -185,19 +246,9 @@ then those exact SHA-scoped DMG/ZIP artifacts are downloaded and verified on
 gate and must not rebuild the app. macOS provenance embeds the post-seal
 signature-policy snapshot (mode, architecture, Team ID, CDHashes, nested-code
 inventory, root executable hash, and main/helper entitlements), and each DMG/ZIP
-must match a fresh target-native inspection. If the protected merge is performed by an automation credential
-that does not emit a downstream Actions `push` event, explicitly dispatch
-`ci.yml` on `main`; that exact-main `workflow_dispatch` must run the same full
-Windows and target-native package gates before tagging.
+must match a fresh target-native inspection. A merge credential must permit the protected `main` push event to start CI. Publication waits for that exact push run.
 
-The tag-triggered Release workflow is intentionally short: it prefers the
-successful `ci.yml` push run for the exact tag SHA and falls back to a successful
-exact-main `workflow_dispatch` run when merge automation suppressed the push
-event. It downloads all five named artifacts, verifies each target's provenance
-and hashes, merges the two macOS
-update manifests, and uploads the resulting release assets. It never runs
-`package:windows`, `package:macos`, `package:linux`, `electron-builder`, or the
-full verification gate.
+The tag-triggered Release workflow selects a successful `ci.yml` push run on `main` for the exact tag SHA. The workflow downloads the named artifacts, verifies target provenance and hashes, and uploads the verified files. A manually dispatched CI run can supply diagnostic evidence. The current Release workflow selects push runs for publication. [Release workflow](../../.github/workflows/release.yml)
 
 ## 1. Prepare the release on `dev`
 
@@ -224,10 +275,11 @@ corepack pnpm@10.15.0 test
 corepack pnpm@10.15.0 test:packaging
 corepack pnpm@10.15.0 test:release-gate
 corepack pnpm@10.15.0 build
-corepack pnpm@10.15.0 package:windows
 ```
 
-macOS packaging must run on macOS and Linux packaging must run on Linux:
+The Rust Windows installer uses the parity evidence and command in the Windows packaging guide. The Unix builder accepts the native runtime, desktop, parity evidence, and output directory. Run each build on its target host. [Windows packaging](PACKAGING_WINDOWS.md) · [Unix package builder](../../scripts/build-native-unix-package.sh)
+
+The commands below are the published 5.x packaging reference. Run them from a checkout of the matching release tag.
 
 ```bash
 corepack pnpm@10.15.0 package:macos
@@ -240,15 +292,13 @@ electron-builder 26 bundles an x86 Ruby/FPM binary, which cannot execute on
 an ARM64 host. CI installs the native packager explicitly; x64 hosts keep
 using the bundled packager.
 
-Those target-native commands use `--publish never`, write evidence locally,
-and never create a GitHub release. The Windows local gate remains:
+The 5.x target commands use `--publish never` and write local evidence. The full 5.x Windows gate includes package creation.
 
 ```powershell
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1
 ```
 
-The same gate with `-SkipWindowsPackaging` is mandatory before pushing a
-version-changing `dev` commit. A targeted feature test is not a substitute:
+Run the source and test gate before pushing a version-changing `dev` commit.
 
 ```powershell
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1 -SkipWindowsPackaging
@@ -285,7 +335,7 @@ the Action is fixed while the replacement run is queued or in progress.
 
 ## 2. Push `dev` and validate the PR
 
-Push `dev` and open or update the `dev -> main` pull request. The required
+Push `dev` and verify the CI run for its exact SHA. After it succeeds, open or update the `dev` to `main` pull request. The required
 Windows check keeps the stable name `Authoritative Release Verification
 (Windows)` for branch-protection compatibility. On a pull request, one Windows
 job runs `test:release` while another invokes:
@@ -301,13 +351,7 @@ branch as mergeable/up to date under the configured protection rules.
 
 ## 3. Merge to `main` and wait for authoritative CI
 
-Merge through the protected-branch path and record the resulting exact `main`
-SHA. The authoritative CI for that exact SHA normally comes from the `main`
-push. If no push-event run is created because the protected merge credential
-suppresses downstream Actions, the release is blocked: v5.9.2 and later only
-accept a completed `main`-push `ci.yml` run for the exact SHA being prepared,
-because a dispatch run cannot carry the package attestation. In
-either case, the run must complete all of these target boundaries:
+Merge through the protected-branch path and record the resulting exact `main` SHA. The Release workflow requires a completed push-event `ci.yml` run on that SHA and uses its package attestations. If the merge credential suppresses the downstream Actions event, publication stays blocked until an exact `main` push run exists. The run must pass each configured target check.
 
 - The full Windows workspace suite and the remaining Windows release gate both
   succeed. The build job uploads `windows-release-<main merge SHA>` and their
@@ -319,9 +363,7 @@ either case, the run must complete all of these target boundaries:
   must also pass the macOS 26 arm64/x64 compatibility gate before release;
   the package jobs upload the four `native-<platform>-<arch>-<main merge SHA>` artifacts.
 
-Each target artifact must contain its matching versioned package, update
-metadata, `SHA256SUMS.txt`, and `PROVENANCE.json`. The expected update files
-are:
+Each target artifact must contain the matching package, `SHA256SUMS.txt`, and `PROVENANCE.json`. The current hosted collector expects the following published 5.x package and update layout. Before the Rust release, update the hosted producers and collector together and verify the resulting native release evidence.
 
 | Target | Release packages | Update metadata |
 | --- | --- | --- |
@@ -379,7 +421,9 @@ hashes, permissions, or signing configuration first. Source or packaging fixes
 require a new commit/version as appropriate rather than rewriting a published
 release tag.
 
-## 6. Synchronize branches and close release work
+## 6. Synchronize public documentation and repository metadata
+
+Once the tagged release and its verified downloads are public, apply the published-docs synchronization script on `dev` and verify it in check mode. Merge the documentation follow-up through branch protection. Update GitHub About to describe the runtime users can download. Verify the public description, website, and topics after the edit.
 
 Synchronize branches after a successful public release: synchronize `dev` with
 the released `main`

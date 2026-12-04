@@ -50,9 +50,9 @@ const rows = tools.map((tool, index) => {
 });
 const block = [
   contractStartMarker,
-  '## Generated live ToolRegistry index',
+  '## Generated TypeScript reference ToolRegistry index',
   '',
-  `This complete inventory is generated from \`ToolRegistry.listAll()\`: **${tools.length} total tool definitions**. The runtime advertises **${defaultAdvertisedCount} tools by default** and **${codexEnabledAdvertisedCount} tools when Codex delegation plus Agent Swarm is enabled** through \`tools/list\`.`,
+  `This complete inventory is generated from \`ToolRegistry.listAll()\`: **${tools.length} total tool definitions**. The TypeScript reference runtime (not the native Rust runtime) advertises **${defaultAdvertisedCount} tools by default** and **${codexEnabledAdvertisedCount} tools when Codex delegation plus Agent Swarm is enabled** through \`tools/list\`.`,
   'Run `pnpm docs:tools` after intentionally changing the registry; CI runs `pnpm docs:tools:check` and fails on drift.',
   '',
   '| # | Tool | Permission | Advertised | Delivery | Runtime evidence | Read-only | Destructive |',
@@ -77,7 +77,7 @@ const readmeRows = tools.map((tool, index) => {
 });
 const readmeBlock = [
   readmeStartMarker,
-  `## Complete MCP tool catalog (${tools.length} total definitions; ${defaultAdvertisedCount} advertised by default; ${codexEnabledAdvertisedCount} with Codex delegation plus Agent Swarm enabled)`,
+  `## TypeScript reference MCP tool catalog (${tools.length} total definitions; ${defaultAdvertisedCount} advertised by default; ${codexEnabledAdvertisedCount} with Codex delegation plus Agent Swarm enabled)`,
   '',
   `This complete index is generated from \`ToolRegistry.listAll()\`, not copied from an older release document. The default \`tools/list\` surface advertises only operational or dependency-gated definitions; planned and feature-disabled definitions remain visible here without being advertised. Enabling Codex delegation plus Agent Swarm adds ${codexEnabledAdvertisedCount - defaultAdvertisedCount} opt-in definitions to the advertised surface.`,
   '',
@@ -97,11 +97,6 @@ if (readmeStart >= 0 && readmeEnd >= readmeStart) {
   if (catalogStart < 0 || catalogEnd < 0) throw new Error('README tool catalog boundaries were not found');
   expectedReadme = currentReadme.slice(0, catalogStart) + readmeBlock + readmeNewline + readmeNewline + currentReadme.slice(catalogEnd);
 }
-
-const quickStartCountPattern = /7\. Confirm the connection discovers \*\*\d+ tools by default\*\* \(or \*\*\d+\*\* when Codex delegation plus Agent Swarm is explicitly enabled\), then run a read-only smoke test before writes\./;
-const quickStartCountText = `7. Confirm the connection discovers **${defaultAdvertisedCount} tools by default** (or **${codexEnabledAdvertisedCount}** when Codex delegation plus Agent Swarm is explicitly enabled), then run a read-only smoke test before writes.`;
-if (!quickStartCountPattern.test(expectedReadme)) throw new Error('README quick-start advertised-tool count sentence was not found');
-expectedReadme = expectedReadme.replace(quickStartCountPattern, quickStartCountText);
 
 const missingEvidence = tools.filter((tool) => evidenceLabel(tool.name) === 'missing').map((tool) => tool.name);
 if (missingEvidence.length > 0) throw new Error(`Runtime evidence is missing for: ${missingEvidence.join(', ')}`);
@@ -125,7 +120,7 @@ const countSurfaces = [
     (_m, a, b, c, d) => a + tools.length + b + defaultAdvertisedCount + c + codexEnabledAdvertisedCount + d],
   [/(full registry มี )\d+( tool definitions; ค่า default โฆษณา )\d+( tools และครบ )\d+( tools)/,
     (_m, a, b, c, d) => a + tools.length + b + defaultAdvertisedCount + c + codexEnabledAdvertisedCount + d],
-  [/(runtime contract ปัจจุบันมีทั้งหมด )\d+( tool definitions; ค่า default ส่งกลับ )\d+( tools และส่งกลับครบ )\d+( tools)/,
+  [/(TypeScript reference registry \(ไม่ใช่ Native Rust runtime\) มีทั้งหมด )\d+( tool definitions; ค่า default ส่งกลับ )\d+( tools และส่งกลับครบ )\d+( tools)/,
     (_m, a, b, c, d) => a + tools.length + b + defaultAdvertisedCount + c + codexEnabledAdvertisedCount + d],
 ];
 for (const [pattern, replacement] of countSurfaces) {
@@ -143,21 +138,29 @@ expectedReleaseChecklist = replaceRequired(
   (_m, a, b, c) => a + tools.length + b + defaultAdvertisedCount + c + codexEnabledAdvertisedCount + ' advertised',
   'Release checklist runtime counts',
 );
+const nativeCatalog = JSON.parse(await readFile(path.join(repositoryRoot, 'config', 'native-tool-catalog.json'), 'utf8'));
+const nativeCount = nativeCatalog.tools.filter((tool) => tool.scope === 'default').length;
 let expectedConciseReadme = replaceRequired(
   currentConciseReadme,
-  /\d+( total tool definitions for local files,[^\r\n]*?; )\d+( are advertised by default and all )\d+( when Codex delegation plus Agent Swarm is enabled\.)/,
-  (_m, a, b, c) => tools.length + a + defaultAdvertisedCount + b + codexEnabledAdvertisedCount + c,
-  'README tool-count introduction',
+  /(Rust runtime, Tauri desktop and )\d+( core MCP tools)/,
+  (_m, a, b) => a + nativeCount + b,
+  'README native introduction',
 );
 expectedConciseReadme = replaceRequired(
   expectedConciseReadme,
-  /(MCP-)\d+(%20tools-6f42c1)/,
-  (_m, a, b) => a + tools.length + b,
-  'README MCP tool-count badge',
+  /(MCP-)\d+(%20core%20tools-6f42c1)/,
+  (_m, a, b) => a + nativeCount + b,
+  'README native MCP tool-count badge',
 );
 expectedConciseReadme = replaceRequired(
   expectedConciseReadme,
-  /(lnwjud exposes \*\*)\d+( tool definitions\*\* through one local runtime and MCP gateway\. The default advertised set is )\d+(; all )\d+( are available when Codex delegation plus Agent Swarm is enabled\.)/,
+  /(native runtime advertises \*\*)\d+( core MCP tools\*\*)/,
+  (_m, a, b) => a + nativeCount + b,
+  'README native runtime count',
+);
+expectedConciseReadme = replaceRequired(
+  expectedConciseReadme,
+  /(The published 5.x TypeScript reference exposes \*\*)\d+( tool definitions\*\* through one local runtime and MCP gateway\. The default advertised set is )\d+(; all )\d+( are available when Codex delegation plus Agent Swarm is enabled\.)/,
   (_m, a, b, c, d) => a + tools.length + b + defaultAdvertisedCount + c + codexEnabledAdvertisedCount + d,
   'README capability summary',
 );

@@ -82,9 +82,14 @@ describe('public repository hygiene', () => {
     expect(expandedReadme).toContain(`## Current published version: v${publishedVersion}`);
     expect(usageTh).toContain(`public release \`v${publishedVersion}\``);
     expect(packagingWindows).toContain(`lnwjud-Setup-${version}.exe`);
-    expect(packagingWindows).toContain(`lnwjud-Portable-${version}.exe`);
-    expect(packagingWindows).toContain(`apps/desktop/dist/installers/lnwjud-Setup-${version}.exe`);
-    expect(packagingWindows).toContain(`apps/desktop/dist/installers/lnwjud-Portable-${version}.exe`);
+    if (Number(version.split('.')[0]) >= 6) {
+      expect(packagingWindows).toContain(`apps/desktop/dist/installers/lnwjud-Setup-${version}.exe`);
+      expect(packagingWindows).toContain('-ParityEvidence');
+      expect(packagingWindows).not.toContain(`lnwjud-Portable-${version}.exe`);
+    } else {
+      expect(packagingWindows).toContain(`apps/desktop/dist/installers/lnwjud-Setup-${version}.exe`);
+      expect(packagingWindows).toContain(`apps/desktop/dist/installers/lnwjud-Portable-${version}.exe`);
+    }
     expect(readme).not.toContain('current source/release candidate is');
     expect(readme).not.toContain('pending publication');
   });
@@ -131,7 +136,7 @@ describe('public repository hygiene', () => {
     expect(missing, `README links to untracked docs: ${missing.join(', ')}`).toEqual([]);
   });
 
-  it('documents the real desktop MCP port and bundled OpenAI tunnel client', async () => {
+  it('documents the real desktop MCP port and automatic tunnel dependency selection', async () => {
     const envExample = await readFile(path.join(repositoryRoot, '.env.example'), 'utf8');
     const settings = await readFile(
       path.join(repositoryRoot, 'apps', 'desktop', 'src', 'renderer', 'i18n', 'messages.ts'),
@@ -147,8 +152,8 @@ describe('public repository hygiene', () => {
       path.join(repositoryRoot, 'apps', 'desktop', 'src', 'renderer', 'features', 'settings', 'SettingsPage.tsx'),
       'utf8',
     );
-    expect(settings).toContain("'settingsPage.tunnelClientBundledPlaceholder': 'Bundled v0.0.15 is used automatically'");
-    expect(settings).toContain("'settingsPage.useBundled': 'Use bundled'");
+    expect(settings).toContain("'settingsPage.tunnelClientBundledPlaceholder': 'Let lnwjud select the executable'");
+    expect(settings).toContain("'settingsPage.useBundled': 'Use Auto'");
     expect(settingsPage).toContain("t('settingsPage.tunnelClientBundledPlaceholder')");
     expect(settingsPage).toContain("t('settingsPage.useBundled')");
     expect(settingsPage).not.toContain('placeholder="C:\\tools\\tunnel-client.exe"');

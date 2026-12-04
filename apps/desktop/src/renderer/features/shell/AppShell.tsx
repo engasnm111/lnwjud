@@ -1,9 +1,11 @@
 import { ActionButton } from '../ui/UiPrimitives.js';
-import { useCallback, useState, type ReactElement, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactElement, type ReactNode } from 'react';
 import type { DashboardSnapshot, UiLocale, UpdateStatus } from '@lnwjud/ipc-contracts';
 import { createTranslator, type Translator } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/messages.js';
 import { WhatsNewModal } from '../release-notes/WhatsNewModal.js';
+import { nativeDesktopRequest, nativeWindow } from '../../native-desktop-api.js';
+import { NativeWindowControls } from './NativeWindowControls.js';
 
 export type Screen = 'home' | 'projects' | 'tools' | 'git' | 'worklog' | 'live' | 'settings' | 'doctor' | 'workflows';
 
@@ -44,11 +46,41 @@ export function AppShell(props: AppShellProps): ReactElement {
   const platformLabel = desktopPlatformLabel();
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const closeWhatsNew = useCallback(() => setWhatsNewOpen(false), []);
+  const native = nativeWindow() !== undefined;
+  const nativeWindowsChrome = native && props.hostPlatform === 'win32';
+  useEffect(() => {
+    if (!native) return;
+    const reportReady = (): void => { void nativeDesktopRequest('rendererReady').catch(console.error); };
+    // A hidden update candidate has mounted, but WebView may suspend its paints.
+    if (document.visibilityState === 'hidden') {
+      reportReady();
+      return;
+    }
+    let secondFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(reportReady);
+    });
+    return (): void => {
+      cancelAnimationFrame(firstFrame);
+      cancelAnimationFrame(secondFrame);
+    };
+  }, [native]);
   return (
     <div className="window-container" data-host-platform={props.hostPlatform}>
       {/* Modern Luxury Dark Gold Titlebar */}
-      <header className="custom-titlebar">
-        <div className="titlebar-drag-region">
+      <header className="custom-titlebar" data-native-window-controls={nativeWindowsChrome || undefined}>
+        <div className="titlebar-drag-region"
+          onMouseDown={nativeWindowsChrome ? (event): void => {
+            if (event.button === 0 && event.detail === 1 && event.target instanceof Element
+              && event.target.closest('button, a') === null) {
+              void nativeDesktopRequest('windowStartDrag').catch(console.error);
+            }
+          } : undefined}
+          onDoubleClick={nativeWindowsChrome ? (event): void => {
+            if (event.target instanceof Element && event.target.closest('button, a') === null) {
+              void nativeDesktopRequest('windowToggleMaximize').catch(console.error);
+            }
+          } : undefined}>
           <div className="titlebar-brand">
             <img src="./favicon.ico" alt="lnwjud logo" className="titlebar-logo" />
             <span className="titlebar-title">{t('brand')}</span>
@@ -101,6 +133,7 @@ export function AppShell(props: AppShellProps): ReactElement {
             ))}
           </div>
         </div>
+        {nativeWindowsChrome ? <NativeWindowControls t={t} /> : null}
       </header>
 
       {/* Main App Body */}

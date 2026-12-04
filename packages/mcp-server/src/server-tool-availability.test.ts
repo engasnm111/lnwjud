@@ -106,7 +106,7 @@ describe('MCP server live tool availability', () => {
           },
         },
       });
-      expect(required).toEqual(expect.arrayContaining(['goalId', 'leaseToken', 'expectedRevision', 'currentPhase', 'summary', 'stepUpdates', 'blockers', 'evidence']));
+      expect(required).toEqual(expect.arrayContaining(['goalId', 'expectedRevision', 'currentPhase', 'summary', 'stepUpdates', 'blockers', 'evidence']));
       expect(required).not.toEqual(expect.arrayContaining(['engineeringGateUpdates', 'engineeringReviewFindings']));
 
       const describedResponse = await client.callTool({ name: 'tool_describe', arguments: { name: 'checkpoint_goal' } });
@@ -138,7 +138,7 @@ describe('MCP server live tool availability', () => {
       const directCall = await client.callTool({
         name: 'checkpoint_goal',
         arguments: {
-          goalId: 'goal-1', leaseToken: 'lease-1', expectedRevision: 1, currentPhase: 'verify', summary: 'Record direct MCP evidence.',
+          goalId: 'goal-1', expectedRevision: 1, currentPhase: 'verify', summary: 'Record direct MCP evidence.',
           stepUpdates: [], nextAction: 'Read back the checkpoint.', blockers: [], evidence: [], trackedTasks: [],
           engineeringGateUpdates, engineeringReviewFindings,
         },
@@ -146,7 +146,7 @@ describe('MCP server live tool availability', () => {
       const aliasCall = await client.callTool({
         name: 'checkpoint_goal_engineering',
         arguments: {
-          goalId: 'goal-1', leaseToken: 'lease-1', expectedRevision: 2, currentPhase: 'verify', summary: 'Record compatibility evidence.',
+          goalId: 'goal-1', expectedRevision: 2, currentPhase: 'verify', summary: 'Record compatibility evidence.',
           stepUpdates: [], nextAction: 'Read back the checkpoint.', blockers: [], evidence: [], trackedTasks: [],
           engineeringGateUpdates, engineeringReviewFindings,
         },

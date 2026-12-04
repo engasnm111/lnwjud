@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appError, err, ok, type GoalLeaseProof } from '@lnwjud/domain';
+import { appError, err, ok } from '@lnwjud/domain';
 import { FileService, GitService, ProcessService, SearchService, type FileActor } from '@lnwjud/application';
 import { permissionProfiles, type PermissionProfile } from '@lnwjud/permissions';
 import type { Workspace, WorkspaceRepository } from '@lnwjud/workspace';
@@ -31,7 +31,7 @@ describe('checked workflows through registered tools', () => {
       authorizationModeProvider: (): 'full_bypass' | 'standard' => bypass ? 'full_bypass' : 'standard',
     });
     expect((await registry.invoke('permission_profile', {})).structuredContent).toMatchObject({
-      profile: 'safe', defaults: permissionProfiles.safe.defaults, authorizationMode: 'standard', goalLeaseFenceRemains: true,
+      profile: 'safe', defaults: permissionProfiles.safe.defaults, authorizationMode: 'standard',
     });
     expect((await registry.invoke('permission_check', { action: 'filesystem.read' })).structuredContent)
       .toMatchObject({ decision: 'unknown', advisory: true, sideEffectsStarted: false });
@@ -46,27 +46,25 @@ describe('checked workflows through registered tools', () => {
       .toMatchObject({ profile: 'custom', defaults: { WRITE: 'DENY' }, authorizationMode: 'standard' });
   });
 
-  it('previews exact admission without dispatch, host dialogs, fence mutation or lease heartbeat', async () => {
+  it('previews exact admission without dispatch, host approval, or starting a managed writer', async () => {
     const execute = vi.fn(async () => ok({ accepted: true }));
     const approval = vi.fn(async () => true);
-    const fence = createFence();
-    const registry = new ToolRegistry({ capabilities: { execute }, goalMutationFence: fence }, actor, {
+    const begin = vi.fn(async () => ok({ required: false }));
+    const registry = new ToolRegistry({
+      capabilities: { execute }, workspaceWriterLease: { begin } as never,
+    }, actor, {
       profileProvider: (): PermissionProfile => permissionProfiles.full,
       authorizationModeProvider: (): 'full_bypass' => 'full_bypass',
       hostMutationApprovalProvider: approval,
       activeWorkspaceScopeProvider: (): { workspaceId: string; rootPath: string } => ({ workspaceId: 'a', rootPath: 'E:\\a' }),
     });
     const input = { tool: 'shell', input: { workspaceId: 'a', operation: 'run', executable: 'node', arguments: ['--version'] } };
-    expect((await registry.invoke('permission_check', input)).structuredContent).toMatchObject({ decision: 'deny', goalLeaseRequired: true });
-    expect((await registry.invoke('permission_check', { ...input, input: { ...input.input, goalLease: { ...proof, leaseGeneration: 1 } } })).structuredContent)
-      .toMatchObject({ decision: 'deny', goalLeaseRequired: true });
-    expect((await registry.invoke('permission_check', { ...input, input: { ...input.input, goalLease: proof } })).structuredContent)
-      .toMatchObject({ decision: 'unknown', goalLeaseRequired: true });
+    expect((await registry.invoke('permission_check', input)).structuredContent).toMatchObject({
+      decision: 'allow', sideEffectsStarted: false,
+    });
     expect(execute).not.toHaveBeenCalled();
     expect(approval).not.toHaveBeenCalled();
-    expect(fence.begin).not.toHaveBeenCalled();
-    expect(fence.heartbeat).not.toHaveBeenCalled();
-    expect(fence.end).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
   });
 
   it('shares active-project and explicit command workspace refusal with actual dispatch', async () => {
@@ -103,7 +101,7 @@ describe('checked workflows through registered tools', () => {
     for (const stepArguments of [
       { shell: { executable: 'node' } },
       { benchmark_run: { imaginary: true } },
-      { benchmark_run: { goalLease: proof } },
+      { benchmark_run: { writerLease: { leaseId: '00000000-0000-4000-8000-000000000001', leaseToken: 'test-writer', generation: 1 } } },
       { benchmark_run: { workspaceId: 'foreign' } },
     ]) {
       expect(await registry.invoke('recipe_run', { name: 'release-check', workspaceId: 'a', dryRun: false, stepArguments }))
@@ -176,36 +174,6 @@ describe('checked workflows through registered tools', () => {
     expect(await fixture.process.list(actor, fixture.workspace.id)).toMatchObject({ ok: true, value: [] });
   });
 
-  it.skipIf(process.platform === 'darwin')('keeps Full Bypass recipe children fenced and hands the current proof to checked benchmark dispatch', async () => {
-    const fixture = await createFixture();
-    const fence = createFence();
-    const validateGoalLease = vi.fn(async (_actor: FileActor, request: { goalId: string; leaseToken: string }) =>
-      request.goalId === proof.goalId && request.leaseToken === proof.leaseToken
-        ? ok({ workspaceId: fixture.workspace.id, leaseGeneration: proof.leaseGeneration })
-        : err(appError('CONFLICT', 'Stale goal lease', true)));
-    const registry = new ToolRegistry({ ...fixture.services, goalMutationFence: fence, goals: { validateGoalLease } as never }, actor, fixture.options);
-    const input = { name: 'release-check', workspaceId: fixture.workspace.id, dryRun: false };
-    const denied = await registry.invoke('recipe_run', input);
-    expect(denied.structuredContent).toMatchObject({ status: 'failed', steps: [
-      { status: 'completed' }, { status: 'completed' },
-      { tool: 'benchmark_run', status: 'failed', response: { structuredContent: { error: { code: 'CONFLICT' } } } },
-    ] });
-    expect(fence.begin).not.toHaveBeenCalled();
-    expect(await fixture.process.list(actor, fixture.workspace.id)).toMatchObject({ ok: true, value: [] });
-    const admitted = await registry.invoke('recipe_run', { ...input, goalLease: proof });
-    expect(admitted.structuredContent).toMatchObject({ status: 'completed' });
-    expect(validateGoalLease).toHaveBeenCalledWith(actor, { goalId: proof.goalId, leaseToken: proof.leaseToken });
-    expect(fence.begin).toHaveBeenCalledTimes(1);
-    expect(fence.begin.mock.calls[0]?.[3]).toEqual(proof);
-    expect(fence.end).toHaveBeenCalledTimes(1);
-    // benchmark_run starts a managed process; wait for its terminal receipt before fixture teardown.
-    // Stopping a root that exits during Windows tree-kill can leave termination unverified.
-    await vi.waitFor(async () => {
-      const listed = await fixture.process.list(actor, fixture.workspace.id);
-      expect(listed.ok && listed.value.some((child) => child.state === 'exited')).toBe(true);
-    }, { timeout: 5000 });
-  }, 15_000);
-
   it('stops the recipe after a child reports unavailable and retains the exact response', async () => {
     const registry = new ToolRegistry({}, actor);
     const response = await registry.invoke('recipe_run', { name: 'release-check', workspaceId: 'missing', dryRun: false });
@@ -255,7 +223,7 @@ describe('checked workflows through registered tools', () => {
     const fixture = await createFixture();
     const unavailable = async (): Promise<ReturnType<typeof err>> => err(appError('INTERNAL_ERROR', 'Unexpected Goal operation'));
     const goals: NonNullable<McpApplicationServices['goals']> = {
-      runGoal: unavailable, getGoal: unavailable, validateGoalLease: unavailable, updateGoalPlan: unavailable,
+      runGoal: unavailable, getGoal: unavailable, updateGoalPlan: unavailable,
       updateGoalAcceptance: unavailable, reviseGoalIntent: unavailable, createContextCapsule: unavailable,
       getContextCapsule: unavailable, listContextCapsules: unavailable, recordDeliveryReceipt: unavailable,
       listDeliveryReceipts: unavailable, advanceGoalIteration: unavailable, checkpointGoal: unavailable,
@@ -275,19 +243,6 @@ describe('checked workflows through registered tools', () => {
     expect(await fixture.process.list(actor, fixture.workspace.id)).toMatchObject({ ok: true, value: [] });
   });
 });
-
-const proof: GoalLeaseProof = { goalId: 'recipe-goal', leaseToken: 'current-proof', leaseGeneration: 7 };
-
-function createFence(): NonNullable<McpApplicationServices['goalMutationFence']> & { readonly begin: ReturnType<typeof vi.fn<NonNullable<McpApplicationServices['goalMutationFence']>['begin']>> } {
-  return {
-    inspectWorkspaceFence: vi.fn(async () => ok({ goalId: proof.goalId, leaseGeneration: proof.leaseGeneration })),
-    begin: vi.fn(async (_actor, _workspaceId, _callId, received: GoalLeaseProof) => received.leaseToken === proof.leaseToken
-      ? ok({ goalId: received.goalId, leaseGeneration: received.leaseGeneration }) : err(appError('CONFLICT', 'Stale lease token', true))),
-    heartbeat: vi.fn(async () => undefined),
-    end: vi.fn(async () => undefined),
-    observe: vi.fn(async () => { throw new Error('Unexpected liveness mutation observation'); }),
-  };
-}
 
 async function createFixture(): Promise<{ directory: string; workspace: Workspace; services: McpApplicationServices; options: ToolRegistryOptions; process: ProcessService; git: GitService }> {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-checked-recipe-'));

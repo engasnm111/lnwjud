@@ -1,0 +1,466 @@
+{
+  "schemaVersion": 1,
+  "source": "https://github.com/engasnm111/lnwjud/releases",
+  "assets": [
+    {
+      "name": "lnwjud-Setup-5.0.0.exe",
+      "sizeBytes": 219303947,
+      "sha256": "700326a6b662924e62dfb5f147116dfb246c818c451acdfd3de20934e9fab80b"
+    },
+    {
+      "name": "lnwjud-Setup-5.0.0.exe.blockmap",
+      "sizeBytes": 228496,
+      "sha256": "ede45afe67498787db1d887bce7f99cd14e09de20faab9540c145f9bfefb66c7"
+    },
+    {
+      "name": "lnwjud-Setup-5.0.1.exe",
+      "sizeBytes": 219237042,
+      "sha256": "eb2f3afa8c8c1603c667db7309461500fdbbe02dc6ea30be5f43296524ad84a8"
+    },
+    {
+      "name": "lnwjud-Setup-5.0.1.exe.blockmap",
+      "sizeBytes": 228855,
+      "sha256": "98895256dbdb04a77502b85602c524e8735874b447564e97746378fd16bcde4c"
+    },
+    {
+      "name": "lnwjud-Setup-5.0.2.exe",
+      "sizeBytes": 219259795,
+      "sha256": "3a97f1a292c9511cd85abf299301bd93f9155715c6f34ad8749e4eed497ebf2d"
+    },
+    {
+      "name": "lnwjud-Setup-5.0.2.exe.blockmap",
+      "sizeBytes": 229193,
+      "sha256": "f30f9de729674d9daba98bc83ccb91d0f335d85261e27665450c616b5bb2557f"
+    },
+    {
+      "name": "lnwjud-Setup-5.1.0.exe",
+      "sizeBytes": 219241898,
+      "sha256": "b716f411a6bb1a3cdd14dfd2251a8f2a252c81fb285098dc36cc25107e9b07b9"
+    },
+    {
+      "name": "lnwjud-Setup-5.1.0.exe.blockmap",
+      "sizeBytes": 229537,
+      "sha256": "f60d960351909c22e1ca3dba17f41e0c687df96bc17a9666c1b930b3ee2ce06f"
+    },
+    {
+      "name": "lnwjud-Setup-5.1.1.exe",
+      "sizeBytes": 219249494,
+      "sha256": "af878306b0f5bae70dd7f0173f0e563be790f12207e1470cc85788b665c23dd6"
+    },
+    {
+      "name": "lnwjud-Setup-5.1.1.exe.blockmap",
+      "sizeBytes": 228834,
+      "sha256": "247341fbb7dd76140c13aaead01246f03ed58ac37b4a295705cd84e7e92fb014"
+    },
+    {
+      "name": "lnwjud-Setup-5.2.0.exe",
+      "sizeBytes": 219283340,
+      "sha256": "b08a37b5021916631a322c9a9ccb97124f9c1ba3966aa7ec5d6e824221371e77"
+    },
+    {
+      "name": "lnwjud-Setup-5.2.0.exe.blockmap",
+      "sizeBytes": 228176,
+      "sha256": "896fbc8089413b6ae051a9646ea0442059e350ab4f562a1dd2a2eefd2a1bed0e"
+    },
+    {
+      "name": "lnwjud-Setup-5.2.1.exe",
+      "sizeBytes": 219249852,
+      "sha256": "9c246acd925b8ef5119d94273bdc151cc1b411de379f9ef4722937cf440f1dde"
+    },
+    {
+      "name": "lnwjud-Setup-5.2.1.exe.blockmap",
+      "sizeBytes": 229528,
+      "sha256": "13764b9235f9024cde4effe750ee69ab12d28f0c01b20761b832de03c0288958"
+    },
+    {
+      "name": "lnwjud-Setup-5.2.2.exe",
+      "sizeBytes": 219260338,
+      "sha256": "25a3cee320b3dc9aaccf526c519cab4ff18d4db7700d4b9fa3a1269d7949e876"
+    },
+    {
+      "name": "lnwjud-Setup-5.2.2.exe.blockmap",
+      "sizeBytes": 228942,
+      "sha256": "1f7fd5aa4ab0bea13815dd3bfacd3081a4d59c4b4c81c6752daa8639d9835a7d"
+    },
+    {
+      "name": "lnwjud-Setup-5.3.0.exe",
+      "sizeBytes": 227370441,
+      "sha256": "2ca25be9f80b968c885ede1fb7ed0ba1b6b100f7ef0974bf49f61d8bc06af919"
+    },
+    {
+      "name": "lnwjud-Setup-5.3.0.exe.blockmap",
+      "sizeBytes": 237042,
+      "sha256": "7ed4cc6a6a15367e596b1a52661b7d98893b65f359bfbfdae9a5ff901bed7543"
+    },
+    {
+      "name": "lnwjud-Setup-5.3.1.exe",
+      "sizeBytes": 227330778,
+      "sha256": "ca16691e041153285abd0eae30b5e35324c86df0534893945fcd1064c63656d0"
+    },
+    {
+      "name": "lnwjud-Setup-5.3.1.exe.blockmap",
+      "sizeBytes": 237780,
+      "sha256": "f8e00f9b622eeb1918697c96b4c6301ce056c08f565d0808dcbfb147e89b0a6d"
+    },
+    {
+      "name": "lnwjud-Setup-5.4.0.exe",
+      "sizeBytes": 227416196,
+      "sha256": "130eb09f982edf22838f0b1496ae2d2bbfe324d5b70595af9312e29281a0c050"
+    },
+    {
+      "name": "lnwjud-Setup-5.4.0.exe.blockmap",
+      "sizeBytes": 237924,
+      "sha256": "912ffe6c755ef09be29de91138be3209823ec7b3f78d467211bdb741dd963ffb"
+    },
+    {
+      "name": "lnwjud-Setup-5.4.1.exe",
+      "sizeBytes": 227497183,
+      "sha256": "50ba61a925d20f7ac2f1f5f56dc62da3bd68cff5baf0033840e04612088a8342"
+    },
+    {
+      "name": "lnwjud-Setup-5.4.1.exe.blockmap",
+      "sizeBytes": 237359,
+      "sha256": "75ee51ad9e76e207751c830a04b205c3fe52fe2b9ec4e8e2d2d6c069f7d3554a"
+    },
+    {
+      "name": "lnwjud-Setup-5.4.2.exe",
+      "sizeBytes": 227430022,
+      "sha256": "185a3e44bbe80c7a6207c442081dfa78ecbda1ba462716837fdb458455bfdf9b"
+    },
+    {
+      "name": "lnwjud-Setup-5.4.2.exe.blockmap",
+      "sizeBytes": 238163,
+      "sha256": "caaeab6bc5b9c60c47f14ab0cc02072a12224ffa1402debd15aca28484f6dccb"
+    },
+    {
+      "name": "lnwjud-Setup-5.4.3.exe",
+      "sizeBytes": 230448841,
+      "sha256": "dbca16f666d0c0341a6ca9706305c2e8b6a19564b7802693262543a4b17fa919"
+    },
+    {
+      "name": "lnwjud-Setup-5.4.3.exe.blockmap",
+      "sizeBytes": 241430,
+      "sha256": "e5c9c4176b7316a522dfeaf4bcf13687645b201fae68f8a42531f4063659e0ea"
+    },
+    {
+      "name": "lnwjud-Setup-5.5.0.exe",
+      "sizeBytes": 230525771,
+      "sha256": "2dec12131f9943a7b267ac3f07fb972adb4c42ae89e2a4c863cbe14ce4bce28f"
+    },
+    {
+      "name": "lnwjud-Setup-5.5.0.exe.blockmap",
+      "sizeBytes": 241492,
+      "sha256": "9e6fe8100fa660d3910c466b872414c4974f71c7789b4c4c98c09a01056948a9"
+    },
+    {
+      "name": "lnwjud-Setup-5.5.1.exe",
+      "sizeBytes": 227658014,
+      "sha256": "3946ae106f347924542836b740147c524ff3b2bc5731b70ce5a2eb7e7e3f3a5f"
+    },
+    {
+      "name": "lnwjud-Setup-5.5.1.exe.blockmap",
+      "sizeBytes": 237622,
+      "sha256": "df08b1fb2d52d8c806de113c9a8f0d6dcbe28d21639e5617b2a61e136c202a19"
+    },
+    {
+      "name": "lnwjud-Setup-5.5.2.exe",
+      "sizeBytes": 227646931,
+      "sha256": "49cbec6f9a5acb0ca395c18d421216375e7967f6efb9427806904ff7b9fe0fad"
+    },
+    {
+      "name": "lnwjud-Setup-5.5.2.exe.blockmap",
+      "sizeBytes": 237621,
+      "sha256": "1799380fd8684c76ec32394cc33a6bfa140e8c6dd3ce09b96c8107110b44f0ff"
+    },
+    {
+      "name": "lnwjud-Setup-5.5.3.exe",
+      "sizeBytes": 227647300,
+      "sha256": "b4a0bf9c24688c9232dbf923b04f8d632be64ae431c54b38962cb2ad93a29206"
+    },
+    {
+      "name": "lnwjud-Setup-5.5.3.exe.blockmap",
+      "sizeBytes": 237627,
+      "sha256": "8981a3e638f3f7fbf428bdfe61d50697b13924430aa7c1b26bb9b73f7aee0224"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.0.exe",
+      "sizeBytes": 227625407,
+      "sha256": "3dd18ab8b28c59528681ab25fd506d5a0d35b762317bd9683b804dcd4bdf0aea"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.0.exe.blockmap",
+      "sizeBytes": 238415,
+      "sha256": "5faad175508f760b339abbc214c3623e2a358baf30a19caf57abb8f5974ea896"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.1.exe",
+      "sizeBytes": 227672862,
+      "sha256": "f68412b070ceab8bb7dd6077adef7340a0d3870ee008e00e9718aece1193bdaf"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.1.exe.blockmap",
+      "sizeBytes": 238209,
+      "sha256": "601d87dff8e12d4134b827c61ddef8046ee38b27159bef07cecc0c61c7c8968d"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.2.exe",
+      "sizeBytes": 227656550,
+      "sha256": "86e6449f975016fec305f47cf9224b12444e9c527b0cbc8a40301d5e7a8256c5"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.2.exe.blockmap",
+      "sizeBytes": 238227,
+      "sha256": "d5f33c0823659580a8d6dbfc9f69b548950aa88f63fd0ef1e32602c3e10abb82"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.3.exe",
+      "sizeBytes": 227875934,
+      "sha256": "a6564c3612ea201d8f283b68ebd98132eb9ab3ef7f940dad72ed93e6be738699"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.3.exe.blockmap",
+      "sizeBytes": 237800,
+      "sha256": "918237fafd9203b59039cc8a4674fda674a5154cf369eb4071608a09343ef5aa"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.4.exe",
+      "sizeBytes": 227906909,
+      "sha256": "cd3e41b5e43da4783621740c3dad37a14bf23c17bc278ee23eea310b14ac289f"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.4.exe.blockmap",
+      "sizeBytes": 237441,
+      "sha256": "da244f4d5098517ac26c4cc0a52a7cfc3f3cb182e6d1155143fc6b49f37fefc5"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.5.exe",
+      "sizeBytes": 227884372,
+      "sha256": "3a83e775cf5731ce0274c208bb405eee68414618c35e3f1669f2a56d4b51fe2c"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.5.exe.blockmap",
+      "sizeBytes": 237882,
+      "sha256": "4d019d6a52bd0ce7644a4c3a14a28cf11090b6948b265ec77e6df124048c3df0"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.6.exe",
+      "sizeBytes": 227884572,
+      "sha256": "f64397f00b9cf8e59a2bf1d8ac54279bc4ff1e216e00e64235a5e2ab7cee3292"
+    },
+    {
+      "name": "lnwjud-Setup-5.6.6.exe.blockmap",
+      "sizeBytes": 237912,
+      "sha256": "c411b96a51364d3f1e16b3bf192e4cf7f4aadee5c007e2847ecc3cf71a5f6c1f"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.0.exe",
+      "sizeBytes": 228003121,
+      "sha256": "8689cb728f4001d2216dc9744d39cbac8f0b2faed8b0b1972e89b077eb3d3a4d"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.0.exe.blockmap",
+      "sizeBytes": 237038,
+      "sha256": "6e459a2c4b47df8534dadb9b220da0691e1e82d5a898bbddddef09295d5b5dee"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.1.exe",
+      "sizeBytes": 228039205,
+      "sha256": "bcabf1218aef6b9d3ea2000df4628908b824ee9f0c1d72ee6feba86e7c1ddca9"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.1.exe.blockmap",
+      "sizeBytes": 237740,
+      "sha256": "0300f203c40fccfa7265119895953975d7d43dce9ff928250f1f88649ef30647"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.2.exe",
+      "sizeBytes": 228137792,
+      "sha256": "300644241ec0697ce6a0c59f2d13520e126af57081922309a25315b93ac90a1b"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.2.exe.blockmap",
+      "sizeBytes": 237658,
+      "sha256": "8b4a677579ddb7c7976c690939e7fb093f224b54a08d87bc545ea433e0368681"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.3.exe",
+      "sizeBytes": 234711068,
+      "sha256": "333b0bb4626aad44f02ab3d5da962e00fea5f415d8d94712b45b26d8537163c9"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.3.exe.blockmap",
+      "sizeBytes": 244489,
+      "sha256": "1f37d88addede4cb083abec3ec5bd8d683ed5b87465d5cce5cb62addd8bf0b7d"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.4.exe",
+      "sizeBytes": 234717682,
+      "sha256": "d034cf7c30d279f2b494041db5ef53cb0d48a95720d86d0c62dc9690899eca6c"
+    },
+    {
+      "name": "lnwjud-Setup-5.7.4.exe.blockmap",
+      "sizeBytes": 244406,
+      "sha256": "b1402f52e02163a2a59ae05e3a067e7f8b9cb0bbd15f9dd5e849cbd1374cf5ba"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.0.exe",
+      "sizeBytes": 239630496,
+      "sha256": "7f61d1d3a950dc44334eb6ebee41f15d6a3066a2c7226014277397fc151b90dd"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.0.exe.blockmap",
+      "sizeBytes": 250987,
+      "sha256": "406ca7d2978a561a0afb4a4c6a039d1a64cd55283d43c05a42ab951466822656"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.1.exe",
+      "sizeBytes": 239631405,
+      "sha256": "fd8389fd2dde153718dc326fd8008f583e395ea10b9d332d1c4f23046c286564"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.1.exe.blockmap",
+      "sizeBytes": 250971,
+      "sha256": "eb1582cfa31f804f161c60788245415e046bbba9d8febedde94c96e285ee30e0"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.2.exe",
+      "sizeBytes": 239633974,
+      "sha256": "470c87c68cfa4de0c26625be84dc56a654a7b8dba2ed6abcd90d29d08a8433cb"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.2.exe.blockmap",
+      "sizeBytes": 250926,
+      "sha256": "48280fad41ba2296af7cc7253df9b0bc26ea04b13dc47a0958b5378dd65b6c52"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.3.exe",
+      "sizeBytes": 239642827,
+      "sha256": "019c95485372f6b08151434bec72b3a3c12bd518ff40f5da96fe09d08a32cb36"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.3.exe.blockmap",
+      "sizeBytes": 251134,
+      "sha256": "e3737b3ff069f91d8d803af23d6655f733512fb7e91758685ae2492649fed644"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.4.exe",
+      "sizeBytes": 239593358,
+      "sha256": "b8a16ee768ce41a7c77e7122ac5bf4e90a1f64109de5c4e93086e3db018e8182"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.4.exe.blockmap",
+      "sizeBytes": 251137,
+      "sha256": "6e033689d51caf081c593f5d6b7419c3f3b5d9734d689047526a364f9bc827c2"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.5.exe",
+      "sizeBytes": 239626980,
+      "sha256": "f9a639f478d81798bf665ee53ca5bbbfebd553c1cbbbaff743a47bfe2a904879"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.5.exe.blockmap",
+      "sizeBytes": 250736,
+      "sha256": "3e4056f3dc84e0ebf8c85d94316d184a38e09c8bf09226764cf5a098f35d4f24"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.6.exe",
+      "sizeBytes": 239628246,
+      "sha256": "092ed70fb0179c0fb3cde1cc5aa55fc0a06e1823a2070530badbbd2f889406a6"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.6.exe.blockmap",
+      "sizeBytes": 250224,
+      "sha256": "95ce052ddb2f0c2e6e691f48c5cc1f56e99aa259304d37dbd9b9504cbe3329fd"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.7.exe",
+      "sizeBytes": 239730263,
+      "sha256": "8bfe85fd964065b6f32ff82755bc77c92f4f1878a0d21abc2f35d2f7993af0b1"
+    },
+    {
+      "name": "lnwjud-Setup-5.8.7.exe.blockmap",
+      "sizeBytes": 251158,
+      "sha256": "ed7f13faae38f26d5c4cbd8e99a5a8369561e0e0ae38408a958cadbbda2c53a0"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.0.exe",
+      "sizeBytes": 291353274,
+      "sha256": "21d380e6f10bc51d79f1e171f7756e1f2db53df69646c32aeffe1b55d31e846a"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.0.exe.blockmap",
+      "sizeBytes": 302425,
+      "sha256": "e8fca3ab841a88307fb6bd49cef2a772eff1cae9e46a0cb9507533132d0fd9c8"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.1.exe",
+      "sizeBytes": 302368187,
+      "sha256": "82489e4ab068f0e05903fdb36d42818b17c7a6c5198e9220c3c4e4e5959a0ca3"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.1.exe.blockmap",
+      "sizeBytes": 314859,
+      "sha256": "b3de11b4cadb83d5a315469314277ab05fe9b5910b1647753d3dbe0ef9232374"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.3.exe",
+      "sizeBytes": 394155439,
+      "sha256": "7c87a25c0212e9bfa46a54a0b61519f59bde344c185fa632372f1e68ea15bfc7"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.3.exe.blockmap",
+      "sizeBytes": 408326,
+      "sha256": "76812efb4ed33654b2fa67700a009e0e3cb889b216ca435498ad416663265aca"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.5.exe",
+      "sizeBytes": 394148221,
+      "sha256": "3d9d4a1edfa4439a923603eac1ed2cf9e277579514b360d22d6a63bb0468b089"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.5.exe.blockmap",
+      "sizeBytes": 408093,
+      "sha256": "9ade8e972e3d4ce1964dd1696b06d6065179b34f9a1e97aa6a2b1a3a559d13bc"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.6.exe",
+      "sizeBytes": 394175783,
+      "sha256": "c08cd07f1d88f105ba5d6b89a4a6fc52bcc1122e1899b133d189711b34df69f3"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.6.exe.blockmap",
+      "sizeBytes": 407314,
+      "sha256": "af56da4b60fb964ea08d97aae410ea1cb67e59509b1b3c66fa30e4c1679760a7"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.7.exe",
+      "sizeBytes": 394174709,
+      "sha256": "d36504f08ebd16bb417623638cef543ae6b075a05c77049707563e924ab010ee"
+    },
+    {
+      "name": "lnwjud-Setup-5.9.7.exe.blockmap",
+      "sizeBytes": 408234,
+      "sha256": "a0053fe6ceba7d1ec3e2520adfb75d2bc34ddbb4c4e7942f71b3212dd7affe3b"
+    },
+    {
+      "name": "lnwjud-Update-5.9.3-win32-x64.zip",
+      "sizeBytes": 398340418,
+      "sha256": "e66fc050bcb1818186fa27d0c04b736364f31814ade3591df2cbddd04da31bc0"
+    },
+    {
+      "name": "lnwjud-Update-5.9.5-win32-x64.zip",
+      "sizeBytes": 398328921,
+      "sha256": "13aa2997102733c1022b79e07372c54082d6d27d3daf263da463050ee29723d6"
+    },
+    {
+      "name": "lnwjud-Update-5.9.6-win32-x64.zip",
+      "sizeBytes": 398345294,
+      "sha256": "ce9c414183d22002bef73e3b51dbfb1a09c0591b2b342243070ecd6a591d51bc"
+    },
+    {
+      "name": "lnwjud-Update-5.9.7-win32-x64.zip",
+      "sizeBytes": 398348292,
+      "sha256": "3d10ff3bfc573ed6bbd65103981a014b4010242f311d21f5d60d401029a37348"
+    }
+  ]
+}

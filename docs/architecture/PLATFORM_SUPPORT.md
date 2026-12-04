@@ -1,10 +1,6 @@
 # Native platform support contract
 
-Status: v4.62.2 cross-platform release-candidate contract. Windows remains a supported
-release target; macOS and Linux packages are built and verified on their target
-hosts under the same exact-commit CI release sequence. This document is the
-source of truth for what is shipped, dependency-gated, preview, or deliberately
-removed on a host platform.
+This matrix describes the published 5.x packages and their platform contracts. The Rust candidate uses a system WebView and has separate target-native packaging and installed checks. [Current release](https://github.com/engasnm111/lnwjud/releases/tag/v5.9.7) · [Rust release checks](../development/RELEASE_PROCESS.md)
 
 ## Decision rules
 
@@ -29,11 +25,11 @@ removed on a host platform.
 
 | Host | Architecture | Tier | Release baseline | Desktop/session gate |
 | --- | --- | --- | --- | --- |
-| Windows 10/11 | x64 | supported | v4.62.2 Setup and Portable | Interactive Windows desktop |
+| Windows 10/11 | x64 | supported | Published Setup and Portable | Interactive Windows desktop |
 | macOS 13+ | arm64 | supported target | DMG/ZIP built on macOS 15; exact artifact gated on macOS 26; ad-hoc community or Developer ID policy | Accessibility/Screen Recording as needed |
 | macOS 13+ | x64 | supported target | DMG/ZIP built on macOS 15 Intel; exact artifact gated on macOS 26 Intel; ad-hoc community or Developer ID policy | Accessibility/Screen Recording as needed |
 | Ubuntu 24.04 LTS | x64 | supported target | Target-native AppImage and DEB | GNOME Wayland and X11 smoke |
-| Linux | arm64 | preview | Target-native artifact/runtime parity required | Wayland/X11 session-specific gates |
+| Linux | arm64 | supported target | Published AppImage and DEB | Wayland and X11 session checks |
 | Other OS/architectures | any | unsupported | No release artifact | Fail closed with `unsupported_platform` |
 
 Linux acceptance starts with Ubuntu 24.04 LTS, GNOME Wayland, and X11. KDE

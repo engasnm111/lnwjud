@@ -12,6 +12,9 @@ import { parseStrictJson } from './update-trust/release-envelope.mjs';
 const repositoryRoot = path.resolve(import.meta.dirname, '..');
 const packageJson = JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8'));
 const version = String(packageJson.version ?? '').trim();
+if (/^\d+\./.test(version) && Number(version.split('.')[0]) >= 6) {
+  throw new Error('Native v6+ release cannot use the legacy Electron collector; verified target-native production evidence is required.');
+}
 const stagingDirectory = requiredDirectory('LNWJUD_RELEASE_STAGING_DIRECTORY');
 const assetsDirectory = requiredDirectory('LNWJUD_RELEASE_ASSETS_DIRECTORY');
 const expectedCommit = requiredValue('LNWJUD_RELEASE_COMMIT');

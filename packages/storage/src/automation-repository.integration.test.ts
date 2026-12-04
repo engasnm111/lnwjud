@@ -228,9 +228,9 @@ async function createFixture(): Promise<{ database: SqliteDatabase; repository: 
     VALUES (?, ?, ?, ?, ?)`).run('workspace-a', 'Workspace A', 'C:\\workspace-a', 'C:\\workspace-a', now);
   const goals = new SqliteGoalRepository(database);
   await goals.acquire({
-    goalId: 'goal-a', workspaceId: 'workspace-a', goalKey: 'goal-key-a', ownerClientId: 'client-a', ownerSessionId: 'session-a',
+    goalId: 'goal-a', workspaceId: 'workspace-a', goalKey: 'goal-key-a', ownerClientId: 'client-a',
     objective: 'Build safely', plan: { steps: [{ id: 'goal-build', title: 'Build', status: 'pending' }] },
-    leaseTokenHash: 'lease-hash', leaseSeconds: 600, now,
+    now,
   });
   return { database, repository: new SqliteAutomationRepository(database) };
 }

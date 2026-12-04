@@ -113,12 +113,8 @@ describe('tool catalog readiness aggregation', () => {
     });
     expect(disabledCodex?.remediationIds).toContain('configure_codex');
 
-    const eccDisabled = (await service({}, { eccEnabled: false }).catalog.getSnapshot('en')).items.find((item) => item.name === 'ecc_catalog');
-    expect(eccDisabled).toMatchObject({
-      readiness: 'disabled', readinessReason: 'feature_disabled', deliveryState: 'feature_disabled', systemEligible: false, effectiveExposed: false,
-    });
-    expect((await service({}, { eccEnabled: false }).catalog.getSnapshot('en')).items.find((item) => item.name === 'ecc_status')).toMatchObject({ systemEligible: true, effectiveExposed: true });
-    expect((await service({}, { eccEnabled: true }).catalog.getSnapshot('en')).items.find((item) => item.name === 'ecc_catalog')).toMatchObject({ systemEligible: true, effectiveExposed: true });
+    const legacyEcc = await service({}, { eccEnabled: true }).catalog.getSnapshot('en');
+    expect(legacyEcc.items.some(({ name }) => name.startsWith('ecc_'))).toBe(false);
 
     const disabledWithOverride = service({}, { codexEnabled: false, availabilityOverrides: { codex_run: 'enabled' } });
     const gatedCodex = (await disabledWithOverride.catalog.getSnapshot('en')).items.find((item) => item.name === 'codex_run');

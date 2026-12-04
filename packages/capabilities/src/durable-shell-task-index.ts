@@ -84,6 +84,7 @@ export interface DurableShellTaskIndexOptions {
   readonly capacityClass?: ReservationCapacityClass;
   readonly inspectTask: (taskId: string, owner?: IndexedTaskOwner) => Promise<ActiveTaskInspection>;
   readonly verifyContainedTermination?: (reservation: DurableTaskReservation) => Promise<boolean>;
+  readonly verifyTerminalForMaintenance?: (taskId: string, owner: IndexedTaskOwner) => Promise<boolean>;
   readonly inspectNativeWriter?: (reservation: DurableTaskReservation) => Promise<NativeWriterInspection>;
   readonly areWorkspacesDisjoint?: (leftId: string, rightId: string) => Promise<boolean>;
   readonly loadLaunchRecord?: (taskId: string) => Promise<DurableTaskLaunchRecord | undefined>;
@@ -289,6 +290,44 @@ export class DurableShellTaskIndex {
     if (marker?.taskId === taskId && marker.requestDigest === requestDigest) return true;
     try { await lstat(this.markerPath(taskId)); return true; }
     catch (error: unknown) { return !isRecord(error) || error.code !== 'ENOENT'; }
+  }
+
+  /**
+   * Reconcile bounded batches without admitting a new writer. The native proof
+   * is obtained outside the lock; only an unchanged, exact marker can be removed.
+   * Unknown, active, legacy and unreadable markers are always retained.
+   */
+  public async reconcileNativeReservations(after = ''): Promise<string> {
+    await this.ensureDirectories();
+    const markers = (await this.readMarkers()).filter(marker =>
+      marker.record !== undefined && marker.record.legacy !== true
+      && marker.record.nativeBinding !== undefined
+      && reservationCapacityClass(marker.record) === 'durable_shell'
+      && marker.record.mutationKind === 'opaque'
+      && marker.path > after).sort((left, right) => left.path < right.path ? -1 : 1);
+    const batch = markers.slice(0, 16);
+    const verified = new Map<string, MarkerRecord>();
+    for (let offset = 0; offset < batch.length; offset += 4) {
+      await Promise.all(batch.slice(offset, offset + 4).map(async marker => {
+        const record = marker.record;
+        // Maintenance is observation-only. It must not abort or recover an
+        // undispatched/unknown attempt merely because a timer fired.
+        if (record && await this.options.verifyTerminalForMaintenance?.(record.taskId, record).catch(() => false) === true) {
+          verified.set(marker.path, record);
+        }
+      }));
+    }
+    if (verified.size > 0) {
+      await this.withLock(async () => {
+        for (const marker of await this.readMarkers()) {
+          const prior = verified.get(marker.path);
+          if (prior !== undefined && JSON.stringify(prior) === JSON.stringify(marker.record)) {
+            await this.removeMarker(marker.path);
+          }
+        }
+      });
+    }
+    return markers.length > batch.length ? batch[batch.length - 1]!.path : '';
   }
 
   public async diagnostics(): Promise<WriterAdmissionDiagnostics> {

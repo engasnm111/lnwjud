@@ -1,7 +1,8 @@
 # Install lnwjud on Linux
 
-Ubuntu 24.04 LTS has target-native x64 and arm64 packages. GNOME Wayland and
-X11 are acceptance sessions. KDE Wayland is a smoke target.
+The public v5.9.7 Linux release provides separate AppImage and DEB packages for x64 and arm64. Ubuntu 24.04 LTS is the release target. GNOME Wayland and X11 are acceptance sessions. KDE Wayland is a smoke target. [Published Linux downloads](https://github.com/engasnm111/lnwjud/releases/tag/v5.9.7)
+
+The Rust DEB packaging path uses Tauri with WebKitGTK and GTK. Native Linux packaging still needs parity evidence and a verified launch for each target architecture. [Release process](development/RELEASE_PROCESS.md)
 
 ## Install and verify
 

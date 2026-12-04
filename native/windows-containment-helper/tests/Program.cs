@@ -131,6 +131,8 @@ internal static class NativeTests
                 case "unknown-cancel-collision-test": TestUnknownCancelCollision(); return 0;
                 case "job-collision-release-test": TestJobCollisionRelease(); return 0;
                 case "terminal-release-recovery-test": TestTerminalReleaseRecovery(); return 0;
+                case "attempt-history-capacity-test": AttemptHistoryCapacityTests.Run(); return 0;
+                case "attempt-history-rpc-test": AttemptHistoryCapacityTests.RunRpcAsync().GetAwaiter().GetResult(); return 0;
                 case "post-reboot-recovery-test": TestPostRebootRecovery(); TestManagedWriterRegistration(); return 0;
                 case "rpc-absent-child":
                     WindowsContainmentServiceClient.ServiceNameForAbsenceTest = "lnwjud-absent-" + Guid.NewGuid().ToString("N");
@@ -267,6 +269,7 @@ internal static class NativeTests
                 }
                 case "endpoint-exit259-tests": TestEndpointExit259(); return 0;
                 case "service-failure-reason-tests": TestServiceFailureReason(); Console.WriteLine("PASS safe service installer failure codes"); return 0;
+                case "service-install-path-tests": TestServiceInstallPathValidation(); Console.WriteLine("PASS versioned service path and manifest binding"); return 0;
                 case "post-reboot-recovery": TestPostRebootRecovery(); Console.WriteLine("PASS persisted termination-unknown records reconcile only after a verified new boot"); return 0;
                 case "service-restart-tests":
                     TestServiceRestartAndJobReconciliation();
@@ -354,6 +357,7 @@ internal static class NativeTests
             Console.WriteLine("PASS crash recovery keeps unknown reservations and persists terminal release");
             TestPostRebootRecovery();
             TestManagedWriterRegistration();
+            AttemptHistoryCapacityTests.Run();
             Console.WriteLine("PASS post-reboot recovery requires new boot, absent Job, exact owner, and retains import holds");
             TestServiceRestartAndJobReconciliation();
             Console.WriteLine("PASS service restart reconciles dead jobs, preserves live descendants, and cancels cleanly");
@@ -504,6 +508,11 @@ internal static class NativeTests
         AssertReason(new UnauthorizedAccessException("C:\\private\\customer-secret"), true, "SERVICE_INSTALL_UNEXPECTED");
         AssertReason(new IOException("SERVICE_INSTALL_BAD;C:\\private\\secret"), true, "SERVICE_INSTALL_UNEXPECTED");
         AssertReason(new IOException(new string('A', 200)), true, "SERVICE_INSTALL_UNEXPECTED");
+        if (Program.ServiceSetupFailureReason("service-install-v6", new IOException("SERVICE_INSTALL_ACL_UNTRUSTED")) != "SERVICE_INSTALL_ACL_UNTRUSTED"
+            || Program.ServiceSetupFailureReason("service-uninstall-v6", new IOException("SERVICE_REMOVE_OPEN_FAILED")) != "SERVICE_REMOVE_OPEN_FAILED"
+            || Program.ServiceSetupFailureReason("service-install-v6", new IOException("SERVICE_INSTALL_BAD;C:\\private\\secret")) != "SERVICE_INSTALL_UNEXPECTED"
+            || Program.ServiceSetupFailureReason("service", new IOException("SERVICE_INSTALL_ACL_UNTRUSTED")) is not null)
+            throw new Exception("Versioned service diagnostic contract is invalid");
     }
 
     private static void TestServiceStoreCreation(string root)
@@ -701,6 +710,42 @@ internal static class NativeTests
         ExpectFailure<IOException>(() => WindowsContainmentServiceInstaller.ValidateImagePath(outside, programFiles), "SERVICE_INSTALL_ROOT_UNPROTECTED");
         var wrongLayout = Path.Combine(installRoot, "resources", "other", "lnwjud-containment.exe");
         ExpectFailure<IOException>(() => WindowsContainmentServiceInstaller.ValidateImagePath(wrongLayout, programFiles), "SERVICE_INSTALL_LAYOUT_INVALID");
+        var versioned = Path.Combine(installRoot, "resources", "native-containment-v6-123456789abc", "lnwjud-containment.exe");
+        if (WindowsContainmentServiceInstaller.ValidateImagePath(versioned, programFiles) != installRoot)
+            throw new Exception("The versioned service must use the same protected install root");
+        var retryVersioned = Path.Combine(installRoot, "resources", "native-containment-v6-123456789abc-abcdef012345", "lnwjud-containment.exe");
+        if (WindowsContainmentServiceInstaller.ValidateImagePath(retryVersioned, programFiles) != installRoot)
+            throw new Exception("Manifest-qualified retry slot must resolve to the protected installation");
+        var invalidRetry = Path.Combine(installRoot, "resources", "native-containment-v6-123456789abc-unowned", "lnwjud-containment.exe");
+        ExpectFailure<IOException>(() => WindowsContainmentServiceInstaller.ValidateImagePath(invalidRetry, programFiles), "SERVICE_INSTALL_LAYOUT_INVALID");
+        var invalidVersioned = Path.Combine(installRoot, "resources", "native-containment-v6-unowned", "lnwjud-containment.exe");
+        ExpectFailure<IOException>(() => WindowsContainmentServiceInstaller.ValidateImagePath(invalidVersioned, programFiles), "SERVICE_INSTALL_LAYOUT_INVALID");
+
+        var temporary = Directory.CreateTempSubdirectory("lnwjud-service-manifest-");
+        try
+        {
+            static string Hash(byte[] bytes) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+            var image = Encoding.UTF8.GetBytes("fixture helper");
+            var pin = Encoding.UTF8.GetBytes("fixture pin");
+            var manifest = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = 2, buildId = Program.BuildId, platform = "win32", architecture = "x64",
+                filename = "lnwjud-containment.exe", pinFilename = "lnwjud-containment-pin.node",
+                sha256 = Hash(image), pinSha256 = Hash(pin)
+            });
+            var directory = Directory.CreateDirectory(Path.Combine(temporary.FullName,
+                "native-containment-v6-" + Hash(image)[..12] + "-" + Hash(manifest)[..12]));
+            var executable = Path.Combine(directory.FullName, "lnwjud-containment.exe");
+            File.WriteAllBytes(executable, image);
+            File.WriteAllBytes(Path.Combine(directory.FullName, "lnwjud-containment-pin.node"), pin);
+            var manifestPath = Path.Combine(directory.FullName, "manifest.json");
+            File.WriteAllBytes(manifestPath, manifest);
+            WindowsContainmentServiceInstaller.VerifyPackageManifest(executable);
+            // A semantically equivalent manifest still has a different slot identity.
+            File.AppendAllText(manifestPath, " ");
+            ExpectFailure<IOException>(() => WindowsContainmentServiceInstaller.VerifyPackageManifest(executable), "SERVICE_PACKAGE_HASH_MISMATCH");
+        }
+        finally { temporary.Delete(true); }
     }
 
     private static void TestServiceAttemptLedger()

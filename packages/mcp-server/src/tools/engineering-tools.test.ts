@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { appError, err, ok, type EngineeringGoalMetadata } from '@lnwjud/domain';
+import { engineeringGoalMetadata, type EngineeringPreparation } from '@lnwjud/application';
 import { engineeringTools } from './engineering-tools.js';
 
 const actor = { clientId: 'test-client', clientName: 'Engineering test' };
@@ -49,7 +50,7 @@ describe('engineering_prepare_task', () => {
 });
 
 describe('engineering_start_task', () => {
-  const prepared = (): ReturnType<typeof ok> => ok({
+  const prepared = (): ReturnType<typeof ok<EngineeringPreparation>> => ok({
     objective: 'Fix auth bug',
     assessment: { project: { kind: 'node' } },
     policy: { enabled: true, policyDigest: 'digest-1', reasons: ['enabled'] },
@@ -111,22 +112,27 @@ describe('engineering_start_task', () => {
   });
 
   it('resumes an existing engineering goal without replacing its evolved plan or metadata', async () => {
-    const runGoal = vi.fn(async () => ok({ goalId: 'goal-1', status: 'active', acquired: true }));
-    const getGoal = vi.fn(async () => ok({
-      goalId: 'goal-1',
-      engineering: { schemaVersion: 1, policyDigest: 'digest-1', scopedPath: 'src/auth/session.ts' },
+    const current = prepared();
+    if (!current.ok) throw new Error('Fixture preparation failed');
+    const saved = {
+      goalId: 'goal-1', status: 'active', revision: 4, userIntentRevision: 0,
+      engineering: engineeringGoalMetadata(current.value.policy.policyDigest, current.value.workflow, 'src/auth/session.ts'),
       plan: { steps: [{ id: 'reproduce', title: 'Reproduce', status: 'completed' }] },
-    } as never));
+    };
+    const runGoal = vi.fn(async () => ok({ ...saved, acquired: true }));
+    const getGoal = vi.fn(async () => ok(saved as never));
+    const checkpointGoal = vi.fn();
     const prepare = vi.fn(async () => prepared());
     const tools = engineeringTools({
       actor,
       contextEconomy: {} as never,
-      services: { goals: { runGoal, getGoal } as never, engineeringPreparation: { prepare } as never },
+      services: { goals: { runGoal, getGoal, checkpointGoal } as never, engineeringPreparation: { prepare } as never },
     });
     const tool = tools.find((entry) => entry.name === 'engineering_start_task');
     const input = { workspaceId: 'workspace-1', goalKey: 'engineering.auth-fix', objective: 'Fix auth bug' };
 
-    expect(await tool?.execute(input, new AbortController().signal)).toMatchObject({ ok: true });
+    expect(await tool?.execute(input, new AbortController().signal)).toMatchObject({ ok: true, value: { plan: saved.plan, engineering: saved.engineering } });
+    expect(checkpointGoal).not.toHaveBeenCalled();
     expect(prepare).toHaveBeenCalledWith('workspace-1', 'Fix auth bug', 'src/auth/session.ts');
     expect(runGoal).toHaveBeenCalledWith(actor, input);
   });
@@ -135,7 +141,7 @@ describe('engineering_start_task', () => {
     const existingEngineering = { schemaVersion: 1, policyDigest: 'digest-active', scopedPath: 'src/auth/session.ts', gates: [] };
     const getGoal = vi.fn(async () => ok({ goalId: 'goal-1', engineering: existingEngineering } as never));
     const runGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', revision: 4, userIntentRevision: 1,
+      goalId: 'goal-1', status: 'active', acquired: true, revision: 4, userIntentRevision: 1,
       currentPhase: 'validate', nextAction: 'Continue validation', blockers: [], trackedTasks: [], engineering: existingEngineering,
     } as never));
     const checkpointGoal = vi.fn();
@@ -176,7 +182,7 @@ describe('engineering_start_task', () => {
 
     const getGoal = vi.fn(async () => ok({ goalId: 'goal-1', engineering: { schemaVersion: 1, policyDigest: 'old-digest', gates: [], reviewFindings: [] } } as never));
     const changedRunGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', leaseGeneration: 3,
+      goalId: 'goal-1', status: 'active', acquired: true,
       revision: 5, userIntentRevision: 2, currentPhase: 'validate', nextAction: 'Run validation', blockers: [], trackedTasks: [],
       engineering: { schemaVersion: 1, policyDigest: 'old-digest', gates: [], reviewFindings: [] },
     } as never));
@@ -191,7 +197,7 @@ describe('engineering_start_task', () => {
     }).find((entry) => entry.name === 'engineering_start_task');
     expect(await changed?.execute(input, new AbortController().signal)).toMatchObject({
       ok: true,
-      value: { acquired: true, leaseToken: 'lease-1', revision: 6, engineeringTask: { policyDigest: 'digest-1', goalRevision: 6, userIntentRevision: 2 } },
+      value: { acquired: true, revision: 6, engineeringTask: { policyDigest: 'digest-1', goalRevision: 6, userIntentRevision: 2 } },
     });
     expect(checkpointGoal).toHaveBeenCalledWith(actor, expect.objectContaining({
       goalId: 'goal-1', expectedRevision: 5,
@@ -231,7 +237,7 @@ describe('engineering_start_task', () => {
       ],
     };
     const runGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', leaseGeneration: 4,
+      goalId: 'goal-1', status: 'active', acquired: true,
       revision: 8, userIntentRevision: 3, currentPhase: 'audit', nextAction: 'Inspect the source', blockers: [],
       trackedTasks: [{ taskId: 'task-1', provider: 'legacy_auto', role: 'blocking_job', cancelWithGoal: true }],
       lastCheckpoint: { resumeContext: {
@@ -247,7 +253,7 @@ describe('engineering_start_task', () => {
           'Engineering gate package remains running and must be verified before completion.',
           'Engineering gate package remains blocked and must be verified before completion.',
         ],
-        resumePrerequisites: ['Retain the acquired lease.'],
+        resumePrerequisites: ['Retain the current task scope.'],
         stateFacts: [{ kind: 'note' as const, value: 'Acquired snapshot is authoritative.' }],
         artifacts: [{ kind: 'path' as const, value: 'artifacts/review.json' }],
       } },
@@ -294,7 +300,7 @@ describe('engineering_start_task', () => {
         ]),
         failedAttempts: ['Previous review found an obsolete gate.'],
         pendingValidation: expect.arrayContaining(['Recheck the updated gate set.', expect.stringContaining('docs_impact')]),
-        resumePrerequisites: ['Retain the acquired lease.'],
+        resumePrerequisites: ['Retain the current task scope.'],
         stateFacts: expect.arrayContaining([expect.objectContaining({ kind: 'note', value: expect.stringContaining('exact_sha_ci') })]),
         artifacts: [{ kind: 'path', value: 'artifacts/review.json' }],
       }),
@@ -359,7 +365,7 @@ describe('engineering_start_task', () => {
     const acquiredEngineering = { ...existingEngineering, gates: [] };
     const getGoal = vi.fn(async () => ok({ goalId: 'goal-1', engineering: existingEngineering } as never));
     const runGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', revision: 8, userIntentRevision: 3,
+      goalId: 'goal-1', status: 'active', acquired: true, revision: 8, userIntentRevision: 3,
       currentPhase: 'audit', nextAction: 'Inspect the source', blockers: [], trackedTasks: [],
       lastCheckpoint: { resumeContext }, engineering: acquiredEngineering,
     } as never));
@@ -412,7 +418,7 @@ describe('engineering_start_task', () => {
     };
     const getGoal = vi.fn(async () => ok({ goalId: 'goal-1', engineering: existingEngineering } as never));
     const runGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', revision: 5, userIntentRevision: 2,
+      goalId: 'goal-1', status: 'active', acquired: true, revision: 5, userIntentRevision: 2,
       currentPhase: 'validate', nextAction: 'Run CI', blockers: [], trackedTasks: [], engineering: existingEngineering,
     } as never));
     const checkpointGoal = vi.fn(async (_actor, request: { engineering?: unknown }) => ok({
@@ -461,7 +467,7 @@ describe('engineering_start_task', () => {
     };
     const getGoal = vi.fn(async () => ok({ goalId: 'goal-1', engineering: existingEngineering } as never));
     const runGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', revision: 5, userIntentRevision: 2,
+      goalId: 'goal-1', status: 'active', acquired: true, revision: 5, userIntentRevision: 2,
       currentPhase: 'validate', nextAction: 'Run CI', blockers: [], trackedTasks: [], engineering: existingEngineering,
     } as never));
     const checkpointGoal = vi.fn(async (_actor, request: { engineering?: unknown }) => ok({
@@ -490,7 +496,7 @@ describe('engineering_start_task', () => {
     expect(checkpointGoal).not.toHaveBeenCalled();
   });
 
-  it('reprepares with the acquired scope when the implicit scope changes during lease acquisition', async () => {
+  it('reprepares with the acquired scope when the implicit scope changes while resuming the Goal', async () => {
     const initialEngineering = {
       schemaVersion: 1 as const, primaryTaskKind: 'bugfix' as const, riskTier: 'high' as const,
       policyDigest: 'before-acquisition', deliveryScope: 'local' as const, scopedPath: 'src/old-scope.ts', gates: [],
@@ -498,7 +504,7 @@ describe('engineering_start_task', () => {
     const acquiredEngineering = { ...initialEngineering, policyDigest: 'acquired-snapshot', scopedPath: 'src/new-scope.ts' };
     const getGoal = vi.fn(async () => ok({ goalId: 'goal-1', engineering: initialEngineering } as never));
     const runGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', revision: 7, userIntentRevision: 4,
+      goalId: 'goal-1', status: 'active', acquired: true, revision: 7, userIntentRevision: 4,
       currentPhase: 'validate', nextAction: 'Run checks', blockers: [], trackedTasks: [], engineering: acquiredEngineering,
     } as never));
     const checkpointGoal = vi.fn(async (_actor, request: { engineering?: unknown }) => ok({
@@ -528,7 +534,7 @@ describe('engineering_start_task', () => {
     }));
   });
 
-  it.each(['preparation error', 'disabled policy', 'payload near limit'] as const)('releases the acquired lease when preparation at the acquired scope has a %s', async (failure) => {
+  it.each(['preparation error', 'disabled policy', 'payload near limit'] as const)('records a failed preparation at the resumed scope for %s', async (failure) => {
     const initialEngineering = {
       schemaVersion: 1 as const, primaryTaskKind: 'bugfix' as const, riskTier: 'high' as const,
       policyDigest: 'before-acquisition', deliveryScope: 'local' as const, scopedPath: 'src/old-scope.ts', gates: [],
@@ -550,7 +556,7 @@ describe('engineering_start_task', () => {
     const checkpointEvidence = [{ kind: 'path' as const, value: 'docs/plan.md' }];
     const getGoal = vi.fn(async () => ok({ goalId: 'goal-1', engineering: initialEngineering } as never));
     const runGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', revision: 7, userIntentRevision: 4,
+      goalId: 'goal-1', status: 'active', acquired: true, revision: 7, userIntentRevision: 4,
       currentPhase: 'validate', nextAction: 'Run checks', blockers: ['Validation remains'], trackedTasks,
       lastCheckpoint: { evidence: checkpointEvidence, resumeContext }, engineering: acquiredEngineering,
     } as never));
@@ -575,16 +581,15 @@ describe('engineering_start_task', () => {
     await expect(tool?.execute({ workspaceId: 'workspace-1', goalKey: 'engineering.auth-fix', objective: 'Fix auth bug' }, new AbortController().signal)).resolves.toMatchObject({ ok: false });
     expect(checkpointGoal).toHaveBeenCalledOnce();
     if (failure === 'payload near limit') {
-      const releasedResumeContext = checkpointGoal.mock.calls[0]?.[1].resumeContext;
-      const serializedResumeContext = JSON.stringify(releasedResumeContext);
+      const recordedResumeContext = checkpointGoal.mock.calls[0]?.[1].resumeContext;
+      const serializedResumeContext = JSON.stringify(recordedResumeContext);
       expect(serializedResumeContext.length).toBeLessThanOrEqual(64_000);
-      expect((releasedResumeContext as { failedAttempts: readonly string[] }).failedAttempts.at(-1)).toMatch(/^Acquired-scope Engineer/);
+      expect((recordedResumeContext as { failedAttempts: readonly string[] }).failedAttempts.at(-1)).toMatch(/^Acquired-scope Engineer/);
       expect(checkpointGoal.mock.calls[0]?.[1].summary).toContain('Acquired-scope Engineering preparation failed (INVALID_INPUT): Acquired scope cannot be prepared');
       return;
     }
     expect(checkpointGoal).toHaveBeenCalledWith(actor, expect.objectContaining({
       goalId: 'goal-1',
-      leaseToken: 'lease-1',
       expectedRevision: 7,
       expectedUserIntentRevision: 4,
       currentPhase: 'validate',
@@ -601,7 +606,6 @@ describe('engineering_start_task', () => {
             : 'Acquired-scope Engineering preparation is disabled: Workspace Engineering Harness is disabled.',
         ],
       },
-      releaseLease: true,
     }));
   });
 
@@ -618,7 +622,7 @@ describe('engineering_start_task', () => {
       currentPhase: 'validate', nextAction: 'Finish', blockers: [], trackedTasks: [], acceptanceCriteria: [], plan: { steps: [] }, engineering,
     });
     const getGoal = vi.fn(async () => ok(snapshot() as never));
-    const runGoal = vi.fn(async () => ok({ ...snapshot(), acquired: true, leaseToken: 'lease-1' } as never));
+    const runGoal = vi.fn(async () => ok({ ...snapshot(), acquired: true } as never));
     const checkpointGoal = vi.fn(async (_actor, request: { engineering: EngineeringGoalMetadata }) => {
       engineering = request.engineering;
       return ok({ ...snapshot(), revision: 6 } as never);
@@ -675,7 +679,7 @@ describe('engineering_start_task', () => {
     };
     const getGoal = vi.fn(async () => ok({ goalId: 'goal-1', engineering: existingEngineering } as never));
     const runGoal = vi.fn(async () => ok({
-      goalId: 'goal-1', status: 'active', acquired: true, leaseToken: 'lease-1', leaseGeneration: 3,
+      goalId: 'goal-1', status: 'active', acquired: true,
       revision: 5, userIntentRevision: 2, currentPhase: 'validate', nextAction: 'Finish', blockers: [], trackedTasks: [],
       engineering: existingEngineering,
     } as never));

@@ -1,6 +1,6 @@
 {
   "name": "@lnwjud/cli",
-  "version": "5.9.7",
+  "version": "6.0.0",
   "private": true,
   "type": "module",
   "dependencies": {
@@ -23,6 +23,6 @@
   },
   "license": "MIT",
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.0.0"
+    "@modelcontextprotocol/client": "2.3.0"
   }
 }

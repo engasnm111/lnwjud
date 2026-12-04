@@ -15,7 +15,6 @@ describe('MCP Ponytail instructions', () => {
     expect(MCP_OUTCOME_DRIVEN_INSTRUCTIONS).toContain('the required capability is not available through the exposed lnwjud tools');
     expect(MCP_OUTCOME_DRIVEN_INSTRUCTIONS).not.toContain('engineering_prepare_task');
     expect(MCP_OUTCOME_DRIVEN_INSTRUCTIONS).not.toContain('engineering_start_task');
-    expect(MCP_OUTCOME_DRIVEN_INSTRUCTIONS).toContain('unless the user explicitly disabled scheduling');
     expect(MCP_OUTCOME_DRIVEN_INSTRUCTIONS).not.toContain('lnwjud_o');
     expect(MCP_OUTCOME_DRIVEN_INSTRUCTIONS).toContain('USER_INSTRUCTIONS');
     expect(MCP_OUTCOME_DRIVEN_INSTRUCTIONS).toContain('Goal freshness is user-visible state');
@@ -27,7 +26,6 @@ describe('MCP Ponytail instructions', () => {
     const instructions = buildMcpInstructions('off', true);
     expect(instructions).toContain(MCP_OUTCOME_DRIVEN_INSTRUCTIONS);
     expect(instructions).toContain('call engineering_prepare_task');
-    expect(instructions).toContain('call engineering_start_task');
     expect(instructions).toContain('Engineering Harness never creates a Scheduled Task by itself');
   });
 

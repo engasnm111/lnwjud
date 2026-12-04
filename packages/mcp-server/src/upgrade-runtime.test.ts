@@ -66,7 +66,12 @@ describe('upgrade runtime', () => {
           error: { code: 'INVALID_INPUT', message: 'Tool input is invalid' },
         });
       } else {
-        expect(entry.availability).toBe('optional');
+        if (entry.name.startsWith('ecc_')) {
+          // Retained compatibility implementation is deliberately not exposed by v6 default providers.
+          expect(registry.listAll().some((tool) => tool.name === entry.name)).toBe(false);
+        } else {
+          expect(entry.availability).toBe('optional');
+        }
         expect(response.structuredContent).toMatchObject({
           error: { code: 'INVALID_INPUT', message: 'Unknown MCP tool' },
         });
@@ -405,7 +410,6 @@ describe('upgrade runtime', () => {
     expect(taskTool?.parse({
       goalId: 'terminal-goal',
       executable: 'node.exe',
-      goalLease: { goalId: 'terminal-goal', leaseToken: 'lease-token', leaseGeneration: 1 },
     })).toMatchObject({ ok: true });
 
     await expect(runtime.execute('task_create', { goalId: 'terminal-goal', executable: 'node.exe' }))

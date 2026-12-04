@@ -124,11 +124,6 @@ describe('Backup settings UI', () => {
       onSaveTunnelApiKey: noop,
       onSetTunnelClientPath: noop,
       onUserSettingsChange: async () => false,
-      ponytailPolicyContext: null,
-      ponytailPolicyBusy: false,
-      ponytailPolicyError: null,
-      onWorkspacePonytailModeChange: noop,
-      onGoalPonytailModeChange: noop,
       onInstallPdfProvider: async () => ({} as never),
       onChooseTunnelClientPath: async () => null,
       onConfigureTunnelProfile: async () => '',
@@ -227,7 +222,7 @@ describe('Backup settings UI', () => {
     expect(markup).toContain('Cross-platform');
   });
 
-  it('shows ECC as installed but disabled by default in Tools settings', () => {
+  it('keeps Tools settings available without the retired ECC controls', () => {
     const markup = renderToStaticMarkup(createElement(SettingsPage, {
       locale: 'en', initialSection: 'tools', dashboard,
       onLocaleChange: noop, onPermissionProfileChange: noop,
@@ -243,10 +238,9 @@ describe('Backup settings UI', () => {
       onStartTunnel: noop, onStopTunnel: noop,
     }));
 
-    expect(markup).toContain('ECC Integration');
-    expect(markup).toContain('DISABLED');
-    expect(markup).toContain('ECC is installed but disabled');
-    expect(markup).toContain('Enable ECC');
+    expect(markup).toContain('Configure optional tools and wait times');
+    expect(markup).not.toContain('ECC Integration');
+    expect(markup).not.toContain('Enable ECC');
   });
 
   it('disables only automatic-update settings while the updater is unavailable and preserves saved preferences', () => {
@@ -270,11 +264,6 @@ describe('Backup settings UI', () => {
         onSaveTunnelApiKey: noop,
         onSetTunnelClientPath: noop,
         onUserSettingsChange: async () => false,
-        ponytailPolicyContext: null,
-        ponytailPolicyBusy: false,
-        ponytailPolicyError: null,
-        onWorkspacePonytailModeChange: noop,
-        onGoalPonytailModeChange: noop,
         onInstallPdfProvider: async () => ({} as never),
         onChooseTunnelClientPath: async () => null,
         onConfigureTunnelProfile: async () => '',

@@ -2,7 +2,6 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { EngineeringPreparationService, GoalContinuationService, GoalRequestCancellationService, engineeringGoalMetadata, type RunGoalResult } from '@lnwjud/application';
 import { DEFAULT_ENGINEERING_HARNESS_SETTINGS, type EngineeringHarnessSettings } from '@lnwjud/shared';
@@ -16,7 +15,7 @@ import { GOAL_CONTRACT_READER_VERSION } from './goal-contract-compatibility.js';
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
 const actor = { clientId: 'owner', clientName: 'Owner', sessionId: 'session' };
-async function fixture(): Promise<{ database: SqliteDatabase; filename: string; repository: SqliteGoalRepository; service: GoalContinuationService; source: string; goal: RunGoalResult; token: string; requestCancellation: GoalRequestCancellationService }> {
+async function fixture(): Promise<{ database: SqliteDatabase; filename: string; repository: SqliteGoalRepository; service: GoalContinuationService; source: string; goal: RunGoalResult; requestCancellation: GoalRequestCancellationService }> {
   const root = await mkdtemp(path.join(tmpdir(), 'engineering-v2-')); roots.push(root);
   const source = path.join(root, 'project'); await mkdir(source);
   await writeFile(path.join(source, 'package.json'), '{"name":"fixture","scripts":{"test":"node test.js"}}');
@@ -30,12 +29,12 @@ async function fixture(): Promise<{ database: SqliteDatabase; filename: string; 
   const requestCancellation = new GoalRequestCancellationService({ waitMs: 10 });
   const service = new GoalContinuationService(workspaces, repository, { requestCancellation, engineeringPreparation: preparation, now: (): Date => new Date('2026-10-18T00:00:00Z'), engineeringEvidenceVerifier: { verify: async (): Promise<boolean> => true }, workerLiveness: { observe: async (goalId): Promise<ScheduledContinuationWorkerLiveness> => {
     const goal = await repository.getById(goalId); if (goal === null) throw new Error('missing');
-    return { trustworthy: true, observedAt: '2026-10-18T00:00:00Z', leaseGeneration: goal.leaseGeneration, leaseActivitySeq: goal.leaseActivitySeq, liveFencedCallCount: 0, blockingTaskStates: [] };
+    return { trustworthy: true, observedAt: '2026-10-18T00:00:00Z', liveFencedCallCount: 0, blockingTaskStates: [] };
   } } });
   const prepared = await preparation.prepare('workspace', 'Fix code behavior'); if (!prepared.ok) throw new Error('prepare failed');
   const started = await service.runGoal(actor, { workspaceId: 'workspace', goalKey: 'engineering', objective: 'Fix code behavior', plan: { steps: [] }, engineering: engineeringGoalMetadata(prepared.value.policy.policyDigest, prepared.value.workflow) });
-  if (!started.ok || started.value.leaseToken === undefined) throw new Error('start failed');
-  return { database, filename, repository, service, source, goal: started.value, token: started.value.leaseToken, requestCancellation };
+  if (!started.ok) throw new Error('start failed');
+  return { database, filename, repository, service, source, goal: started.value, requestCancellation };
 }
 
 describe('versioned Engineering authority', () => {
@@ -88,13 +87,13 @@ describe('versioned Engineering authority', () => {
     } finally { f.database.close(); }
   });
 
-  it('atomically fences host capture receipt writes by current lease generation, session, revision and intent', async () => {
+  it('writes host capture receipts atomically against the authenticated owner, revision and intent', async () => {
     const f = await fixture();
     try {
-      const mutationFence = { ownerClientId: actor.clientId, ownerSessionId: actor.sessionId, leaseTokenHash: createHash('sha256').update(f.token).digest('hex'), leaseGeneration: f.goal.leaseGeneration, expectedRevision: f.goal.revision };
-      const request = { id: 'fenced-capture', goalId: f.goal.goalId, channel: 'engineering_build_v1', state: 'reserved' as const, basedOnUserIntentRevision: f.goal.userIntentRevision, now: '2026-10-18T00:00:00Z', mutationFence };
-      for (const changed of [{ expectedRevision: -1 }, { ownerSessionId: 'stale-session' }, { leaseGeneration: f.goal.leaseGeneration + 1 }, { leaseTokenHash: '0'.repeat(64) }]) {
-        await expect(f.repository.recordDeliveryReceipt({ ...request, mutationFence: { ...mutationFence, ...changed } })).rejects.toThrow();
+      const goalRevision = { ownerClientId: actor.clientId, expectedRevision: f.goal.revision };
+      const request = { id: 'captured-build', goalId: f.goal.goalId, channel: 'engineering_build_v1', state: 'reserved' as const, basedOnUserIntentRevision: f.goal.userIntentRevision, now: '2026-10-18T00:00:00Z', goalRevision };
+      for (const changed of [{ expectedRevision: -1 }, { ownerClientId: 'another-client' }]) {
+        await expect(f.repository.recordDeliveryReceipt({ ...request, goalRevision: { ...goalRevision, ...changed } })).rejects.toThrow();
         expect(await f.repository.getDeliveryReceipt(request.id)).toBe(null);
       }
       await expect(f.repository.recordDeliveryReceipt({ ...request, basedOnUserIntentRevision: f.goal.userIntentRevision + 1 })).rejects.toThrow();
@@ -117,15 +116,13 @@ describe('versioned Engineering authority', () => {
     const f = await fixture();
     try {
       const contract = f.goal.engineering?.contract; if (contract === undefined) throw new Error('missing contract');
-      const checkpoint = await f.service.checkpointGoal(actor, { goalId: f.goal.goalId, leaseToken: f.token, expectedRevision: f.goal.revision, currentPhase: 'validation', summary: 'Observed source', stepUpdates: [], nextAction: 'Continue', blockers: [], evidence: [], trackedTasks: [], releaseLease: true,
+      const checkpoint = await f.service.checkpointGoal(actor, { goalId: f.goal.goalId, expectedRevision: f.goal.revision, currentPhase: 'validation', summary: 'Observed source', stepUpdates: [], nextAction: 'Continue', blockers: [], evidence: [], trackedTasks: [],
         engineeringGateUpdates: [{ gateId: 'source_identity', status: 'passed', evidence: { source: 'host_observed', observedAt: '2026-10-18T00:00:00Z', workspaceId: 'workspace', sourceDigest: contract.sourceDigest, contractDigest: contract.digest } }],
       });
       expect(checkpoint.ok).toBe(true);
       const resumed = await f.service.runGoal(actor, { workspaceId: 'workspace', goalKey: 'engineering' });
-      if (!resumed.ok || resumed.value.leaseToken === undefined) throw new Error('resume failed');
+      if (!resumed.ok) throw new Error('resume failed');
       expect(resumed.value.engineering?.gates.find((gate) => gate.id === 'source_identity')?.status).toBe('passed');
-      const release = await f.service.checkpointGoal(actor, { goalId: f.goal.goalId, leaseToken: resumed.value.leaseToken, expectedRevision: resumed.value.revision, currentPhase: 'validation', summary: 'Release lease', stepUpdates: [], nextAction: 'Continue', blockers: [], evidence: [], trackedTasks: [], releaseLease: true });
-      expect(release.ok).toBe(true);
       await writeFile(path.join(f.source, 'untracked.js'), 'new input');
       const changed = await f.service.runGoal(actor, { workspaceId: 'workspace', goalKey: 'engineering' });
       if (!changed.ok) throw new Error('changed resume failed');
@@ -152,19 +149,19 @@ describe('versioned Engineering authority', () => {
         })),
       };
       const checkpoint = await f.service.checkpointGoal(actor, {
-        goalId: f.goal.goalId, leaseToken: f.token, expectedRevision: f.goal.revision,
+        goalId: f.goal.goalId, expectedRevision: f.goal.revision,
         currentPhase: 'revalidate', summary: 'Persist stale gates', stepUpdates: [], nextAction: 'Recheck the same contract', blockers: [], evidence: [], trackedTasks: [],
-        engineering: stale, releaseLease: true,
+        engineering: stale,
       });
       if (!checkpoint.ok) throw new Error(`checkpoint failed: ${checkpoint.error.message}`);
 
       const resumed = await f.service.runGoal(actor, { workspaceId: 'workspace', goalKey: 'engineering' });
-      if (!resumed.ok || resumed.value.leaseToken === undefined) throw new Error('resume failed');
+      if (!resumed.ok) throw new Error('resume failed');
       expect(resumed.value.engineering?.gates.every((gate) => gate.status === 'stale')).toBe(true);
       expect(resumed.value.engineering?.gates.map((gate) => gate.reason)).toEqual(stale.gates.map((gate) => gate.reason));
 
       const finished = await f.service.finishGoal(actor, {
-        goalId: f.goal.goalId, leaseToken: resumed.value.leaseToken, expectedRevision: resumed.value.revision,
+        goalId: f.goal.goalId, expectedRevision: resumed.value.revision,
         status: 'completed', summary: 'Complete unchanged contract', evidence: [],
       });
       expect(finished.ok).toBe(false);
@@ -175,21 +172,19 @@ describe('versioned Engineering authority', () => {
   it('recovers only the same blocked goal with owner, explicit confirmation and exact revision', async () => {
     const f = await fixture();
     try {
-      const blocked = await f.service.finishGoal(actor, { goalId: f.goal.goalId, leaseToken: f.token, expectedRevision: f.goal.revision, status: 'blocked', summary: 'Await required proof', evidence: [] });
+      const blocked = await f.service.finishGoal(actor, { goalId: f.goal.goalId, expectedRevision: f.goal.revision, status: 'blocked', summary: 'Await required proof', evidence: [] });
       if (!blocked.ok) throw new Error('block failed');
-      expect(f.requestCancellation.register(f.goal.goalId, 'blocked', new AbortController(), f.goal.leaseGeneration).accepted).toBe(false);
+      expect(f.requestCancellation.register(f.goal.goalId, 'blocked', new AbortController()).accepted).toBe(false);
       const request = { goalId: f.goal.goalId, expectedRevision: blocked.value.revision, reason: 'User requests recovery after local policy correction', userConfirmed: true };
       expect((await f.service.recoverBlockedGoal({ ...actor, clientId: 'other' }, request)).ok).toBe(false);
       expect((await f.service.recoverBlockedGoal(actor, { ...request, userConfirmed: false })).ok).toBe(false);
       expect((await f.service.recoverBlockedGoal(actor, { ...request, expectedRevision: 0 })).ok).toBe(false);
-      expect(f.requestCancellation.register(f.goal.goalId, 'after-denied-recovery', new AbortController(), f.goal.leaseGeneration + 1).accepted).toBe(false);
+      expect(f.requestCancellation.register(f.goal.goalId, 'after-denied-recovery', new AbortController()).accepted).toBe(false);
       const recovered = await f.service.recoverBlockedGoal(actor, request);
       if (!recovered.ok) throw new Error(JSON.stringify(recovered.error));
       expect(recovered.value).toMatchObject({ goalId: f.goal.goalId, status: 'active', acquired: true });
-      expect(recovered.value.leaseToken).not.toBe(f.token);
-      expect(recovered.value.leaseGeneration).toBeGreaterThan(f.goal.leaseGeneration);
-      expect(f.requestCancellation.register(f.goal.goalId, 'stale', new AbortController(), f.goal.leaseGeneration).accepted).toBe(false);
-      const fresh = f.requestCancellation.register(f.goal.goalId, 'fresh', new AbortController(), recovered.value.leaseGeneration);
+      expect(recovered.value.revision).toBeGreaterThan(blocked.value.revision);
+      const fresh = f.requestCancellation.register(f.goal.goalId, 'fresh', new AbortController());
       expect(fresh.accepted).toBe(true);
       fresh.release();
       expect((await f.service.recoverBlockedGoal(actor, request)).ok).toBe(false);

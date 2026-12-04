@@ -60,16 +60,12 @@ describe('AV-sensitive secret runtime contract', () => {
     ];
     const outputFiles = (await Promise.all(compiledRoots.map(collectFiles))).flat()
       .filter((filePath) => /\.(?:js|cjs|mjs)$/.test(filePath));
-    const violations: string[] = [];
-    const forbidden = /windows-dpapi|tunnel-secret-dpapi|loadCheckpointEncryptionKey|ConvertTo-SecureString|ConvertFrom-SecureString/gi;
-
-    for (const filePath of outputFiles) {
+    const forbidden = /windows-dpapi|tunnel-secret-dpapi|loadCheckpointEncryptionKey|ConvertTo-SecureString|ConvertFrom-SecureString/i;
+    const checks = await Promise.all(outputFiles.map(async (filePath) => {
       const source = await readFile(filePath, 'utf8');
-      if (forbidden.test(source)) violations.push(path.relative(repositoryRoot, filePath));
-      forbidden.lastIndex = 0;
-    }
-
-    expect(violations).toEqual([]);
+      return forbidden.test(source) ? path.relative(repositoryRoot, filePath) : null;
+    }));
+    expect(checks.filter((match) => match !== null)).toEqual([]);
   });
 
   it('does not pass parent credential environment variables to bundled tool verification', async () => {

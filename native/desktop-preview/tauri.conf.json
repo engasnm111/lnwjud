@@ -1,0 +1,29 @@
+{
+  "productName": "lnwjud dashboard preview",
+  "version": "0.1.0",
+  "identifier": "com.lnwjud.dashboard-preview",
+  "build": {
+    "frontendDist": "../../apps/desktop/dist/native-preview"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "lnwjud dashboard preview",
+        "width": 1100,
+        "height": 780
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost;"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../../apps/desktop/src/renderer/public/favicon.ico",
+      "../../apps/desktop/src/renderer/public/logo-192.png"
+    ]
+  }
+}

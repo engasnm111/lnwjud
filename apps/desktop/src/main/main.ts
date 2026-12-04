@@ -6,6 +6,10 @@ import path from 'node:path';
 import os from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { access, lstat, readFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { Socket } from 'node:net';
+import type { Readable } from 'node:stream';
+import { isatty, ReadStream as TerminalReadStream } from 'node:tty';
 import { autoUpdater } from 'electron-updater';
 import {
   APP_NAME,
@@ -93,7 +97,7 @@ import {
   type UpdateStatus,
   type WorkspaceSummary,
 } from '@lnwjud/ipc-contracts';
-import { readSharedActivitySnapshot, startMcpStdio, inspectWorkflowFile, inspectWorkflowProjectVersion, inspectWorkflowGitBranches, generateWorkflowReportMapping, type EccRuntimeOptions, type HostMutationApprovalRequest } from '@lnwjud/mcp-server';
+import { readSharedActivitySnapshot, startMcpStdio, inspectWorkflowFile, inspectWorkflowProjectVersion, inspectWorkflowGitBranches, generateWorkflowReportMapping, type HostMutationApprovalRequest } from '@lnwjud/mcp-server';
 import { createExplicitKeySecretProtector, DEFAULT_DISPLAY_TIME_ZONE, DEFAULT_MCP_POLL_WAIT_SECONDS, DEFAULT_SHELL_SYNCHRONOUS_WAIT_SECONDS, MAX_CONFIGURABLE_WAIT_SECONDS, MIN_CONFIGURABLE_WAIT_SECONDS, formatDisplayDateTime, formatOffsetIsoTimestamp, normalizeMcpAllowedHostname, resolveLnwjudDataPath, type SecretProtector } from '@lnwjud/shared';
 import { applyPendingSqliteRestoreSync, CheckpointKeyStore, type CheckpointPayloadCipher } from '@lnwjud/storage';
 import { createDesktopRuntime, formatCompleteTargetDetail, formatIncompleteLegacyHistory, writeSerializedLogRows, type DesktopRuntime } from './desktop-services.js';
@@ -144,21 +148,6 @@ import { findPlatformReleaseDownload, LATEST_PLATFORM_RELEASE_API, type Platform
 import { installWindowsUpdate } from './windows-update-install.js';
 import { createNativeUpdateBootstrapClient, hasVerifiedAutomaticUpdateAuthority, type NativeUpdateBootstrapClient } from './native-update-client.js';
 import { resolveDesktopNativeContainmentDirectory } from './native-containment-directory.js';
-
-const ECC_UPSTREAM_VERSION = '2.2.1';
-
-function resolveDesktopEccRuntimeOptions(): EccRuntimeOptions {
-  const appRoot = app.getAppPath();
-  return {
-    rootPath: app.isPackaged
-      ? path.join(process.resourcesPath, 'ecc-runtime')
-      : path.join(appRoot, 'node_modules', 'ecc-universal'),
-    expectedVersion: ECC_UPSTREAM_VERSION,
-    agentShieldBundlePath: app.isPackaged
-      ? path.join(process.resourcesPath, 'ecc-runtime', '.lnwjud-agentshield.cjs')
-      : path.join(appRoot, 'node_modules', 'ecc-agentshield', 'dist', 'index.js'),
-  };
-}
 
 export interface DesktopIpcServices {
   listWorkspaces(): Promise<IpcResponseMap[typeof ipcChannels.listWorkspaces]>;
@@ -697,18 +686,6 @@ export function registerIpcHandlers(
     const result = await services.setUserSettings(parseSetUserSettingsRequest(payload));
     hooks.onUserSettingsChanged?.(result.settings);
     return result;
-  });
-  registerHandler(ipcChannels.getPonytailPolicyContext, async (event, payload: unknown) => {
-    assertTrustedSender(event, getMainWindow());
-    return services.getPonytailPolicyContext(parseGetPonytailPolicyContextRequest(payload));
-  });
-  registerHandler(ipcChannels.setWorkspacePonytailMode, async (event, payload: unknown) => {
-    assertTrustedSender(event, getMainWindow());
-    return services.setWorkspacePonytailMode(parseSetWorkspacePonytailModeRequest(payload));
-  });
-  registerHandler(ipcChannels.setGoalPonytailMode, async (event, payload: unknown) => {
-    assertTrustedSender(event, getMainWindow());
-    return services.setGoalPonytailMode(parseSetGoalPonytailModeRequest(payload));
   });
   registerHandler(ipcChannels.chooseWorkflowDataFile, async (event, payload: unknown) => {
     assertTrustedSender(event, getMainWindow());
@@ -1370,26 +1347,6 @@ function parseSetUserSettingsRequest(payload: unknown): SetUserSettingsRequest {
   return { settings: parseUserSettings(payload.settings) };
 }
 
-function parseGetPonytailPolicyContextRequest(payload: unknown): GetPonytailPolicyContextRequest {
-  if (!isRecord(payload) || Object.keys(payload).some((key) => key !== 'workspaceId')) throw new Error('Invalid IPC payload: Ponytail policy context');
-  return { workspaceId: nonEmptyString(payload.workspaceId, 'workspaceId').trim() };
-}
-
-function parseSetWorkspacePonytailModeRequest(payload: unknown): SetWorkspacePonytailModeRequest {
-  if (!isRecord(payload) || Object.keys(payload).some((key) => key !== 'workspaceId' && key !== 'mode')) throw new Error('Invalid IPC payload: Workspace Ponytail mode');
-  return { workspaceId: nonEmptyString(payload.workspaceId, 'workspaceId').trim(), mode: ponytailModeOverrideField(payload.mode) };
-}
-
-function parseSetGoalPonytailModeRequest(payload: unknown): SetGoalPonytailModeRequest {
-  if (!isRecord(payload) || Object.keys(payload).some((key) => key !== 'workspaceId' && key !== 'goalId' && key !== 'expectedRevision' && key !== 'mode')) throw new Error('Invalid IPC payload: Goal Ponytail mode');
-  return {
-    workspaceId: nonEmptyString(payload.workspaceId, 'workspaceId').trim(),
-    goalId: nonEmptyString(payload.goalId, 'goalId').trim(),
-    expectedRevision: boundedInteger(payload.expectedRevision, 'expectedRevision', 0, Number.MAX_SAFE_INTEGER),
-    mode: ponytailModeOverrideField(payload.mode),
-  };
-}
-
 function parseUserSettings(record: Record<string, unknown>): UserSettings {
   if (!isRecord(record.customPermission) || !isRecord(record.extensions)) throw new Error('Invalid IPC payload: settings');
   const customPermission = record.customPermission;
@@ -1532,11 +1489,6 @@ function engineeringHarnessDiagnosticField(value: unknown): Exclude<UserSettings
   if (value === null) return null;
   if (value === 'invalid_json' || value === 'invalid_shape' || value === 'unsupported_schema_version') return value;
   throw new Error('Invalid IPC payload: engineeringHarnessDiagnostic');
-}
-
-function ponytailModeOverrideField(value: unknown): 'inherit' | 'off' | 'lite' | 'full' | 'ultra' {
-  if (value === 'inherit' || value === 'off' || value === 'lite' || value === 'full' || value === 'ultra') return value;
-  throw new Error('Invalid IPC payload: scoped Ponytail mode');
 }
 
 function stringArray(value: unknown, field: string, maxItems: number): readonly string[] {
@@ -1931,12 +1883,12 @@ function startUpdateCheck(source: UpdateCheckSource): UpdateStatus {
   }).catch((error: unknown) => {
     if (pendingUpdateCheckSource !== source || updateCheckAttempt !== attempt) return;
     pendingUpdateCheckSource = null;
-    const message = error instanceof Error ? error.message : nativeMessages(desktopLocale).updaterCheckFailed;
-    console.error(`[AutoUpdater] ${source} check failed: ${message}`);
+    const currentMessages = nativeMessages(desktopLocale);
+    const message = currentMessages.updaterCheckFailed;
+    console.error(`[AutoUpdater] ${source} check failed:`, error);
     patchUpdateStatus({ phase: 'error', lastCheckedAt: new Date().toISOString(), message, canInstall: false });
     if (source === 'tray') {
-      const currentMessages = nativeMessages(desktopLocale);
-      void dialog.showMessageBox({ type: 'error', title: currentMessages.updaterCheckTitle, message: boundedNativeDialogText(message), buttons: [currentMessages.ok] });
+      void dialog.showMessageBox({ type: 'error', title: currentMessages.updaterCheckTitle, message, buttons: [currentMessages.ok] });
     }
   });
   return status;
@@ -2114,6 +2066,18 @@ function redirectConsoleToStderr(): void {
   console.error = (...args: unknown[]): void => write(process.stderr, args);
 }
 
+function openWindowsStdin(): Readable {
+  // Electron's Windows browser process exposes an empty process.stdin even
+  // when its parent provided an inherited pipe on descriptor 0.
+  if (isatty(0)) return new TerminalReadStream(0);
+  try {
+    return new Socket({ fd: 0, readable: true, writable: false });
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ERR_INVALID_FD_TYPE')) throw error;
+    return createReadStream('', { fd: 0, autoClose: false });
+  }
+}
+
 function bootstrapMcpStdio(): void {
   redirectConsoleToStderr();
   const dataPath = configureDataPath();
@@ -2126,7 +2090,6 @@ function bootstrapMcpStdio(): void {
       permissionProfile: 'full',
       hostMutationApprovalProvider: requestMutationApproval,
       nativeCapabilityApi: createElectronNativeCapabilityApi(() => null),
-      eccRuntimeOptions: resolveDesktopEccRuntimeOptions(),
       nativeContainmentDirectory: resolveDesktopNativeContainmentDirectory(app.isPackaged, process.resourcesPath, import.meta.url),
       ...secrets,
       watchToolAvailability: true,
@@ -2141,7 +2104,15 @@ function bootstrapMcpStdio(): void {
     } catch (error: unknown) {
       process.stderr.write(`lnwjud MCP stdio workspace warning: ${error instanceof Error ? error.message : 'unknown'}\n`);
     }
+    const input = process.platform === 'win32' ? openWindowsStdin() : process.stdin;
+    let closing = false;
+    const closeStdio = (): void => {
+      if (closing) return;
+      closing = true;
+      void runtime.close().finally(() => process.exit(0));
+    };
     startMcpStdio({
+      input,
       services: runtime.mcpServices,
       actor: runtime.mcpActor,
       activityTracker: runtime.activityTracker,
@@ -2150,7 +2121,6 @@ function bootstrapMcpStdio(): void {
       activeWorkspaceScopesProvider: () => runtime.getActiveWorkspaceScopes(),
       hostMutationApprovalProvider: requestMutationApproval,
       codexToolsEnabledProvider: () => runtime.getUserSettings().codexToolsEnabled,
-      ponytailModeProvider: () => runtime.getUserSettings().ponytailMode,
       engineeringHarnessEnabledProvider: (): boolean => {
         const settings = runtime.getUserSettings();
         return settings.engineeringHarness?.enabled === true
@@ -2161,21 +2131,17 @@ function bootstrapMcpStdio(): void {
       onError: (error): void => {
         if (/EPIPE|ECONNRESET|broken pipe/i.test(error.message)) {
           process.stderr.write(`lnwjud MCP stdio: peer closed (${error.message})\n`);
-          void desktopRuntime?.close().finally(() => process.exit(0));
+          closeStdio();
           return;
         }
         process.stderr.write(`lnwjud MCP stdio error: ${error.message}\n`);
       },
     });
-    process.stdin.on('end', () => {
-      void desktopRuntime?.close().finally(() => process.exit(0));
-    });
-    process.stdin.on('close', () => {
-      void desktopRuntime?.close().finally(() => process.exit(0));
-    });
+    input.once('end', closeStdio);
+    input.once('close', closeStdio);
     process.stdout.on('error', (error: NodeJS.ErrnoException) => {
       if (error.code === 'EPIPE' || error.code === 'ECONNRESET') {
-        void desktopRuntime?.close().finally(() => process.exit(0));
+        closeStdio();
       }
     });
   }).catch((error: unknown) => {
@@ -2361,13 +2327,21 @@ async function initAutoUpdater(runtime: DesktopRuntime): Promise<void> {
   try {
     if (updaterDistribution === 'linux-deb') platformDownloadExtension = 'deb';
     if (updaterDistribution === 'macos' && !canInstallMacosUpdates(process.execPath)) platformDownloadExtension = 'dmg';
-    if (updaterDistribution === 'macos' || updaterDistribution === 'linux-appimage' || updaterDistribution === 'linux-deb') {
-      patchUpdateStatus({ mode: platformDownloadExtension === null ? 'platform' : 'download' });
-    }
+    // Native Setup uses immutable release directories and has no Electron update
+    // transaction. The official release API can still offer the next Setup.
+    if (process.platform === 'win32' && path.basename(path.dirname(process.execPath)).toLowerCase() === 'desktop'
+      && (await resolveDependencyRuntimePath()) !== undefined) platformDownloadExtension = 'exe';
+    if (platformDownloadExtension !== null) patchUpdateStatus({ mode: 'download' });
+    else if (updaterDistribution === 'macos' || updaterDistribution === 'linux-appimage') patchUpdateStatus({ mode: 'platform' });
     if (platformDownloadExtension !== null) {
       autoUpdaterInitialized = true;
       configureUpdateCheckSchedule();
       initializationUpdateChecks.finish(!quitRequested, startUpdateCheck);
+      return;
+    }
+    if ((await lstat(path.join(process.resourcesPath, 'app-update.yml')).catch(() => null))?.isFile() !== true) {
+      initializationUpdateChecks.finish(false, startUpdateCheck);
+      patchUpdateStatus({ phase: 'unavailable', message: nativeMessages(desktopLocale).updaterUnavailableFeed, canInstall: false });
       return;
     }
     if (process.platform === 'win32') {
@@ -2511,7 +2485,8 @@ async function initAutoUpdater(runtime: DesktopRuntime): Promise<void> {
 
     autoUpdater.on('update-not-available', (info) => {
       recordUpdaterEvent(`update-not-available:${info.version}`);
-      const requestedByUser = pendingUpdateCheckSource === 'tray' || pendingUpdateCheckSource === 'renderer';
+      const checkSource = pendingUpdateCheckSource;
+      const requestedByUser = checkSource === 'tray' || checkSource === 'renderer';
       pendingUpdateCheckSource = null;
       downloadedUpdateGeneration += 1;
       currentDownloadedUpdateOffer = null;
@@ -2612,7 +2587,8 @@ async function initAutoUpdater(runtime: DesktopRuntime): Promise<void> {
 
     autoUpdater.on('error', (err) => {
       if (linuxAppImageInstallerRunning) return;
-      const requestedByUser = pendingUpdateCheckSource === 'tray' || pendingUpdateCheckSource === 'renderer';
+      const checkSource = pendingUpdateCheckSource;
+      const requestedByUser = checkSource === 'tray' || checkSource === 'renderer';
       pendingUpdateCheckSource = null;
       recordUpdaterEvent(`error:${err.message}`);
       console.error('[AutoUpdater] error:', err.message);
@@ -2634,7 +2610,7 @@ async function initAutoUpdater(runtime: DesktopRuntime): Promise<void> {
       }
       downloadedUpdateGeneration += 1;
       currentDownloadedUpdateOffer = null;
-      const message = err.message || messages.updaterCheckFailed;
+      const message = checkSource === null ? err.message || messages.updaterCheckFailed : messages.updaterCheckFailed;
       patchUpdateStatus({
         phase: 'error',
         lastCheckedAt: new Date().toISOString(),
@@ -2869,6 +2845,12 @@ function configureRuntimeDiagnosticsHistory(dataPath: string, runtime: DesktopRu
   runtimeDiagnosticsHistory = recorder;
 }
 
+async function resolveDependencyRuntimePath(): Promise<string | undefined> {
+  if (!app.isPackaged) return undefined;
+  const file = path.resolve(path.dirname(process.execPath), '..', process.platform === 'win32' ? 'lnwjud-runtime.exe' : 'lnwjud-runtime');
+  return (await lstat(file).catch(() => null))?.isFile() === true ? file : undefined;
+}
+
 async function createNativeDesktopRuntime(dataPath: string): Promise<DesktopRuntime> {
   // Recover exact local profile artifacts from an interrupted alias removal
   // before reading any secrets or starting Tunnel lifecycle operations.
@@ -2879,12 +2861,13 @@ async function createNativeDesktopRuntime(dataPath: string): Promise<DesktopRunt
   const secrets = await resolveDesktopRuntimeSecrets(dataPath);
   recordDesktopStartup('runtime-secrets:end');
   recordDesktopStartup('runtime-create:begin');
+  const dependencyRuntimePath = await resolveDependencyRuntimePath();
   const desktopLogSession = desktopSessionDiagnostics?.snapshot() ?? null;
   const runtime = createDesktopRuntime(dataPath, {
     ...secrets,
     nativeCapabilityApi: createElectronNativeCapabilityApi(() => mainWindow),
-    eccRuntimeOptions: resolveDesktopEccRuntimeOptions(),
     nativeContainmentDirectory: resolveDesktopNativeContainmentDirectory(app.isPackaged, process.resourcesPath, import.meta.url),
+    ...(dependencyRuntimePath === undefined ? {} : { dependencyRuntimePath, confirmTunnelClientUpdate }),
     collectIncidentMemory,
     captureRuntimeDiagnostics: () => { runtimeDiagnosticsHistory?.captureNow(); },
     ...(desktopLogSession === null ? {} : {
@@ -2905,6 +2888,21 @@ async function createNativeDesktopRuntime(dataPath: string): Promise<DesktopRunt
   recordDesktopStartup('runtime-create:end');
   configureRuntimeDiagnosticsHistory(dataPath, runtime);
   return runtime;
+}
+
+async function confirmTunnelClientUpdate(version: string): Promise<boolean> {
+  if (mainWindow === null || mainWindow.isDestroyed()) return false;
+  const messages = nativeMessages(desktopLocale);
+  const result = await dialog.showMessageBox(mainWindow, {
+    type: 'question',
+    title: messages.tunnelUpdateTitle,
+    message: messages.tunnelUpdateDownloaded(version),
+    detail: messages.tunnelUpdateRestartQuestion,
+    buttons: [messages.tunnelUpdateLater, messages.tunnelUpdateRestart],
+    defaultId: 0,
+    cancelId: 0,
+  });
+  return result.response === 1;
 }
 
 function createElectronNativeCapabilityApi(windowProvider: () => BrowserWindow | null): ElectronNativeCapabilityApi {
@@ -3103,6 +3101,7 @@ function bootstrapDesktop(configuredDataPath?: string): void {
     desktopRuntime = runtime;
     setDesktopLocale(runtime.getLocale());
     applyDesktopUserSettings(runtime.getUserSettings());
+    runtime.checkManagedDependencies();
     configureDesktopShutdown(runtime);
     runtime.logHub.setOnLine((line) => broadcastToAllWindows(pushChannels.logEvent, line));
     runtime.logHub.start();

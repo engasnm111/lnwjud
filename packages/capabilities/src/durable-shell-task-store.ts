@@ -690,6 +690,25 @@ export class DurableShellTaskStore {
     return (await this.readMetadata(taskId)).ok;
   }
 
+  /** Read-only maintenance proof. Never abort or synthesize a terminal receipt. */
+  public async verifyTerminalForMaintenance(taskId: string, owner: import('./durable-shell-task-index.js').IndexedTaskOwner): Promise<boolean> {
+    const metadata = await this.readMetadata(taskId, false, 1);
+    if (!metadata.ok || owner.nativeBinding === undefined || owner.requestDigest === null
+      || owner.requestDigest !== metadata.value.request_digest
+      || owner.ownerClientId !== metadata.value.owner_client_id
+      || owner.ownerWorkspaceId !== metadata.value.owner_workspace_id
+      || !nativeBindingMatchesMetadata(metadata.value, owner.nativeBinding)
+      || !isNativeManagedContainment(metadata.value) || !isTerminal(metadata.value.state)
+      || typeof metadata.value.finished_at !== 'string') return false;
+    const authority = this.authorityFor(metadata.value);
+    if (authority === undefined) return false;
+    const proof = await authority.inspect({ directory: this.taskDirectory(taskId), binding: owner.nativeBinding });
+    // Unknown, prepared, running and mismatched terminal outcomes are retained.
+    return proof.state === 'terminal_verified' && metadata.value.state === nativeOutcomeState(proof.outcome, proof.exitCode)
+      && metadata.value.exit_code === proof.exitCode
+      || proof.state === 'launch_not_started' && metadata.value.state === 'failed' && metadata.value.exit_code === -1;
+  }
+
   /** Shared writer admission inspects durable shell liveness without acquiring the index lock again. */
   public async inspectForWriterAdmission(taskId: string, owner?: import('./durable-shell-task-index.js').IndexedTaskOwner): Promise<ActiveTaskInspection> {
     return this.inspectTaskForIndex(taskId, owner);

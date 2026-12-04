@@ -1,0 +1,208 @@
+//! Bounded shell execution for local coding agents.
+
+use std::{
+    io::Read,
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{Result, RuntimeError, files::WorkspaceFiles};
+
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+const MAX_TIMEOUT_MS: u64 = 14_400_000;
+const DEFAULT_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ShellRequest {
+    #[schemars(length(min = 1, max = 128))]
+    pub workspace_id: Option<String>,
+    #[schemars(length(min = 1, max = 16384))]
+    pub command: String,
+    #[schemars(length(min = 1, max = 4096))]
+    pub cwd: Option<String>,
+    #[schemars(range(min = 1, max = 14400000))]
+    pub timeout_ms: Option<u64>,
+    #[schemars(range(min = 1024, max = 2097152))]
+    pub max_output_bytes: Option<usize>,
+}
+
+pub(crate) fn invoke(files: &WorkspaceFiles, request: ShellRequest) -> Result<Value> {
+    if request.command.trim().is_empty() || request.command.len() > MAX_COMMAND_BYTES {
+        return Err(RuntimeError::Input(
+            "Enter a shell command within the size limit".to_owned(),
+        ));
+    }
+    let timeout = Duration::from_millis(
+        request
+            .timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .clamp(1, MAX_TIMEOUT_MS),
+    );
+    let limit = request
+        .max_output_bytes
+        .unwrap_or(DEFAULT_OUTPUT_BYTES)
+        .clamp(1024, MAX_OUTPUT_BYTES);
+    let root = files.workspace().real_root_path.clone();
+    let cwd = match request.cwd.as_deref() {
+        Some(value) if !value.trim().is_empty() => resolve_cwd(&root, value)?,
+        _ => root.clone(),
+    };
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/S", "/C"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // cmd.exe does not parse the usual Windows C-runtime quoting convention.
+            // /S strips the outer quotes; preserve the user's inner command syntax.
+            command.raw_arg(format!("\"{}\"", request.command));
+            command.creation_flags(0x0800_0000);
+        }
+        command
+    } else {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &request.command]);
+        command
+    };
+    command
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let started = Instant::now();
+    #[cfg(windows)]
+    let (mut child, tree) = crate::windows_process_tree::spawn(&mut command).map_err(|error| {
+        RuntimeError::Input(format!(
+            "The contained shell command could not be started: {error}"
+        ))
+    })?;
+    #[cfg(not(windows))]
+    let mut child = command.spawn().map_err(|error| {
+        RuntimeError::Input(format!("The shell command could not be started: {error}"))
+    })?;
+    let stdout = child.stdout.take().ok_or(RuntimeError::Unavailable)?;
+    let stderr = child.stderr.take().ok_or(RuntimeError::Unavailable)?;
+    let out_reader = thread::spawn(move || read_bounded(stdout, limit));
+    let err_reader = thread::spawn(move || read_bounded(stderr, limit));
+    #[cfg(windows)]
+    let (status, timed_out) = tree.wait(&mut child, started, timeout)?;
+    #[cfg(not(windows))]
+    let (status, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (Some(status), false),
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break (None, true);
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        }
+    };
+    let (stdout, stdout_truncated) = out_reader.join().unwrap_or_default();
+    let (stderr, stderr_truncated) = err_reader.join().unwrap_or_default();
+    Ok(json!({
+        "command": request.command,
+        "cwd": cwd.to_string_lossy(),
+        "exitCode": status.and_then(|status| status.code()),
+        "timedOut": timed_out,
+        "durationMs": started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+        "stdout": String::from_utf8_lossy(&stdout),
+        "stderr": String::from_utf8_lossy(&stderr),
+        "stdoutTruncated": stdout_truncated,
+        "stderrTruncated": stderr_truncated,
+    }))
+}
+
+fn resolve_cwd(root: &Path, value: &str) -> Result<PathBuf> {
+    let candidate = Path::new(value);
+    if candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(RuntimeError::Denied(
+            "The shell working directory must stay inside the workspace".to_owned(),
+        ));
+    }
+    let resolved = root.join(candidate);
+    let canonical = dunce::canonicalize(&resolved)
+        .map_err(|_| RuntimeError::Input("The shell working directory was not found".to_owned()))?;
+    if !canonical.starts_with(root) || !canonical.is_dir() {
+        return Err(RuntimeError::Denied(
+            "The shell working directory must stay inside the workspace".to_owned(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let remaining = limit.saturating_sub(output.len());
+                if read <= remaining {
+                    output.extend_from_slice(&buffer[..read]);
+                } else {
+                    output.extend_from_slice(&buffer[..remaining]);
+                    truncated = true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (output, truncated)
+}
+
+pub(crate) fn dangerous(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    [
+        " rm ",
+        "rm -",
+        "del ",
+        "erase ",
+        "rmdir",
+        "rd /s",
+        "format ",
+        "diskpart",
+        "shutdown",
+        "git reset --hard",
+        "git clean -",
+        "remove-item",
+        "clear-disk",
+        "reg delete",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_are_classified_without_false_negatives() {
+        assert!(dangerous("rm -rf build"));
+        assert!(dangerous("git reset --hard origin/main"));
+        assert!(!dangerous("cargo test"));
+        assert!(!dangerous("echo hello"));
+    }
+}

@@ -32,7 +32,7 @@ export function ExpandableTargetDetail(props: ExpandableTargetDetailProps): Reac
     : props.reference.itemCount > 3;
   const expandable = !props.reference.legacyIncomplete
     && props.reference.detailRef !== null
-    && (props.reference.hasAdditionalDetail ?? legacyExpandableFallback);
+    && ((props.reference.hasAdditionalDetail ?? legacyExpandableFallback) || props.reference.preview.length > 1);
 
   if (props.reference.legacyIncomplete && legacySummaryIsTruncated(props.legacySummary)) {
     return <p className="log-detail-legacy-warning" role="note">{props.legacyIncompleteLabel}</p>;

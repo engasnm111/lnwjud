@@ -259,18 +259,12 @@ describe('DesktopRuntime persistence', () => {
       goalKey: 'desktop-automation-restart',
       objective: 'Persist one Desktop automation run.',
       plan: { steps: [{ id: 'build', title: 'Build' }] },
-      leaseSeconds: 600,
     });
-    expect(started).toMatchObject({ ok: true, value: { acquired: true, leaseToken: expect.any(String) } });
-    if (started === undefined || !started.ok || started.value.leaseToken === undefined) {
+    expect(started).toMatchObject({ ok: true, value: { acquired: true, goalId: expect.any(String) } });
+    if (started === undefined || !started.ok) {
       await first.close();
       return;
     }
-    const proof = {
-      goalId: started.value.goalId,
-      leaseToken: started.value.leaseToken,
-      leaseGeneration: started.value.leaseGeneration,
-    };
     const registry = new ToolRegistry(first.mcpServices, first.mcpActor, {
       authorizationModeProvider: (): 'full_bypass' => 'full_bypass',
       activeWorkspaceScopeProvider: async (): Promise<{ workspaceId: string; rootPath: string }> => ({ workspaceId: workspace.id, rootPath: workspaceRoot }),
@@ -278,8 +272,6 @@ describe('DesktopRuntime persistence', () => {
     const created = await registry.invoke('automation_create', {
       workspaceId: workspace.id,
       goalId: started.value.goalId,
-      leaseToken: started.value.leaseToken,
-      goalLease: proof,
       plan: {
         milestones: [{
           id: 'build', title: 'Build', goalStepId: 'build', dependsOn: [], provider: 'shell', role: 'blocking_job', cancelWithGoal: true,

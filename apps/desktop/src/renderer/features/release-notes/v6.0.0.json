@@ -1,0 +1,55 @@
+{
+  "version": "6.0.0",
+  "entries": {
+    "runtime": {
+      "th": {
+        "title": "หน้าตาเดิมและโปรไฟล์จาก 5.x",
+        "description": "Desktop ใช้หน้าตาและไอคอนเดิมของ lnwjud 5.9.7 ผ่าน WebView ของระบบ โดย Rust จัดการหน้าต่าง การเปิดโปรไฟล์ และการดาวน์โหลดเครื่องมือ"
+      },
+      "en": {
+        "title": "The familiar desktop and existing 5.x profile",
+        "description": "Desktop uses the lnwjud 5.9.7 interface and icon in the system WebView. Rust manages the window, profile startup, and tool downloads."
+      }
+    },
+    "durableGoals": {
+      "th": {
+        "title": "ติดตาม Durable Goal ได้โดยไม่ต้องถือ Worker Lease",
+        "description": "Rust runtime เก็บแผน งาน Checkpoint และข้อมูลสำหรับทำงานต่อจากโปรไฟล์เดิม การอัปเดต Goal ใช้บัญชีเจ้าของและ revision ปัจจุบัน ส่วนการทำงานใน Workspace ยังคงตรวจสิทธิ์และป้องกันการชนกับ process ที่ทำงานอยู่"
+      },
+      "en": {
+        "title": "Durable Goals without Worker Leases",
+        "description": "The Rust runtime preserves existing plans, tasks, checkpoints, and resume context. Goal updates use the authenticated owner and current revision. Workspace operations continue to enforce permissions and protect running processes."
+      }
+    },
+    "tunnel": {
+      "th": {
+        "title": "Tunnel อัปเดตแยกจากตัวแอป",
+        "description": "โหมด Auto ตรวจและเตรียม tunnel-client กับ cloudflared จากแหล่งทางการเมื่อเปิดแอปและระหว่างใช้งาน หน้า Settings แสดงรุ่นที่เลือกใช้ ระบบขอให้ยืนยันก่อนรีสตาร์ต Tunnel ที่กำลังทำงาน และใช้พาธเดิมในโหมด Manual"
+      },
+      "en": {
+        "title": "Independent tunnel updates",
+        "description": "Auto mode checks and prepares verified tunnel-client and cloudflared releases from official sources at launch and while the app is open. Settings shows the selected version. Restarting a running Tunnel requires confirmation. Manual mode keeps your chosen path."
+      }
+    },
+    "windowsUpgrade": {
+      "th": {
+        "title": "ปรับปรุงการลงทับบน Windows",
+        "description": "Setup เก็บกวาดไฟล์ดาวน์โหลดอัปเดต 5.x ที่ตรงกับแฮชของรุ่นทางการ หน้าอัปเดตแสดงความคืบหน้าขณะดาวน์โหลด ตรวจ SHA-256 ก่อนแสดง 100% และรอให้ runtime หยุดบริการสำเร็จก่อนเริ่ม Setup"
+      },
+      "en": {
+        "title": "Safer Windows upgrades",
+        "description": "Setup removes cached 5.x downloads that match official release hashes. The updater shows download progress, verifies SHA-256 before reporting 100%, and waits for confirmed runtime shutdown before Setup."
+      }
+    },
+    "extensions": {
+      "th": {
+        "title": "ถอด ECC และ Ponytail",
+        "description": "ถอด ECC และ Ponytail ออกจากหน้าตั้งค่าและรายการ MCP เครื่องมือ Engineering Harness ใช้ได้จากเมนูเดิม"
+      },
+      "en": {
+        "title": "ECC and Ponytail removed",
+        "description": "ECC and Ponytail have been removed from Settings and MCP. Engineering Harness is available from its existing menu."
+      }
+    }
+  }
+}

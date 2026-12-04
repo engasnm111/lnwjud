@@ -38,6 +38,8 @@ describe('automatic updater release gate', () => {
     'automatic installation enabled',
     'source authority enrolled',
     'missing native installation guard',
+    'background check installs update',
+    'missing native package revalidation',
   ])('executes the release scope verifier for %s', async (scenario) => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-manual-scope-'));
     const repositoryRoot = path.resolve(import.meta.dirname, '../..');
@@ -48,6 +50,9 @@ describe('automatic updater release gate', () => {
         'config/update-release-policy.json',
         'package.json',
         'apps/desktop/src/main/main.ts',
+        'apps/desktop/src/renderer/native-desktop-api.ts',
+        'native/desktop/src/main.rs',
+        'native/runtime/src/app_update_windows.rs',
         '.github/workflows/release.yml',
       ]) {
         await mkdir(path.dirname(path.join(root, file)), { recursive: true });
@@ -65,9 +70,19 @@ describe('automatic updater release gate', () => {
         await writeFile(policyPath, JSON.stringify(policy));
       }
       if (scenario === 'missing native installation guard') {
-        const mainPath = path.join(root, 'apps/desktop/src/main/main.ts');
+        const mainPath = path.join(root, 'native/desktop/src/main.rs');
         await writeFile(mainPath, (await readFile(mainPath, 'utf8'))
-          .replaceAll("if (!operatorUpdateInstallAvailable() || currentUpdateStatus.phase !== 'ready'", "if (currentUpdateStatus.phase !== 'ready'"));
+          .replace('if !desktop.automatic_update_supported {', 'if false {'));
+      }
+      if (scenario === 'background check installs update') {
+        const rendererPath = path.join(root, 'apps/desktop/src/renderer/native-desktop-api.ts');
+        await writeFile(rendererPath, (await readFile(rendererPath, 'utf8'))
+          .replace('void checkAppRelease(current).finally(', 'void installNativeUpdate().finally('));
+      }
+      if (scenario === 'missing native package revalidation') {
+        const workerPath = path.join(root, 'native/runtime/src/app_update_windows.rs');
+        await writeFile(workerPath, (await readFile(workerPath, 'utf8'))
+          .replace('if !same_package(&latest, &manifest.package) {', 'if false {'));
       }
       const verification = promisify(execFile)(process.execPath, [path.join(root, 'scripts/verify-manual-release-scope.mjs')], {
         cwd: root, windowsHide: true,

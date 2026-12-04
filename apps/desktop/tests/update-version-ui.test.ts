@@ -39,6 +39,18 @@ describe('titlebar update notification', () => {
       '5.9.5', 'arm64', extension)).toBeNull();
   });
 
+  it('offers the newer official Windows x64 Setup as a download', () => {
+    const name = 'lnwjud-Setup-6.0.1.exe';
+    const url = `https://github.com/engasnm111/lnwjud/releases/download/v6.0.1/${name}`;
+    const asset = { name, browser_download_url: url, state: 'uploaded', size: 42 };
+    const release = { tag_name: 'v6.0.1', draft: false, prerelease: false, assets: [asset] };
+    expect(findPlatformReleaseDownload(release, '6.0.0', 'x64', 'exe')).toEqual({ version: '6.0.1', url });
+    expect(findPlatformReleaseDownload(release, '6.0.1', 'x64', 'exe')).toBeNull();
+    expect(findPlatformReleaseDownload(release, '6.0.0', 'arm64', 'exe')).toBeNull();
+    expect(findPlatformReleaseDownload({ ...release, assets: [{ ...asset, name: 'lnwjud-Portable-6.0.1.exe' }] },
+      '6.0.0', 'x64', 'exe')).toBeNull();
+  });
+
   it('ignores a second titlebar click while update intent is pending and never installs from ordinary status events', () => {
     const intent = new OperatorUpdateIntent();
     expect(intent.onStatus({ phase: 'ready' })).toBe('none');

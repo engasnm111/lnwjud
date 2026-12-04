@@ -121,7 +121,7 @@ async function cacheGeneration(registry: ToolRegistry): Promise<number> {
 
 describe('tool runtime delivery contract', () => {
   it('tracks an exact runtime fixture for every first-party definition', () => {
-    const registry = new ToolRegistry({}, actor);
+    const registry = new ToolRegistry({ eccEnabledProvider: (): boolean => true }, actor, { ponytailModeProvider: (): 'off' => 'off' });
     expect(PHASE_5_TO_18_TOOL_NAMES).toHaveLength(53);
     expect(PHASE_19_TO_33_TOOL_NAMES).toHaveLength(46);
     expect(PHASE_34_TO_46_TOOL_NAMES).toHaveLength(56);
@@ -147,6 +147,7 @@ describe('tool runtime delivery contract', () => {
     expect(advertisedNames).not.toContain('agent_swarm_run');
     expect(advertisedNames).not.toContain('delegate');
     expect(advertisedNames).not.toContain('parallel_delegate');
+    expect(allNames.some((name) => name.startsWith('ecc_') || name === 'ponytail_session')).toBe(false);
     for (const pluginName of ['plugin_install', 'plugin_list', 'plugin_enable', 'plugin_disable', 'plugin_remove']) {
       expect(advertisedNames).toContain(pluginName);
     }
@@ -243,7 +244,7 @@ describe('tool runtime delivery contract', () => {
 
   it.each(Object.entries(TOOL_RUNTIME_FIXTURES))('%s produces its declared runtime evidence', async (name, fixture) => {
     const calls: string[] = [];
-    const registry = new ToolRegistry({ ...successServices(calls), eccEnabledProvider: (): boolean => true }, actor, { codexToolsEnabled: true });
+    const registry = new ToolRegistry({ ...successServices(calls), eccEnabledProvider: (): boolean => true }, actor, { codexToolsEnabled: true, ponytailModeProvider: (): 'off' => 'off' });
     const input = await preparedInput(registry, name, fixture);
     const generationBefore = fixture.prepare === 'cache_seed' ? await cacheGeneration(registry) : undefined;
     const callsBefore = calls.length;

@@ -7,7 +7,6 @@ import { defineTool, missingService, type McpToolContext, type McpToolDefinition
 
 const continuationId = z.string().min(1).max(128);
 const goalId = z.string().min(1).max(128);
-const leaseToken = z.string().min(1).max(256);
 // Keep Unicode validation at runtime: JSON Schema regexes are not portable across
 // clients, and Python validators reject the \p escapes from this expression.
 // A host-provided connector identity may be a plain @name or an exact ChatGPT app deep-link.
@@ -81,7 +80,6 @@ const userCancellationReceipt = z.object({
 
 const prepareSchema = z.object({
   goalId,
-  leaseToken,
   expectedRevision: version,
   currentPhase: z.string().min(1).max(256),
   summary: z.string().min(1).max(2048),
@@ -130,7 +128,6 @@ const claimSchema = z.object({
   continuationId,
   goalId: goalId.optional(),
   workspaceId: z.string().min(1).max(128).optional(),
-  leaseSeconds: z.number().int().min(30).max(600).default(600),
 }).strict();
 
 const getSchema = z.union([
@@ -141,8 +138,6 @@ const getSchema = z.union([
 const expediteSchema = z.object({
   goalId,
   continuationId,
-  leaseToken,
-  expectedLeaseGeneration: version,
   expectedGoalRevision: version,
   expectedContinuationVersion: version,
   reason: z.enum([
@@ -177,7 +172,6 @@ export function scheduledContinuationTools(context: McpToolContext): McpToolDefi
       inputSchema: prepareSchema,
       handler: async (input) => context.services.scheduledContinuations?.prepareScheduledContinuation(context.actor, {
         goalId: input.goalId,
-        leaseToken: input.leaseToken,
         expectedRevision: input.expectedRevision,
         currentPhase: input.currentPhase,
         summary: input.summary,
@@ -219,13 +213,12 @@ export function scheduledContinuationTools(context: McpToolContext): McpToolDefi
     }),
     defineTool({
       name: 'claim_scheduled_continuation',
-      description: 'Scheduled-wake entrypoint and the first lnwjud action before any workspace mutation. Native watchdogs should pass the expected goalId and workspaceId from their wake metadata so the host-visible WRITE scope is explicit and lnwjud can reject mismatched identity before liveness or lease mutation; legacy callers that only have continuationId remain compatible. For occurrence=interval, the same native hourly task remains scheduled across firings: a live/uncertain worker returns worker_busy_noop without lease theft or host-task mutation, a true concurrent/stale duplicate whose observation predates an already-recorded lease acquisition returns already_claimed, an existing interval runKey alone never suppresses a fresh current-liveness check, a safely available lease returns recurring_acquired, and a still-valid stale lease with trustworthy no-worker/no-blocking-work evidence is recovered in the same hourly tick after the bounded 60-second stale-heartbeat grace rather than waiting for expiry or a second hourly firing. Only recurring_acquired may include a read-only automationResume hint; busy/no-op claims never inspect or mutate automation state. After recurring_acquired, discovering a fixable CI, test, code-scanning, packaging, release, or tool failure is not permission to yield: continue diagnosis, repair, and relevant validation in the same host turn while safe useful actions remain, rather than ending the hourly wake with a status-only report. Ordinary recurring wakes never create a successor, never consume the native task, and never retime its cadence. terminal_noop performs no work; if terminal cleanup is pending, make the exact recurring native task non-runnable rather than resuming goal work. Historical occurrence=once rows retain the v4.52 acquired/successor_required/reschedule compatibility paths. Never count prepared as confirmed and never mutate the workspace without the acquired goal lease.',
+      description: 'Observe an exact scheduled wake by continuation, goal, and workspace. An hourly task records delivery once per interval. Active or unresolved work produces a no-op. The same host task remains scheduled, and its terminal cleanup requires an exact host receipt. Historical one-time wakes retain their successor path.',
       permission: 'WRITE',
       annotations: { readOnlyHint: false, destructiveHint: false },
       inputSchema: claimSchema,
       handler: async (input) => context.services.scheduledContinuations?.claimScheduledContinuation(context.actor, {
         continuationId: input.continuationId,
-        leaseSeconds: input.leaseSeconds,
         ...(input.goalId === undefined ? {} : { goalId: input.goalId }),
         ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
       }) ?? missingService(),

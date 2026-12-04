@@ -27,30 +27,27 @@ export async function settleFirstRunAndOpenHome(page: Page): Promise<void> {
     || await doctorHeading.isVisible()
   ), { timeout: 30_000, intervals: [100, 250, 500] }).toBe(true);
 
-  if (await doctorHeading.isVisible()) {
-    try {
-      await expect.poll(async () => (await startupCoreFailures(page)).length, {
-        timeout: 30_000,
-        intervals: [100, 250, 500, 1_000],
-      }).toBe(0);
-    } catch (cause: unknown) {
-      const failures = await startupCoreFailures(page);
-      throw new Error(`Startup prerequisites failed before onboarding: ${JSON.stringify(failures)}`, { cause });
-    }
-
-    // Exercise the real renderer recovery path so React state and the durable
-    // startup marker advance together. Writing localStorage directly here would
-    // merely hide the race that packaged E2E is supposed to catch.
-    await page.getByRole('button', { name: RUN_DOCTOR }).click({ timeout: 30_000 });
+  // The home screen can render before the asynchronous startup Doctor decides
+  // whether to redirect. Observe that decision throughout the wait, not only
+  // once immediately after the initial screen becomes visible.
+  let recoveryStarted = false;
+  try {
+    await expect.poll(async () => {
+      const passed = await page.evaluate(async (key) => {
+        const dashboard = await window.lnwjud.getDashboard();
+        return window.localStorage.getItem(key) === dashboard.appVersion;
+      }, STARTUP_DOCTOR_STORAGE_KEY);
+      if (passed) return true;
+      if (!recoveryStarted && await doctorHeading.isVisible() && (await startupCoreFailures(page)).length === 0) {
+        recoveryStarted = true;
+        // Exercise the actual UI recovery, never seed the passed marker.
+        await page.getByRole('button', { name: RUN_DOCTOR }).click({ timeout: 5_000 });
+      }
+      return false;
+    }, { timeout: 30_000, intervals: [100, 250, 500] }).toBe(true);
+  } catch (cause: unknown) {
+    throw new Error(`Startup Doctor did not persist acceptance: ${JSON.stringify(await startupCoreFailures(page))}`, { cause });
   }
-
-  await expect.poll(async () => page.evaluate(async (key) => {
-    const dashboard = await window.lnwjud.getDashboard();
-    return window.localStorage.getItem(key) === dashboard.appVersion;
-  }, STARTUP_DOCTOR_STORAGE_KEY), {
-    timeout: 30_000,
-    intervals: [100, 250, 500],
-  }).toBe(true);
 
   // Once Startup Doctor is accepted, wait for the onboarding effect itself to
   // make a decision. A fresh, unconfigured install must actually surface Tips;
@@ -95,14 +92,12 @@ async function startupCoreFailures(page: Page): Promise<readonly {
   return page.evaluate(async (requiredIds) => {
     const coreIds = new Set(requiredIds);
     const { doctor: report } = await window.lnwjud.recheckToolCatalog({ locale: 'en', requirementIds: requiredIds });
-    return report.checks
-      .filter((check) => coreIds.has(check.id) && (check.status === 'fail' || check.status === 'unknown'))
-      .map(({ id, status, message, detail, durationMs }) => ({
-        id,
-        status,
-        message,
-        ...(detail === undefined ? {} : { detail }),
-        durationMs,
-      }));
+    return [...coreIds].flatMap((id) => {
+      const check = report.checks.find((item) => item.id === id);
+      if (check === undefined) return [{ id, status: 'missing', message: 'Required core check is missing', durationMs: 0 }];
+      if (check.required && check.status !== 'fail' && check.status !== 'unknown') return [];
+      return [{ id, status: check.status, message: check.message,
+        ...(check.detail === undefined ? {} : { detail: check.detail }), durationMs: check.durationMs }];
+    });
   }, [...STARTUP_CORE_CHECK_IDS]);
 }

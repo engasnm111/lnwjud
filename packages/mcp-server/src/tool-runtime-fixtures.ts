@@ -74,9 +74,9 @@ export const CORE_TOOL_RUNTIME_FIXTURES = {
   engineering_prepare_task: service({ workspaceId, objective: 'Fix the auth persistence bug' }, 'engineeringPreparation.prepare'),
   engineering_start_task: service({ workspaceId, goalKey: 'engineering.smoke', objective: 'Fix the auth persistence bug' }, 'goals.runGoal'),
   engineering_get_status: service({ goalId: 'goal-1' }, 'goals.getGoal'),
-  engineering_build_artifact: service({ workspaceId, observationId: 'build-smoke', goalLease: { goalId: 'goal-1', leaseToken: 'lease-token', leaseGeneration: 1 }, expectedRevision: 0, expectedUserIntentRevision: 0, artifactPath: 'dist/artifact.zip', executable: 'node', args: ['build.js'] }, 'engineeringCapture.start'),
-  engineering_complete_build: service({ workspaceId, observationId: 'build-smoke', goalLease: { goalId: 'goal-1', leaseToken: 'lease-token', leaseGeneration: 1 }, expectedRevision: 0, expectedUserIntentRevision: 0 }, 'engineeringCapture.complete'),
-  engineering_upload_worker: service({ workspaceId, observationId: 'upload-smoke', buildObservationId: 'build-smoke', goalLease: { goalId: 'goal-1', leaseToken: 'lease-token', leaseGeneration: 1 }, expectedRevision: 0, expectedUserIntentRevision: 0 }, 'engineeringCapture.uploadWorker'),
+  engineering_build_artifact: service({ workspaceId, observationId: 'build-smoke', goalId: 'goal-1', expectedRevision: 0, expectedUserIntentRevision: 0, artifactPath: 'dist/artifact.zip', executable: 'node', args: ['build.js'] }, 'engineeringCapture.start'),
+  engineering_complete_build: service({ workspaceId, observationId: 'build-smoke', goalId: 'goal-1', expectedRevision: 0, expectedUserIntentRevision: 0 }, 'engineeringCapture.complete'),
+  engineering_upload_worker: service({ workspaceId, observationId: 'upload-smoke', buildObservationId: 'build-smoke', goalId: 'goal-1', expectedRevision: 0, expectedUserIntentRevision: 0 }, 'engineeringCapture.uploadWorker'),
   read_file: service({ workspaceId, path: 'README.md' }, 'file.readFile'),
   read_files: service({ workspaceId, files: [{ path: 'README.md' }] }, 'file.readFiles'),
   search_files: service({ workspaceId }, 'search.searchFiles'),
@@ -138,7 +138,7 @@ export const CORE_TOOL_RUNTIME_FIXTURES = {
   wsl_fs: service({ operation: 'status' }, 'capabilities.wsl_fs'),
   skills_list: service({}, 'extensions.listSkills'),
   skills_read: service({ skillId: 'skill-1' }, 'extensions.readSkill'),
-  ponytail_session: service({ workspaceId, suppressed: true }, 'file.readFile'),
+
   mcp_list: service({}, 'extensions.listMcpServers'),
   mcp_describe: service({ server: 'server-1' }, 'extensions.describeMcpServer'),
   mcp_call: service({ server: 'server-1', tool: 'noop', arguments: {}, userConfirmed: true }, 'extensions.callMcpTool'),
@@ -166,19 +166,19 @@ export const CORE_TOOL_RUNTIME_FIXTURES = {
   get_goal: service({ goalId: 'goal-1' }, 'goals.getGoal'),
   get_goal_plan: service({ goalId: 'goal-1' }, 'goals.getGoal'),
   update_goal_plan: service({
-    goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, expectedUserIntentRevision: 0,
+    goalId: 'goal-1', expectedRevision: 0, expectedUserIntentRevision: 0,
     steps: [{ id: 'smoke', title: 'Smoke plan', status: 'in_progress' }], summary: 'smoke plan update',
   }, 'goals.updateGoalPlan'),
   update_goal_acceptance: service({
-    goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, expectedUserIntentRevision: 0,
+    goalId: 'goal-1', expectedRevision: 0, expectedUserIntentRevision: 0,
     updates: [{ criterionId: 'verified', status: 'completed', evidence: [{ kind: 'note', value: 'smoke' }] }],
   }, 'goals.updateGoalAcceptance'),
   revise_goal_intent: service({
-    goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, expectedUserIntentRevision: 0,
+    goalId: 'goal-1', expectedRevision: 0, expectedUserIntentRevision: 0,
     steering: 'Use the latest smoke intent.', nextAction: 'continue smoke',
   }, 'goals.reviseGoalIntent'),
   create_context_capsule: service({
-    goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, expectedUserIntentRevision: 0,
+    goalId: 'goal-1', expectedRevision: 0, expectedUserIntentRevision: 0,
     decisions: ['Native host continuation only.'], validation: [{ kind: 'note', value: 'smoke' }],
   }, 'goals.createContextCapsule'),
   get_context_capsule: service({ capsuleId: 'capsule-1' }, 'goals.getContextCapsule'),
@@ -189,31 +189,31 @@ export const CORE_TOOL_RUNTIME_FIXTURES = {
   }, 'goals.recordDeliveryReceipt'),
   list_delivery_receipts: service({ goalId: 'goal-1', limit: 1 }, 'goals.listDeliveryReceipts'),
   advance_goal_iteration: service({
-    goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, expectedUserIntentRevision: 0,
+    goalId: 'goal-1', expectedRevision: 0, expectedUserIntentRevision: 0,
     evidenceAdded: true, nextAction: 'continue bounded smoke iteration',
   }, 'goals.advanceGoalIteration'),
   checkpoint_goal: service({
-    goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, currentPhase: 'smoke', summary: 'smoke',
+    goalId: 'goal-1', expectedRevision: 0, currentPhase: 'smoke', summary: 'smoke',
     stepUpdates: [], nextAction: '', blockers: [], evidence: [], activeTaskIds: [],
   }, 'goals.checkpointGoal'),
   checkpoint_goal_engineering: service({
-    goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, currentPhase: 'smoke', summary: 'smoke',
+    goalId: 'goal-1', expectedRevision: 0, currentPhase: 'smoke', summary: 'smoke',
     stepUpdates: [], nextAction: '', blockers: [], evidence: [], activeTaskIds: [],
   }, 'goals.checkpointGoal'),
-  finish_goal: service({ goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, status: 'completed', summary: 'smoke', evidence: [] }, 'goals.finishGoal'),
+  finish_goal: service({ goalId: 'goal-1', expectedRevision: 0, status: 'completed', summary: 'smoke', evidence: [] }, 'goals.finishGoal'),
   cancel_goal: service({ goalId: 'goal-1', expectedRevision: 0, summary: 'cancel smoke', evidence: [] }, 'goals.cancelGoal'),
   reconcile_goals: service({ workspaceId, goalIds: ['goal-1'], reason: 'abandoned', summary: 'reconcile smoke', apply: false }, 'goals.reconcileGoals'),
   list_goals: service({}, 'goals.listGoals'),
   prepare_scheduled_continuation: service({
-    goalId: 'goal-1', leaseToken: 'lease-token', expectedRevision: 0, currentPhase: 'smoke', summary: 'smoke',
+    goalId: 'goal-1', expectedRevision: 0, currentPhase: 'smoke', summary: 'smoke',
     stepUpdates: [], nextAction: 'continue smoke', blockers: [], evidence: [], activeTaskIds: [], successorDelayMinutes: 25, executionPreference: 'cloud',
   }, 'scheduledContinuations.prepareScheduledContinuation'),
   record_scheduled_continuation_receipt: service({ continuationId: 'continuation-1', expectedVersion: 0, outcome: 'create_failed' }, 'scheduledContinuations.recordScheduledContinuationReceipt'),
   claim_scheduled_continuation: service({ continuationId: 'continuation-1' }, 'scheduledContinuations.claimScheduledContinuation'),
   get_scheduled_continuation: service({ continuationId: 'continuation-1' }, 'scheduledContinuations.getScheduledContinuation'),
   expedite_scheduled_continuation: service({
-    goalId: 'goal-1', continuationId: 'continuation-1', leaseToken: 'lease-token',
-    expectedLeaseGeneration: 1, expectedGoalRevision: 1, expectedContinuationVersion: 1,
+    goalId: 'goal-1', continuationId: 'continuation-1',
+    expectedGoalRevision: 1, expectedContinuationVersion: 1,
     reason: 'host_budget_warning',
   }, 'scheduledContinuations.expediteScheduledContinuation'),
   cancel_scheduled_continuation: service({ continuationId: 'continuation-1', expectedVersion: 0 }, 'scheduledContinuations.cancelScheduledContinuation'),
@@ -357,7 +357,7 @@ export const PHASE_19_TO_33_TOOL_RUNTIME_FIXTURES = {
   delegate_result: service({ workspaceId, delegateId: 'delegate-1' }, 'agentSwarm.result'),
   parallel_delegate: service({ workspaceId, tasks: [{ id: 'inspect', instruction: 'inspect smoke' }] }, 'agentSwarm.start'),
   permission_check: deterministic({ action: 'filesystem.read' }, { expected: { decision: 'unknown', advisory: true, sideEffectsStarted: false } }),
-  permission_profile: deterministic({}, { expected: { profile: 'full', authorizationMode: 'standard', defaults: { READ: 'ALLOW', WRITE: 'ALLOW', EXECUTE: 'ALLOW', DANGEROUS: 'ALLOW' }, goalLeaseFenceRemains: true, operatingSystemAndRemotePolicyRemain: true } }),
+  permission_profile: deterministic({}, { expected: { profile: 'full', authorizationMode: 'standard', defaults: { READ: 'ALLOW', WRITE: 'ALLOW', EXECUTE: 'ALLOW', DANGEROUS: 'ALLOW' }, operatingSystemAndRemotePolicyRemain: true } }),
   live_logs_query: unavailable({}, 'needs_setup'),
   live_logs_status: unavailable({}, 'needs_setup'),
   telemetry_dashboard: deterministic({}, { expected: { status: 'ready', available: true, ready: true, executed: true }, requiredKeys: ['mcpCalls', 'averageLatencyMs', 'contextEconomy'] }),
@@ -456,16 +456,18 @@ const automationPlan = {
 } as const;
 
 export const NATIVE_AUTOMATION_TOOL_RUNTIME_FIXTURES = {
-  automation_create: service({ workspaceId, goalId: 'goal-1', leaseToken: 'lease-token', plan: automationPlan }, 'automation.createRun'),
+  automation_create: service({ workspaceId, goalId: 'goal-1', plan: automationPlan }, 'automation.createRun'),
   automation_status: service({ workspaceId, runId: 'automation-run-1' }, 'automation.status'),
   automation_events: service({ workspaceId, runId: 'automation-run-1' }, 'automation.events'),
-  automation_run: service({ workspaceId, goalId: 'goal-1', runId: 'automation-run-1', leaseToken: 'lease-token', expectedRevision: 0 }, 'automation.advance'),
-  automation_control: service({ workspaceId, goalId: 'goal-1', runId: 'automation-run-1', leaseToken: 'lease-token', expectedRevision: 0, action: 'pause' }, 'automation.pause'),
-  automation_finalize: service({ workspaceId, goalId: 'goal-1', runId: 'automation-run-1', leaseToken: 'lease-token', expectedRevision: 0 }, 'automation.finalize'),
+  automation_run: service({ workspaceId, goalId: 'goal-1', runId: 'automation-run-1', expectedRevision: 0 }, 'automation.advance'),
+  automation_control: service({ workspaceId, goalId: 'goal-1', runId: 'automation-run-1', expectedRevision: 0, action: 'pause' }, 'automation.pause'),
+  automation_finalize: service({ workspaceId, goalId: 'goal-1', runId: 'automation-run-1', expectedRevision: 0 }, 'automation.finalize'),
 } as const satisfies Readonly<Record<string, ToolRuntimeFixture>>;
 
 export const TOOL_RUNTIME_FIXTURES: Readonly<Record<string, ToolRuntimeFixture>> = Object.freeze({
   ...CORE_TOOL_RUNTIME_FIXTURES,
+  // Only the explicitly enabled legacy reference registry exposes this tool.
+  ponytail_session: service({ workspaceId, suppressed: true }, 'file.readFile'),
   ...PHASE_5_TO_18_TOOL_RUNTIME_FIXTURES,
   ...PHASE_19_TO_33_TOOL_RUNTIME_FIXTURES,
   ...PHASE_34_TO_46_TOOL_RUNTIME_FIXTURES,

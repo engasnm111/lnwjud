@@ -84,7 +84,7 @@ describe('authoritative Goal event outbox', () => {
       const enrolled = runtime.store.enroll('workspace-a', 'Test companion', 'test-key', new Date().toISOString());
       const created = await runtime.service.runGoal(actor, { workspaceId: 'workspace-a', goalKey: 'approved', objective: 'secret objective /private/path', plan: { steps: [] } });
       expect(created.ok).toBe(true);
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('fixture goal failed');
+      if (!created.ok) throw new Error('fixture goal failed');
       const first = runtime.store.read(enrolled.subscriber);
       expect(first).toHaveLength(1);
       const event = first[0]!.event;
@@ -95,10 +95,10 @@ describe('authoritative Goal event outbox', () => {
       expect(JSON.stringify(event)).not.toContain('secret objective');
       expect(JSON.stringify(event)).not.toContain('/private/path');
       await runtime.service.runGoal(actor, { workspaceId: 'workspace-b', goalKey: 'other', objective: 'private project', plan: { steps: [] } });
-      const checkpoint = await runtime.service.checkpointGoal(actor, { goalId: created.value.goalId, leaseToken: created.value.leaseToken, expectedRevision: 0, currentPhase: 'work', summary: 'private checkpoint', stepUpdates: [], nextAction: '', blockers: [], evidence: [], trackedTasks: [] });
+      const checkpoint = await runtime.service.checkpointGoal(actor, { goalId: created.value.goalId, expectedRevision: 0, currentPhase: 'work', summary: 'private checkpoint', stepUpdates: [], nextAction: '', blockers: [], evidence: [], trackedTasks: [] });
       expect(checkpoint.ok).toBe(true);
       expect(runtime.store.read(enrolled.subscriber)).toEqual(first);
-      const finished = await runtime.service.finishGoal(actor, { goalId: created.value.goalId, leaseToken: created.value.leaseToken, expectedRevision: 1, status: 'completed', summary: 'private final output', evidence: [] });
+      const finished = await runtime.service.finishGoal(actor, { goalId: created.value.goalId, expectedRevision: 1, status: 'completed', summary: 'private final output', evidence: [] });
       expect(finished.ok).toBe(true);
       const events = runtime.store.read(enrolled.subscriber);
       expect(events).toHaveLength(2);
@@ -117,9 +117,9 @@ describe('authoritative Goal event outbox', () => {
       expect(await runtime.repository.getByKey('workspace-a', 'fail-create')).toBeNull();
       runtime.database.connection.exec('DROP TRIGGER reject_goal_events');
       const created = await runtime.service.runGoal(actor, { workspaceId: 'workspace-a', goalKey: 'fail-finish', objective: 'test' });
-      if (!created.ok || created.value.leaseToken === undefined) throw new Error('fixture goal failed');
+      if (!created.ok) throw new Error('fixture goal failed');
       runtime.database.connection.exec(`CREATE TRIGGER reject_goal_events BEFORE INSERT ON goal_commit_events BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END;`);
-      const finish = await runtime.service.finishGoal(actor, { goalId: created.value.goalId, leaseToken: created.value.leaseToken, expectedRevision: 0, status: 'blocked', summary: 'test', evidence: [] });
+      const finish = await runtime.service.finishGoal(actor, { goalId: created.value.goalId, expectedRevision: 0, status: 'blocked', summary: 'test', evidence: [] });
       expect(finish.ok).toBe(false);
       const goal = await runtime.repository.getById(created.value.goalId);
       expect(goal).toMatchObject({ status: 'active', revision: 0, checkpoints: [] });

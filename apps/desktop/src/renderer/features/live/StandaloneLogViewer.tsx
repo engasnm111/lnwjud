@@ -2,6 +2,7 @@ import { ActionButton } from '../ui/UiPrimitives.js';
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { workspaceScopeMatches, type DashboardSnapshot, type LiveLogExportReference, type LogLine, type LogSource, type TunnelAuthStatus, type UiLocale, type WorkspaceSummary } from '@lnwjud/ipc-contracts';
 import { createTranslator } from '../../i18n/index.js';
+import { nativeLogViewerAppearance } from '../../native-desktop-api.js';
 import { tunnelAuthPresentation } from '../../tunnel-auth-presentation.js';
 import { appendLogBatch, applyLogSnapshot, rememberLogId } from './log-buffer.js';
 import { LogStreamPanel, type LogScopeSelection } from './LogStreamPanel.js';
@@ -61,7 +62,7 @@ export function StandaloneLogViewer(): ReactElement {
     void window.lnwjud.listWorkspaces().then((nextWorkspaces) => {
       if (!disposed) setWorkspaces(nextWorkspaces);
     }).catch(() => undefined);
-    void window.lnwjud.getDashboard().then((dashboard) => {
+    void nativeLogViewerAppearance().then((dashboard) => {
       if (disposed) return;
       setLocale(dashboard.locale);
       setHostPlatform(dashboard.hostPlatform);

@@ -20,7 +20,6 @@ import type {
   RepositoryImportService,
   GoalRequestCancellationPort,
   GoalContinuationService,
-  GoalMutationFenceService,
   MoveFileRequest,
   ProcessService,
   ProjectService,
@@ -119,7 +118,7 @@ export interface McpApplicationServices {
   readonly goals?: Pick<GoalContinuationService,
     | 'runGoal'
     | 'getGoal'
-    | 'validateGoalLease'
+    | 'requireActiveGoal'
     | 'updateGoalPlan'
     | 'updateGoalAcceptance'
     | 'reviseGoalIntent'
@@ -138,7 +137,6 @@ export interface McpApplicationServices {
   /** Runtime-shared cancellation registry for in-flight fenced MCP requests. */
   readonly goalRequestCancellation?: GoalRequestCancellationPort;
   readonly scheduledContinuations?: Pick<ScheduledContinuationService, 'prepareScheduledContinuation' | 'recordScheduledContinuationReceipt' | 'cancelScheduledContinuation' | 'claimScheduledContinuation' | 'getScheduledContinuation' | 'expediteScheduledContinuation'>;
-  readonly goalMutationFence?: Pick<GoalMutationFenceService, 'inspectWorkspaceFence' | 'begin' | 'heartbeat' | 'end' | 'observe'>;
   readonly search?: Pick<SearchService, 'searchFiles' | 'searchText'>;
   readonly workspaceIndex?: Pick<WorkspaceIndexService, 'indexWorkspace' | 'status' | 'startWatch' | 'stopWatch'>;
   readonly git?: Pick<GitService, 'status' | 'diff' | 'log' | 'run'>;

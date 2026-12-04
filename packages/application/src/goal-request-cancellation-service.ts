@@ -20,9 +20,9 @@ export interface GoalRequestCancellationRegistration {
 }
 
 export interface GoalRequestCancellationPort {
-  register(goalId: string, requestId: string, controller: AbortController, leaseGeneration?: number): GoalRequestCancellationRegistration;
-  cancelForGoal(goalId: string, leaseGeneration?: number): Promise<GoalRequestCancellationResult>;
-  admitRecoveredGeneration?(goalId: string, leaseGeneration: number): boolean;
+  register(goalId: string, requestId: string, controller: AbortController): GoalRequestCancellationRegistration;
+  cancelForGoal(goalId: string): Promise<GoalRequestCancellationResult>;
+  reopenAfterRecovery?(goalId: string): void;
 }
 
 export interface GoalRequestCancellationServiceOptions {
@@ -35,7 +35,6 @@ const DEFAULT_WAIT_MS = 5_000;
 interface Entry {
   readonly goalId: string;
   readonly requestId: string;
-  readonly leaseGeneration: number | undefined;
   readonly controller: AbortController;
   readonly done: Promise<void>;
   readonly resolveDone: () => void;
@@ -45,19 +44,16 @@ interface Entry {
 export class GoalRequestCancellationService implements GoalRequestCancellationPort {
   private readonly waitMs: number;
   private readonly entries = new Map<string, Map<string, Entry>>();
-  private readonly cancelledGoals = new Map<string, number>();
-  private readonly admittedGenerations = new Map<string, number>();
+  private readonly cancelledGoals = new Set<string>();
 
   public constructor(options: GoalRequestCancellationServiceOptions = {}) {
     this.waitMs = normalizeWaitMs(options.waitMs);
   }
 
-  public register(goalId: string, requestId: string, controller: AbortController, leaseGeneration?: number): GoalRequestCancellationRegistration {
+  public register(goalId: string, requestId: string, controller: AbortController): GoalRequestCancellationRegistration {
     const normalizedGoalId = normalizeId(goalId, 'goalId');
     const normalizedRequestId = normalizeId(requestId, 'requestId');
-    const admittedGeneration = this.admittedGenerations.get(normalizedGoalId);
-    if ((this.cancelledGoals.has(normalizedGoalId) && admittedGeneration === undefined)
-      || (admittedGeneration !== undefined && leaseGeneration !== admittedGeneration)) {
+    if (this.cancelledGoals.has(normalizedGoalId)) {
       return { accepted: false, done: Promise.resolve(), release: (): void => undefined };
     }
 
@@ -73,7 +69,6 @@ export class GoalRequestCancellationService implements GoalRequestCancellationPo
     const entry: Entry = {
       goalId: normalizedGoalId,
       requestId: normalizedRequestId,
-      leaseGeneration,
       controller,
       done,
       resolveDone,
@@ -93,28 +88,13 @@ export class GoalRequestCancellationService implements GoalRequestCancellationPo
     };
   }
 
-  public admitRecoveredGeneration(goalId: string, leaseGeneration: number): boolean {
-    const id = normalizeId(goalId, 'goalId');
-    if (!Number.isSafeInteger(leaseGeneration) || leaseGeneration < 1) return false;
-    if (leaseGeneration <= (this.cancelledGoals.get(id) ?? -1)
-      || leaseGeneration <= (this.admittedGenerations.get(id) ?? -1)) return false;
-    // Only a committed recovery or independently validated successor lease can advance admission.
-    this.admittedGenerations.set(id, leaseGeneration);
-    for (const entry of [...(this.entries.get(id)?.values() ?? [])]) {
-      if (entry.leaseGeneration !== leaseGeneration && !entry.controller.signal.aborted) entry.controller.abort();
-    }
-    return true;
+  public reopenAfterRecovery(goalId: string): void {
+    this.cancelledGoals.delete(normalizeId(goalId, 'goalId'));
   }
 
-  public async cancelForGoal(goalId: string, leaseGeneration?: number): Promise<GoalRequestCancellationResult> {
+  public async cancelForGoal(goalId: string): Promise<GoalRequestCancellationResult> {
     const normalizedGoalId = normalizeId(goalId, 'goalId');
-    const generation = leaseGeneration ?? 0;
-    const admitted = this.admittedGenerations.get(normalizedGoalId);
-    if (!Number.isSafeInteger(generation) || generation < 0 || (admitted !== undefined && generation < admitted)) {
-      return { goalId: normalizedGoalId, requested: 0, stopped: 0, remaining: 0, timedOut: false, requestIds: [] };
-    }
-    this.cancelledGoals.set(normalizedGoalId, Math.max(generation, this.cancelledGoals.get(normalizedGoalId) ?? 0));
-    this.admittedGenerations.delete(normalizedGoalId);
+    this.cancelledGoals.add(normalizedGoalId);
     const entries = [...(this.entries.get(normalizedGoalId)?.values() ?? [])];
     for (const entry of entries) {
       if (!entry.controller.signal.aborted) entry.controller.abort();

@@ -33,7 +33,6 @@ Skills may come from:
 - workspace `.agents/skills`,
 - user/global skill roots,
 - configured external roots,
-- optional ECC skill artifacts.
 
 The trust tier is part of the skill metadata. Automatic preflight must not auto-inject `external` trust-tier content without an explicit user selection.
 

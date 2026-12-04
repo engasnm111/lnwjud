@@ -1,7 +1,8 @@
 # lnwjud tech stack
 
-Audit date: 2026-09-19  
-Scope: Git-tracked source and release configuration in `E:\lnwjud`. Generated/local artifacts are excluded from source metrics.
+The current native desktop is Rust with Tauri and React. The Rust runtime uses SQLite with a shared desktop and MCP profile. The manifests record the native dependencies and toolchain. [Native desktop manifest](../../native/desktop/Cargo.toml) · [Rust runtime manifest](../../native/runtime/Cargo.toml) · [Runtime toolchain](../../native/runtime/rust-toolchain.toml)
+
+The following audit records the TypeScript and Electron baseline on 19 September 2026.
 
 ## Runtime and language baseline
 

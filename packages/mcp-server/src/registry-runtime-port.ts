@@ -1,13 +1,7 @@
 import { z } from 'zod';
-import type { GoalLeaseProof, Result } from '@lnwjud/domain';
+import type { Result } from '@lnwjud/domain';
 import type { PermissionProfile } from '@lnwjud/permissions';
 import type { McpToolResponse } from './result-mapper.js';
-
-export const goalLeaseProofSchema = z.object({
-  goalId: z.string().min(1).max(128),
-  leaseToken: z.string().min(1).max(256),
-  leaseGeneration: z.number().int().nonnegative(),
-}).strict();
 
 export const engineeringTaskBindingSchema = z.union([
   z.object({
@@ -32,7 +26,6 @@ export const engineeringTaskBindingSchema = z.union([
 export type EngineeringTaskBinding = z.infer<typeof engineeringTaskBindingSchema>;
 
 export interface CheckedInvocationEnvelope {
-  readonly goalLease?: GoalLeaseProof;
   readonly engineeringTask?: EngineeringTaskBinding;
 }
 
@@ -43,7 +36,6 @@ export interface RegistryPermissionProfile {
   readonly bypassApplicationAuthorization: boolean;
   readonly invocationGuard: 'ready' | 'blocked';
   readonly operatingSystemAndRemotePolicyRemain: true;
-  readonly goalLeaseFenceRemains: true;
 }
 
 export interface RegistryPermissionPreview {
@@ -54,7 +46,6 @@ export interface RegistryPermissionPreview {
   readonly mutationKind?: string;
   readonly reason: string;
   readonly hostApprovalRequired: boolean;
-  readonly goalLeaseRequired: boolean;
   readonly sideEffectsStarted: false;
   readonly advisory: true;
 }

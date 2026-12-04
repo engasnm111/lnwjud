@@ -1,5 +1,6 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
+  DEFAULT_ONE_TIME_SUCCESSOR_DELAY_MINUTES,
   GoalStateError,
   appError,
   err,
@@ -29,10 +30,10 @@ import {
 import type { FileActor } from './file-service.js';
 import type { GoalSnapshot, RunGoalResult } from './goal-continuation-service.js';
 
-export const DEFAULT_SUCCESSOR_DELAY_MINUTES = 10;
+export const DEFAULT_SUCCESSOR_DELAY_MINUTES = DEFAULT_ONE_TIME_SUCCESSOR_DELAY_MINUTES;
 export const MIN_SUCCESSOR_DELAY_MINUTES = 2;
 export const MAX_SUCCESSOR_DELAY_MINUTES = 25;
-/** @deprecated Compatibility fallback only. New omitted-delay preparation is lease-aligned. */
+/** @deprecated Compatibility fallback only. New recurring preparation starts after one hour. */
 export const SUCCESSOR_DELAY_MINUTES = DEFAULT_SUCCESSOR_DELAY_MINUTES;
 export const SCHEDULED_WAKE_EARLY_TOLERANCE_SECONDS = 120;
 export const SCHEDULED_RECEIPT_TIME_TOLERANCE_SECONDS = 1;
@@ -46,7 +47,6 @@ const MAX_RECEIPT_DETAIL = 1_024;
 
 export interface PrepareScheduledContinuationRequest {
   readonly goalId: string;
-  readonly leaseToken: string;
   readonly expectedRevision: number;
   readonly currentPhase: string;
   readonly summary: string;
@@ -146,7 +146,6 @@ export interface ClaimScheduledContinuationRequest {
   readonly continuationId: string;
   readonly goalId?: string;
   readonly workspaceId?: string;
-  readonly leaseSeconds?: number;
 }
 
 export interface AutomationResumeHint {
@@ -168,10 +167,8 @@ export type ClaimScheduledContinuationResult =
       readonly outcome: 'acquired';
       readonly continuation: ScheduledContinuationSnapshot;
       readonly successor: ScheduledContinuationSnapshot;
-      readonly goal: Omit<RunGoalResult, 'leaseToken'>;
-      readonly leaseToken: string;
-      readonly leaseGeneration: number;
-      readonly acquisition: 'normal' | 'expired_lease' | 'orphan_recovered';
+      readonly goal: RunGoalResult;
+      readonly acquisition: 'normal';
       readonly scheduleRequest: ScheduledContinuationRequest;
       readonly workspaceWriterRecovery?: ScheduledWriterLeaseRecovery;
       readonly handoffReady: false;
@@ -181,10 +178,8 @@ export type ClaimScheduledContinuationResult =
   | {
       readonly outcome: 'recurring_acquired';
       readonly continuation: ScheduledContinuationSnapshot;
-      readonly goal: Omit<RunGoalResult, 'leaseToken'>;
-      readonly leaseToken: string;
-      readonly leaseGeneration: number;
-      readonly acquisition: 'normal' | 'expired_lease' | 'orphan_recovered';
+      readonly goal: RunGoalResult;
+      readonly acquisition: 'normal';
       readonly runKey: string;
       readonly automationResume?: AutomationResumeHint;
       readonly workspaceWriterRecovery?: ScheduledWriterLeaseRecovery;
@@ -192,7 +187,7 @@ export type ClaimScheduledContinuationResult =
       readonly nextRequiredAction: 'continue_work_with_existing_recurring_watchdog';
     }
   | {
-      readonly outcome: 'worker_busy_noop' | 'orphan_probe_noop';
+      readonly outcome: 'workspace_busy_noop';
       readonly continuation: ScheduledContinuationSnapshot;
       readonly goal: GoalSnapshot;
       readonly runKey: string;
@@ -280,8 +275,6 @@ export type GetScheduledContinuationRequest =
 export interface ExpediteScheduledContinuationRequest {
   readonly goalId: string;
   readonly continuationId: string;
-  readonly leaseToken: string;
-  readonly expectedLeaseGeneration: number;
   readonly expectedGoalRevision: number;
   readonly expectedContinuationVersion: number;
   readonly reason: ScheduledContinuationExpediteReason;
@@ -346,13 +339,10 @@ export class ScheduledContinuationService {
     this.automationResumes = options.automationResumes;
     this.writerFence = options.workspaceWriterFence;
     this.workerLiveness = options.workerLiveness ?? {
-      observe: async (goalId, trackedTasks): ReturnType<ScheduledContinuationWorkerLivenessPort['observe']> => {
-        const goal = await this.goals.getById(goalId);
+      observe: async (_goalId, trackedTasks): ReturnType<ScheduledContinuationWorkerLivenessPort['observe']> => {
         return {
           trustworthy: trackedTasks.every((task) => task.role !== 'blocking_job'),
           observedAt: this.now().toISOString(),
-          leaseGeneration: goal?.leaseGeneration ?? 0,
-          leaseActivitySeq: goal?.leaseActivitySeq ?? 0,
           liveFencedCallCount: 0,
           blockingTaskStates: trackedTasks
             .filter((task) => task.role === 'blocking_job')
@@ -367,7 +357,6 @@ export class ScheduledContinuationService {
     request: PrepareScheduledContinuationRequest,
   ): Promise<Result<PrepareScheduledContinuationResult>> {
     try {
-      if ('releaseLease' in (request as object)) throw new Error('releaseLease is internal and cannot be supplied by callers');
       const goalId = required(request.goalId, 'goalId', MAX_ID);
       const current = await this.requireOwnedGoal(actor, goalId);
       if (current.status !== 'active') return err(appError('CONFLICT', 'Goal is already terminal'));
@@ -378,7 +367,7 @@ export class ScheduledContinuationService {
       // successorDelayMinutes may choose an earlier first firing, but never change the hourly cadence.
       const initialDelayMinutes = request.successorDelayMinutes === undefined
         ? intervalMinutes
-        : normalizeSuccessorDelay(request.successorDelayMinutes, current.leaseDurationSeconds);
+        : normalizeSuccessorDelay(request.successorDelayMinutes);
       const nextAction = safeText(request.nextAction, 1_024, 'nextAction');
       const currentPhase = safeText(request.currentPhase, 256, 'currentPhase');
       const summary = safeText(request.summary, MAX_TEXT, 'summary');
@@ -424,7 +413,6 @@ export class ScheduledContinuationService {
         goalId,
         ownerClientId: owner(actor),
         ownerSessionId: ownerSession(actor),
-        leaseTokenHash: hashLeaseToken(required(request.leaseToken, 'leaseToken', 256)),
         expectedRevision: request.expectedRevision,
         plan,
         currentPhase,
@@ -652,8 +640,6 @@ export class ScheduledContinuationService {
   ): Promise<Result<ClaimScheduledContinuationResult>> {
     try {
       const continuationId = required(request.continuationId, 'continuationId', MAX_ID);
-      const leaseSeconds = request.leaseSeconds ?? 600;
-      if (!Number.isInteger(leaseSeconds) || leaseSeconds < 30 || leaseSeconds > 600) throw new Error('leaseSeconds is out of range');
       const currentContinuation = await this.goals.getScheduledContinuation({ continuationId });
       if (currentContinuation === null) throw new GoalStateError('not_found', 'Scheduled continuation was not found');
       if (request.goalId !== undefined && required(request.goalId, 'goalId', MAX_ID) !== currentContinuation.goalId) {
@@ -682,18 +668,12 @@ export class ScheduledContinuationService {
       };
       const nowDate = this.now();
       const now = nowDate.toISOString();
-      const leaseToken = randomBytes(32).toString('base64url');
-      const claimSuccessorDelayMinutes = Math.min(
-        MAX_SUCCESSOR_DELAY_MINUTES,
-        Math.max(MIN_SUCCESSOR_DELAY_MINUTES, Math.ceil(leaseSeconds / 60)),
-      );
+      const claimSuccessorDelayMinutes = DEFAULT_SUCCESSOR_DELAY_MINUTES;
       const claimSuccessorDueAt = new Date(nowDate.getTime() + claimSuccessorDelayMinutes * 60_000).toISOString();
       const claimed = await this.goals.claimScheduledContinuation({
         continuationId,
         ownerClientId: owner(actor),
         ownerSessionId: ownerSession(actor),
-        leaseTokenHash: hashLeaseToken(leaseToken),
-        leaseSeconds,
         earlyToleranceSeconds: SCHEDULED_WAKE_EARLY_TOLERANCE_SECONDS,
         liveness,
         now,
@@ -711,8 +691,6 @@ export class ScheduledContinuationService {
           continuation,
           successor,
           goal: { ...toRunSnapshot(goal), acquired: true },
-          leaseToken,
-          leaseGeneration: claimed.goal.leaseGeneration,
           acquisition: claimed.acquisition,
           scheduleRequest: buildScheduleRequest(successor, claimed.goal.workspaceId, this.hostTimeZone),
           ...(workspaceWriterRecovery === undefined ? {} : { workspaceWriterRecovery }),
@@ -732,8 +710,6 @@ export class ScheduledContinuationService {
           outcome: 'recurring_acquired',
           continuation,
           goal: { ...toRunSnapshot(goal), acquired: true },
-          leaseToken,
-          leaseGeneration: claimed.goal.leaseGeneration,
           acquisition: claimed.acquisition,
           runKey: claimed.runKey,
           ...(automationResume === undefined ? {} : { automationResume }),
@@ -742,7 +718,7 @@ export class ScheduledContinuationService {
           nextRequiredAction: 'continue_work_with_existing_recurring_watchdog',
         });
       }
-      if (claimed.outcome === 'worker_busy_noop' || claimed.outcome === 'orphan_probe_noop') {
+      if (claimed.outcome === 'workspace_busy_noop') {
         return ok({
           outcome: claimed.outcome,
           continuation,
@@ -881,7 +857,6 @@ export class ScheduledContinuationService {
     try {
       const goalId = required(request.goalId, 'goalId', MAX_ID);
       const continuationId = required(request.continuationId, 'continuationId', MAX_ID);
-      if (!Number.isInteger(request.expectedLeaseGeneration) || request.expectedLeaseGeneration < 0) throw new Error('expectedLeaseGeneration is invalid');
       if (!Number.isInteger(request.expectedGoalRevision) || request.expectedGoalRevision < 0) throw new Error('expectedGoalRevision is invalid');
       if (!Number.isInteger(request.expectedContinuationVersion) || request.expectedContinuationVersion < 0) throw new Error('expectedContinuationVersion is invalid');
       const reasons: readonly ScheduledContinuationExpediteReason[] = [
@@ -891,7 +866,7 @@ export class ScheduledContinuationService {
         'turn_yield_signal',
       ];
       if (!reasons.includes(request.reason)) throw new Error('reason is invalid');
-      const currentGoal = await this.requireOwnedGoal(actor, goalId);
+      await this.requireOwnedGoal(actor, goalId);
       const currentContinuation = await this.goals.getScheduledContinuation({ continuationId });
       if (currentContinuation === null) throw new GoalStateError('not_found', 'Scheduled continuation was not found');
       if (currentContinuation.goalId !== goalId) throw new GoalStateError('conflict', 'Scheduled continuation does not belong to the goal');
@@ -899,15 +874,13 @@ export class ScheduledContinuationService {
         throw new GoalStateError('conflict', 'expedite_scheduled_continuation is one-time compatibility only; recurring watchdog cadence must not be retimed per wake');
       }
       const now = this.now();
-      const expediteLeadSeconds = adaptiveExpediteLeadSeconds(currentGoal, continuationId, now);
+      const expediteLeadSeconds = adaptiveExpediteLeadSeconds(continuationId);
       const candidateDueAt = new Date(now.getTime() + expediteLeadSeconds * 1_000).toISOString();
       const expedited = await this.goals.expediteScheduledContinuation({
         goalId,
         continuationId,
         ownerClientId: owner(actor),
         ownerSessionId: ownerSession(actor),
-        leaseTokenHash: hashLeaseToken(required(request.leaseToken, 'leaseToken', 256)),
-        expectedLeaseGeneration: request.expectedLeaseGeneration,
         expectedGoalRevision: request.expectedGoalRevision,
         expectedContinuationVersion: request.expectedContinuationVersion,
         reason: request.reason,
@@ -948,43 +921,6 @@ export class ScheduledContinuationService {
     }
   }
 
-  /**
-   * Runtime safety gate for workspace mutations while a rolling scheduled goal is active.
-   * Once a goal has entered scheduled-continuation mode, only the unexpired lease-owning
-   * MCP session may mutate that workspace. Reads remain outside this gate.
-   */
-  public async authorizeWorkspaceMutation(
-    actor: FileActor,
-    workspaceId: string,
-  ): Promise<Result<{ readonly allowed: true; readonly goalId?: string }>> {
-    try {
-      const boundedWorkspaceId = required(workspaceId, 'workspaceId', MAX_ID);
-      const fence = await this.goals.getWorkspaceMutationFence(boundedWorkspaceId);
-      if (fence === null) return ok({ allowed: true });
-      const goal = fence.goal;
-      if (goal.ownerClientId !== owner(actor)) {
-        return err(appError('CONFLICT', 'Workspace is reserved by another rolling scheduled goal owner', true));
-      }
-      const nowMs = this.now().getTime();
-      const expiresMs = goal.leaseExpiresAt === undefined ? Number.NaN : Date.parse(goal.leaseExpiresAt);
-      if (
-        goal.leaseOwnerClientId !== owner(actor)
-        || goal.leaseOwnerSessionId !== ownerSession(actor)
-        || !Number.isFinite(expiresMs)
-        || expiresMs <= nowMs
-      ) {
-        return err(appError(
-          'CONFLICT',
-          'Workspace mutation is blocked by the scheduled-continuation fence. The current run must own an unexpired claimed goal lease before mutating files, Git, or processes.',
-          true,
-        ));
-      }
-      return ok({ allowed: true, goalId: goal.id });
-    } catch (error: unknown) {
-      return mapError(error);
-    }
-  }
-
   private async requireOwnedGoal(actor: FileActor, goalId: string): Promise<GoalRecord> {
     const goal = await this.goals.getById(goalId);
     if (goal === null) throw new GoalStateError('not_found', 'Goal was not found');
@@ -1002,7 +938,7 @@ function buildScheduleRequest(
   if (continuation.occurrence === 'interval') {
     if (continuation.intervalMinutes !== 60) throw new GoalStateError('corrupt', 'Recurring watchdog must use the 60-minute interval');
     const connectorPrefix = connectorMention === undefined ? '' : `${connectorMention} `;
-    const recurringPrompt = `${connectorPrefix}Use the connected lnwjud plugin/connector for this current chat explicitly and resolve the tool namespace that exposes claim_scheduled_continuation before doing anything else. Do not send user-visible prose before the claim attempt. Your first connected lnwjud action MUST be claim_scheduled_continuation with continuationId=${continuation.continuationId}, goalId=${continuation.goalId}, workspaceId=${workspaceId}. If the current host supports connector mentions, the native task creator must preserve/prefix the exact connected lnwjud mention used in this chat instead of relying on a bare tool name alone. This is one hourly Native ChatGPT recurring watchdog for the durable goal; the same native task remains runnable across normal firings and ordinary wakes must never create, retime, replace, or consume a successor task. If claim returns recurring_acquired, continue the real durable goal using the returned goal lease and the existing recurring watchdog. Before any user-visible progress prose, inspect the returned goal and call get_goal when the latest checkpoint/resumeContext is needed; choose one concrete next safe action from nextAction, pending plan steps, blockers, and tracked tasks, execute it, inspect the result, then immediately choose the next safe action. Repeat this work loop while safe useful work remains. An ordinary milestone checkpoint must keep the current lease (releaseLease:false or omitted) and must be followed by more useful work in the same host turn; a checkpoint is not permission to return. A fixable failure discovered during that work (including CI, tests, code scanning, packaging, or release validation) is the next unit of work, not a turn boundary: inspect the exact failure, diagnose it, repair it, and run the relevant validation in this same host turn while safe useful tool time remains. Never spend an hourly wake merely reporting an intermediate problem that can still be acted on, and do not substitute user-visible progress prose for execution. Before any final response while the goal is still active, re-read get_goal and check nextAction, blockers, tracked tasks, and pending plan work; if any concrete safe action remains, invoke the relevant tool and continue instead of returning. Yield only when the goal is terminal, a real external blocker or user decision leaves no safe useful work, the host forces the turn boundary, or a genuinely long blocking job has no useful parallel work and recurring watchdog coverage is confirmed. At an unavoidable handoff boundary, checkpoint reconstruction-grade resumeContext and releaseLease:true before returning when the host still permits tool calls. If claim returns worker_busy_noop or already_claimed, perform no workspace mutation and let this scheduled run return naturally; the same recurring task will wake again on its next hourly interval. already_claimed is valid only for a true concurrent/stale duplicate whose liveness observation predates the lease acquisition already recorded for this interval; an existing runKey alone must never suppress a fresh same-interval liveness check. If trustworthy liveness proves no real worker or blocking job and the still-valid lease heartbeat is past the bounded 60-second stale-recovery grace, claim must recover that lease in this same hourly tick as recurring_acquired rather than waiting for lease expiry or a later hourly firing. orphan_probe_noop is legacy pre-hardening compatibility only and is not a current recurring recovery step. If claim returns receipt_required, reconcile exact host metadata before mutation. If claim returns terminal_noop or terminal cleanup is requested, do not resume goal work; make this exact recurring native task non-runnable using the strongest Scheduled Task operation actually exposed by the host and record truthful cleanup evidence. If the lnwjud connector cannot be resolved or claim_scheduled_continuation cannot be invoked, treat that as scheduler transport degradation only: perform no workspace mutation, do not claim durable progress, and do not mark the goal completed/failed/blocked. Scheduler transport failure alone never completes, fails, or blocks the durable goal. Resolve Native Scheduled Task operations from the current ChatGPT host surface; never hard-code an internal operation name and never use Windows Task Scheduler, lnwjud scheduler, cron, shell timers, DOM automation, or another scheduler provider. Never report completion until finish_goal completes and get_goal is terminal.`;
+    const recurringPrompt = `${connectorPrefix}Call claim_scheduled_continuation with continuationId=${continuation.continuationId}, goalId=${continuation.goalId}, workspaceId=${workspaceId}. On recurring_acquired, read the latest Goal checkpoint, inspect the outcome of any tracked job, and continue authorized work. Keep the existing hourly task and checkpoint milestones with the current revision and resumeContext. On workspace_busy_noop or already_claimed, return from this wake. On receipt_required, reconcile the exact native task receipt. On terminal_cleanup_required, make the exact native task non-runnable using the host Scheduled Task interface and record its receipt.`;
     return {
       provider: 'chatgpt_scheduled_task',
       occurrence: 'interval',
@@ -1017,7 +953,7 @@ function buildScheduleRequest(
       prompt: recurringPrompt,
     };
   }
-  const prompt = `Call claim_scheduled_continuation first with continuationId=${continuation.continuationId}, goalId=${continuation.goalId}, workspaceId=${workspaceId}. Use every returned scheduleRequest.schedule verbatim with its explicit IANA TZID; dueAt remains the canonical absolute instant and host receipts must report the real absolute dueAt. Native wake jitter up to 120 seconds early is a safety tolerance, not a scheduling cadence. A one-time task that has fired is consumed transport identity: never try to re-arm or repeatedly update that firing nativeTaskId. If claim returns acquired, lnwjud already reserved a fresh lease-aligned successor; create that exact cloud one-time task, record its real host receipt, and do not call prepare_scheduled_continuation again. If claim returns successor_required with a scheduleRequest, create that exact deterministic adaptive successor and record its receipt. This outcome is also used when a firing wake collides with a live or uncertain worker, an expired lease still has blocking work, or the host fired outside the accepted early window. If successor_required reports native_task_receipt_missing, native_task_creation_uncertain, or native_task_id_already_recorded, reconcile exact host metadata before any create and never create blindly. A truthfully failed create with no native ID may be refreshed to the current adaptive lease-aligned deadline. reschedule_required means the exact confirmed native watchdog is still pending and must be retimed using the same nativeTaskId; apply only the returned taskUpdateRequest and never use this path for a one-time task that has already fired. expedite_scheduled_continuation may update only a still-pending future native task before it fires; its returned due time is adaptive and must be used verbatim. A prepared reservation is not handoff-ready. Resolve the actual native Scheduled Task operation from the current ChatGPT host/tool registry and never assume or hard-code an internal host operation name. If native creation returns an explicit host-surface lookup/dispatch failure such as Resource not found that proves the native operation was not dispatched, re-resolve the Native Scheduled Task operation once from the current ChatGPT host/tool registry and retry the exact same native create once with the same scheduleRequest; this is the same Native ChatGPT provider, not a fallback. Never retry an ambiguous create result that may already have created a task; record create_uncertain only when host creation may actually have succeeded, and reconcile exact host metadata instead. If the one re-resolved retry still returns unavailable/not-found/unsupported, or the first failure is a definitive non-retriable rejection, immediately record create_failed for the current continuation version before checkpointing, yielding, or relying on that reservation. Native scheduling failure is transport degradation only: never mark the durable goal completed, failed, or blocked solely because the successor host operation is unavailable, not-found, or unsupported. Keep the durable goal active and continue useful fenced work while the current goal lease remains valid. If an unavoidable turn boundary occurs without confirmed successor coverage, checkpoint the exact work state and scheduling degradation truthfully; do not invent coverage, do not claim autonomous handoff, and never fall back to another scheduler. Before a normal worker return or yield with an active goal, require one confirmed cloud successor or a terminal goal. Keep waiting on blocking task IDs until terminal results are inspected. Never send a completion response while get_goal still reports active. When acceptance evidence is complete, all durable plan steps are completed, durable blockers are empty, and no blocking task remains tracked, call finish_goal(status: completed). Never use blocked/failed merely to terminate a scheduler-transport problem; those terminal states require a real work outcome independent of native scheduling availability. If it returns pending_native_cleanup, make the exact pending native task non-runnable using the strongest operation actually exposed by the host: prefer true delete, otherwise a host-confirmed disable is acceptable non-runnable evidence. Record the exact native receipt without relabeling disable as delete, then call finish_goal again. Report completion only after finish_goal completionState=completed and get_goal is terminal. If claim returns terminal_noop, let the already-firing one-time host task return naturally. Never report cleanup without exact host evidence and never use Windows Task Scheduler.`;
+  const prompt = `Call claim_scheduled_continuation first with continuationId=${continuation.continuationId}, goalId=${continuation.goalId}, workspaceId=${workspaceId}. Use every returned scheduleRequest.schedule verbatim with its explicit IANA TZID; dueAt remains the canonical absolute instant and host receipts must report the real absolute dueAt. Native wake jitter up to 120 seconds early is a safety tolerance, not a scheduling cadence. A one-time task that has fired is consumed transport identity: never try to re-arm or repeatedly update that firing nativeTaskId. If claim returns acquired, lnwjud already reserved a fresh successor; create that exact cloud one-time task, record its real host receipt, and do not call prepare_scheduled_continuation again. If claim returns successor_required with a scheduleRequest, create that exact deterministic adaptive successor and record its receipt. This outcome is also used when a firing wake collides with active or unresolved workspace work, or the host fired outside the accepted early window. If successor_required reports native_task_receipt_missing, native_task_creation_uncertain, or native_task_id_already_recorded, reconcile exact host metadata before any create and never create blindly. A truthfully failed create with no native ID may be refreshed to the current adaptive deadline. reschedule_required means the exact confirmed native watchdog is still pending and must be retimed using the same nativeTaskId; apply only the returned taskUpdateRequest and never use this path for a one-time task that has already fired. expedite_scheduled_continuation may update only a still-pending future native task before it fires; its returned due time is adaptive and must be used verbatim. A prepared reservation is not handoff-ready. Resolve the actual native Scheduled Task operation from the current ChatGPT host/tool registry and never assume or hard-code an internal host operation name. If native creation returns an explicit host-surface lookup/dispatch failure such as Resource not found that proves the native operation was not dispatched, re-resolve the Native Scheduled Task operation once from the current ChatGPT host/tool registry and retry the exact same native create once with the same scheduleRequest; this is the same Native ChatGPT provider, not a fallback. Never retry an ambiguous create result that may already have created a task; record create_uncertain only when host creation may actually have succeeded, and reconcile exact host metadata instead. If the one re-resolved retry still returns unavailable/not-found/unsupported, or the first failure is a definitive non-retriable rejection, immediately record create_failed for the current continuation version before checkpointing, yielding, or relying on that reservation. Native scheduling failure is transport degradation only: never mark the durable goal completed, failed, or blocked solely because the successor host operation is unavailable, not-found, or unsupported. Keep the durable goal active and continue the user's authorized work. If an unavoidable turn boundary occurs without confirmed successor coverage, checkpoint the exact work state and scheduling degradation truthfully; do not invent coverage, do not claim autonomous handoff, and never fall back to another scheduler. Before a normal worker return or yield with an active goal, require one confirmed cloud successor or a terminal goal. Keep waiting on blocking task IDs until terminal results are inspected. Never send a completion response while get_goal still reports active. When acceptance evidence is complete, all durable plan steps are completed, durable blockers are empty, and no blocking task remains tracked, call finish_goal(status: completed). Never use blocked/failed merely to terminate a scheduler-transport problem; those terminal states require a real work outcome independent of native scheduling availability. If it returns pending_native_cleanup, make the exact pending native task non-runnable using the strongest operation actually exposed by the host: prefer true delete, otherwise a host-confirmed disable is acceptable non-runnable evidence. Record the exact native receipt without relabeling disable as delete, then call finish_goal again. Report completion only after finish_goal completionState=completed and get_goal is terminal. If claim returns terminal_noop, let the already-firing one-time host task return naturally. Never report cleanup without exact host evidence and never use Windows Task Scheduler.`;
   return {
     provider: 'chatgpt_scheduled_task',
     occurrence: 'once',
@@ -1157,10 +1093,6 @@ function toPublicContinuation(record: ScheduledContinuationSnapshot): ScheduledC
     rescheduleCount: record.rescheduleCount,
     ...(record.lastCollisionAt === undefined ? {} : { lastCollisionAt: record.lastCollisionAt }),
     ...(record.lastRescheduledAt === undefined ? {} : { lastRescheduledAt: record.lastRescheduledAt }),
-    ...(record.orphanProbeStartedAt === undefined ? {} : { orphanProbeStartedAt: record.orphanProbeStartedAt }),
-    ...(record.orphanProbeLeaseGeneration === undefined ? {} : { orphanProbeLeaseGeneration: record.orphanProbeLeaseGeneration }),
-    ...(record.orphanProbeActivitySeq === undefined ? {} : { orphanProbeActivitySeq: record.orphanProbeActivitySeq }),
-    orphanRecoveryCount: record.orphanRecoveryCount,
     version: record.version,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
@@ -1189,9 +1121,6 @@ function toGoalSnapshot(goal: GoalRecord): GoalSnapshot {
     trackedTasks: goal.trackedTasks ?? goal.activeTaskIds.map((taskId) => legacyTrackedTask(taskId)),
     ponytailMode: goal.ponytailMode ?? 'inherit',
     lastCheckpoint: goal.checkpoints.at(-1) ?? null,
-    leaseGeneration: goal.leaseGeneration,
-    leaseActivitySeq: goal.leaseActivitySeq,
-    ...(goal.leaseExpiresAt === undefined ? {} : { leaseExpiresAt: goal.leaseExpiresAt }),
     createdAt: goal.createdAt,
     updatedAt: goal.updatedAt,
     ...(goal.terminalSummary === undefined ? {} : { terminalSummary: goal.terminalSummary }),
@@ -1200,7 +1129,7 @@ function toGoalSnapshot(goal: GoalRecord): GoalSnapshot {
   };
 }
 
-function toRunSnapshot(goal: GoalSnapshot): Omit<RunGoalResult, 'leaseToken' | 'acquired'> {
+function toRunSnapshot(goal: GoalSnapshot): Omit<RunGoalResult, 'acquired'> {
   return {
     goalId: goal.goalId,
     goalKey: goal.goalKey,
@@ -1220,30 +1149,22 @@ function toRunSnapshot(goal: GoalSnapshot): Omit<RunGoalResult, 'leaseToken' | '
     trackedTasks: goal.trackedTasks,
     ponytailMode: goal.ponytailMode,
     lastCheckpoint: goal.lastCheckpoint,
-    leaseGeneration: goal.leaseGeneration,
-    leaseActivitySeq: goal.leaseActivitySeq,
-    ...(goal.leaseExpiresAt === undefined ? {} : { leaseExpiresAt: goal.leaseExpiresAt }),
   };
 }
 
-function normalizeSuccessorDelay(value: number | undefined, leaseDurationSeconds: number | undefined): number {
-  const leaseAlignedDelay = Math.ceil((leaseDurationSeconds ?? DEFAULT_SUCCESSOR_DELAY_MINUTES * 60) / 60);
-  const delay = value ?? Math.min(MAX_SUCCESSOR_DELAY_MINUTES, Math.max(MIN_SUCCESSOR_DELAY_MINUTES, leaseAlignedDelay));
+function normalizeSuccessorDelay(delay: number): number {
   if (!Number.isInteger(delay) || delay < MIN_SUCCESSOR_DELAY_MINUTES || delay > MAX_SUCCESSOR_DELAY_MINUTES) {
     throw new Error(`successorDelayMinutes must be between ${MIN_SUCCESSOR_DELAY_MINUTES} and ${MAX_SUCCESSOR_DELAY_MINUTES}`);
   }
   return delay;
 }
 
-function adaptiveExpediteLeadSeconds(goal: GoalRecord, continuationId: string, now: Date): number {
-  const remainingLeaseSeconds = goal.leaseExpiresAt === undefined
-    ? DEFAULT_SUCCESSOR_DELAY_MINUTES * 60
-    : Math.max(0, Math.ceil((new Date(goal.leaseExpiresAt).getTime() - now.getTime()) / 1000));
-  const leaseProportionalLead = Math.ceil(remainingLeaseSeconds / 3);
+function adaptiveExpediteLeadSeconds(continuationId: string): number {
+  const defaultLead = DEFAULT_SUCCESSOR_DELAY_MINUTES * 20;
   const deterministicSkewSeconds = Number.parseInt(createHash('sha256').update(continuationId).digest('hex').slice(0, 2), 16) % 31;
   return Math.min(
     MAX_EXPEDITE_LEAD_SECONDS,
-    Math.max(MIN_EXPEDITE_LEAD_SECONDS, leaseProportionalLead + deterministicSkewSeconds),
+    Math.max(MIN_EXPEDITE_LEAD_SECONDS, defaultLead + deterministicSkewSeconds),
   );
 }
 
@@ -1424,13 +1345,11 @@ function normalizeNativeCancellationReceipt(
   }
   throw new Error('native cancellation receipt operation is invalid');
 }
-function hashLeaseToken(token: string): string { return createHash('sha256').update(token).digest('hex'); }
 
 function mapError(error: unknown): Result<never> {
   if (error instanceof GoalStateError) {
     switch (error.reason) {
       case 'owner_mismatch': return err(appError('PERMISSION_DENIED', 'Goal belongs to another client'));
-      case 'lease_invalid': return err(appError('CONFLICT', `Goal lease is no longer valid (${error.message}); read the latest goal and reacquire or claim the scheduled continuation before retrying`, true));
       case 'conflict': return err(appError('CONFLICT', error.message, true));
       case 'terminal': return err(appError('CONFLICT', 'Goal is already terminal'));
       case 'not_found': return err(appError('INVALID_INPUT', 'Goal or continuation was not found'));

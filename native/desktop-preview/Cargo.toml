@@ -1,0 +1,34 @@
+[package]
+name = "lnwjud-desktop-preview"
+version = "6.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[[bin]]
+name = "lnwjud-preview-slint"
+path = "src/slint.rs"
+required-features = ["native-ui"]
+
+[[bin]]
+name = "lnwjud-preview-tauri"
+path = "src/tauri.rs"
+required-features = ["web-ui"]
+
+[features]
+native-ui = ["dep:serde", "dep:serde_json", "dep:slint", "dep:slint-build"]
+web-ui = ["dep:tauri", "dep:tauri-build"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+slint = { version = "=1.19.1", default-features = false, features = ["accessibility", "backend-winit", "compat-1-2", "renderer-femtovg", "renderer-software"], optional = true }
+tauri = { version = "=2.13.0", default-features = false, features = ["compression", "wry"], optional = true }
+
+[build-dependencies]
+slint-build = { version = "=1.19.1", optional = true }
+tauri-build = { version = "2.7", optional = true }
+
+[profile.release]
+lto = "thin"
+strip = true

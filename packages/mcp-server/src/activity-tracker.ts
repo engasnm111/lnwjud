@@ -12,7 +12,7 @@ export interface ActivitySinkEvent {
   readonly callId: string;
   readonly toolName: string;
   readonly mutationReceipt?: VerifiedMutationReceipt;
-  /** Bound only after a host-side Goal lease validation. Never copied from tool input. */
+  /** Bound only after validating the owned Goal and Engineering task. Never copied from tool input. */
   readonly goalId?: string;
   readonly phase: 'started' | 'completed';
   readonly resultCode: string;

@@ -37,13 +37,17 @@ docs/                   architecture, development, benchmarks and plans
 .agents/skills/         workspace agent skills
 ```
 
-## Composition roots
+## Native source
+
+`native/desktop` embeds the React renderer in Tauri. `native/runtime` contains the profile host and MCP services. `native/windows-setup` contains the NSIS installer. The native release checks compare the retained behavior against the TypeScript reference. [Windows packaging](../development/PACKAGING_WINDOWS.md)
+
+## TypeScript composition roots
 
 Desktop production composition is concentrated in `apps/desktop/src/main/desktop-services.ts`, especially `createDesktopRuntime`. It constructs repositories, application services, capability providers, external MCP/skill services, durable goals, tunnel/auth services, Doctor/readiness state and the public Desktop runtime facade.
 
 CLI/stdio composition lives in `apps/cli/src/runtime/stdio-mcp-runtime.ts` and constructs the same core services without Electron renderer/main-process concerns.
 
-The MCP tool surface is composed in `packages/mcp-server`, with `ToolRegistry` applying schemas, workspace routing, permissions, mutation policy, activity/telemetry and Ponytail policy before tool execution.
+The MCP tool surface is composed in `packages/mcp-server`, with `ToolRegistry` applying schemas, workspace routing, permissions, mutation policy, and activity telemetry before tool execution.
 
 ## Renderer structure
 

@@ -91,7 +91,7 @@ export function sessionTools(context: McpToolContext, verifier: IncrementalVerif
   return [
     defineTool({
       name: 'session_handoff',
-      description: 'Create recovery state for the selected durable goal or the most recent goal in this workspace, with bounded task and Git state. Pass goalId and verifyTransfer to require an exact source receipt, released goal and workspace writer leases, no live schedule or unknown blocking jobs, and clear native writer admission. The transfer receipt is read-only and grants no writer access. The next executor must acquire its own authorized lease and revalidate evidence.',
+      description: 'Create recovery state for the selected durable goal or the most recent goal in this workspace, with bounded task and Git state. Pass goalId and verifyTransfer to require an exact source receipt, a released workspace writer lease, no live schedule or unknown blocking jobs, and clear native writer admission. The transfer receipt is read-only. Acquire workspace writer permission where required and revalidate evidence before acting.',
       permission: 'READ',
       annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: sessionHandoffSchema,

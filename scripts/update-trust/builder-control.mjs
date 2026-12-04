@@ -28,9 +28,23 @@ export function builderContext(environment, credentialless = false) {
     runId: environment.GITHUB_RUN_ID, runAttempt: environment.GITHUB_RUN_ATTEMPT, ref: environment.GITHUB_REF };
 }
 
+function windowsSystemRoot(environment) {
+  // Windows environment names are case insensitive, but a copied object is not.
+  const roots = Object.entries(environment)
+    .filter(([name]) => name.toUpperCase() === 'SYSTEMROOT')
+    .map(([, value]) => value);
+  if (roots.length === 0 || roots.some(value => typeof value !== 'string' || !path.win32.isAbsolute(value)
+    || value.toLowerCase() !== roots[0].toLowerCase())) refuse();
+  return roots[0];
+}
+
 export function windowsPowerShell51Environment(environment, workspace) {
-  return { ...environment, GITHUB_WORKSPACE: workspace,
-    PSModulePath: path.win32.join(environment.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules') };
+  const root = windowsSystemRoot(environment);
+  // Remove case aliases so CreateProcess cannot select a stale module path.
+  const inherited = Object.fromEntries(Object.entries(environment)
+    .filter(([name]) => !['SYSTEMROOT', 'PSMODULEPATH', 'GITHUB_WORKSPACE'].includes(name.toUpperCase())));
+  return { ...inherited, SystemRoot: root, GITHUB_WORKSPACE: workspace,
+    PSModulePath: path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules') };
 }
 
 export function assertGeneratedChanges(status) {
@@ -145,7 +159,7 @@ async function buildSubjects(environment) {
   await ordinaryDirectory(source);
   if (git(source, ['rev-parse', 'HEAD']) !== context.commit || git(source, ['status', '--porcelain=v1', '--untracked-files=normal']) !== '') refuse();
   const version = JSON.parse(await readFile(path.join(source, 'package.json'), 'utf8')).version;
-  const powershell = path.join(environment.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const powershell = path.join(windowsSystemRoot(environment), 'System32/WindowsPowerShell/v1.0/powershell.exe');
   const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'scripts/verify-release.ps1'],
     { cwd: source, env: windowsPowerShell51Environment(environment, source), windowsHide: true, shell: false, stdio: 'inherit' });
   if (result.status !== 0 || result.error !== undefined || git(source, ['rev-parse', 'HEAD']) !== context.commit) refuse();

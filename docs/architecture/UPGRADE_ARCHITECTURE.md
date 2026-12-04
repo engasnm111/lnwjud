@@ -1,11 +1,8 @@
 # lnwjud upgrade architecture contract
 
-Status: God-Tier local-first implementation checkpoint synchronized for `v5.9.7`.
+Status: TypeScript architecture checkpoint synchronized for `v6.0.0`.
 
-This document is the architectural boundary for the upgrade roadmap. It describes
-the existing runtime before Phase 01 and the invariants every later phase must
-preserve. The upgrade adds speed, context delivery, automation, and observability;
-it does not remove capabilities or turn ranking into authorization.
+This document records the 5.x architecture and its safety invariants. Use it as a compatibility reference. The Rust release tracks the retained behavior separately and requires evidence tied to the native binaries. [Rust architecture](../codebase/ARCHITECTURE.md#rust-application-in-the-current-source) · [Release process](../development/RELEASE_PROCESS.md)
 
 The phase-by-phase implementation checklist is
 [`ROADMAP_PHASE_STATUS.md`](./ROADMAP_PHASE_STATUS.md).
@@ -185,10 +182,10 @@ and surfaces unexpected exits/reconnect state.
 - Trusted Full Bypass skips ordinary lnwjud application prompts/denials,
   including always-confirm tools, host approval, command policy, Active
   Project/allowed roots/protected paths, and explicit absolute outside targets.
-  It does not bypass a live rolling scheduled-Goal ownership fence: workspace
-  mutation and native automation still require the exact current `goalLease`
-  goal/token/generation proof. The authorization travels out-of-band and never
-  rewrites caller `userConfirmed`.
+  Resource-specific process ownership and file operation integrity still apply.
+  Durable Goals record state and completion evidence. Goal updates use the
+  authenticated owner and current revision. Authorization travels out of band
+  and preserves the caller's `userConfirmed` value.
 - `READ` is non-mutating, `WRITE` changes workspace data, `EXECUTE` starts or
   controls processes/commands, and `DANGEROUS` covers destructive, interactive,
   external, or full-access meta operations.

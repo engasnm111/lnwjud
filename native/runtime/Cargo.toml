@@ -1,0 +1,61 @@
+[package]
+name = "lnwjud-runtime"
+version = "6.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Native host, state and MCP transports for lnwjud"
+
+[dependencies]
+aws-lc-rs = "1.19"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+base64 = "0.23"
+cap-std = "4.0.3"
+clap = { version = "4.6", features = ["derive", "env"] }
+directories = "6.0"
+dunce = "1.0"
+flate2 = "1.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+globset = "0.4.22"
+hex = "0.4"
+regex = "1.13"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+rmcp = { version = "3.12.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+roxmltree = "0.21.2"
+rusqlite = { version = "0.43.0", features = ["bundled", "backup", "functions"] }
+schemars = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+sigstore-trust-root = { version = "0.17.0", features = ["tuf"] }
+sigstore-types = "0.17.0"
+sigstore-verify = "0.17.0"
+subtle = "2.6"
+tar = "0.4"
+tempfile = "3.27"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+uuid = { version = "1.23", features = ["v4", "serde"] }
+webbrowser = "1.2.8"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zeroize = "1.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "6.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
+winreg = "0.56"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

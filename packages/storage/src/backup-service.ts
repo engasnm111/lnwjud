@@ -545,7 +545,6 @@ function sanitizeCrossHostDatabase(filename: string, context: CrossHostRestoreCo
     quarantineHostBoundSettings(database, context, quarantinedItems);
     quarantineForeignWorkspaces(database, context, quarantinedItems);
     quarantineScheduledContinuations(database, context, quarantinedItems);
-    quarantineGoalLeases(database, context, quarantinedItems);
     quarantineAutomations(database, context, quarantinedItems);
     quarantineAgentSwarms(database, context, quarantinedItems);
     quarantineOpenMutationFences(database, context);
@@ -621,23 +620,6 @@ function quarantineScheduledContinuations(database: DatabaseSync, context: Cross
   for (const row of rows) if (typeof row.id === 'string') {
     recordQuarantine(database, 'scheduled_continuation', row.id, 'host_bound_native_task_receipt', typeof row.native_task_id === 'string' ? row.native_task_id : null, context);
     quarantinedItems.push(`continuation:${row.id}`);
-  }
-}
-
-function quarantineGoalLeases(database: DatabaseSync, context: CrossHostRestoreContext, quarantinedItems: string[]): void {
-  if (!hasTable(database, 'goals')) return;
-  const columns = tableColumns(database, 'goals');
-  const leaseColumns = ['lease_owner_client_id', 'lease_owner_session_id', 'lease_token_hash', 'lease_duration_seconds', 'lease_heartbeat_at', 'lease_expires_at'].filter((column) => columns.has(column));
-  if (leaseColumns.length === 0) return;
-  const rows = database.prepare(`SELECT id FROM goals WHERE ${leaseColumns.map((column) => `${column} IS NOT NULL`).join(' OR ')}`).all() as unknown as Array<{ id?: unknown }>;
-  if (rows.length === 0) return;
-  const assignments = leaseColumns.map((column) => `${column} = NULL`);
-  if (columns.has('lease_generation')) assignments.push('lease_generation = lease_generation + 1');
-  if (columns.has('lease_activity_seq')) assignments.push('lease_activity_seq = lease_activity_seq + 1');
-  database.prepare(`UPDATE goals SET ${assignments.join(', ')} WHERE ${leaseColumns.map((column) => `${column} IS NOT NULL`).join(' OR ')}`).run();
-  for (const row of rows) if (typeof row.id === 'string') {
-    recordQuarantine(database, 'goal_lease', row.id, 'host_bound_goal_lease', null, context);
-    quarantinedItems.push(`goal-lease:${row.id}`);
   }
 }
 
