@@ -124,15 +124,18 @@ describe('Windows release trust evidence', () => {
   it('permits unsigned community releases while still validating configured Windows signing', async () => {
     const ci = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'ci.yml'), 'utf8')).replaceAll('\r\n', '\n');
     const release = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'release.yml'), 'utf8')).replaceAll('\r\n', '\n');
+    const nativeSetup = await readFile(path.join(repositoryRoot, 'scripts', 'build-native-windows-setup.ps1'), 'utf8');
+    const nativeCollector = await readFile(path.join(repositoryRoot, 'scripts', 'collect-native-release-assets.mjs'), 'utf8');
     const evidenceWriter = await readFile(path.join(desktopRoot, 'scripts', 'write-release-evidence.mjs'), 'utf8');
     const evidenceVerifier = await readFile(path.join(desktopRoot, 'scripts', 'verify-release-evidence.mjs'), 'utf8');
 
-    expect(ci).toContain('CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}');
-    expect(ci).toContain('CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}');
+    // v6 native packaging records Authenticode status instead of requiring a
+    // Windows publisher certificate for community builds.
     expect(ci).not.toContain('Require Windows production signing credentials');
     expect(ci).not.toContain("LNWJUD_REQUIRE_WINDOWS_AUTHENTICODE: '1'");
-    expect(ci).toContain('apps/desktop/dist/installers/SHA256SUMS.txt');
-    expect(ci).toContain('apps/desktop/dist/installers/PROVENANCE.json');
+    expect(nativeSetup).toContain('Get-AuthenticodeSignature');
+    expect(nativeSetup).toContain('authenticode');
+    expect(nativeCollector).toContain("signing.publisherConfigured ? signing[name] === 'Valid' : ['Valid', 'NotSigned']");
     expect(evidenceWriter).toContain('Get-AuthenticodeSignature');
     expect(evidenceWriter).toContain('windowsAuthenticode');
     expect(evidenceVerifier).toContain('LNWJUD_REQUIRE_WINDOWS_AUTHENTICODE');

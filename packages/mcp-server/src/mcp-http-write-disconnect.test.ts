@@ -125,8 +125,13 @@ describe('modern MCP HTTP lost-response write safety', () => {
       await client.close();
       await vi.waitFor(() => { expect(file.lastSignal?.aborted).toBe(true); }, { timeout: 4000 });
       await reconnected.connect(new StreamableHTTPClientTransport(handle.endpoint));
-      expect(await reconnected.callTool({ name: 'write_file_status', arguments: { workspaceId: workspace.id, operationId } }))
-        .toMatchObject({ structuredContent: { state: 'outcome_unverified' } });
+      // The durable outcome record is updated after the client response is
+      // lost. Poll the recorded state so a loaded CI runner cannot observe
+      // the intermediate admitted state.
+      await vi.waitFor(async () => {
+        expect(await reconnected.callTool({ name: 'write_file_status', arguments: { workspaceId: workspace.id, operationId } }))
+          .toMatchObject({ structuredContent: { state: 'outcome_unverified' } });
+      }, { timeout: 8000 });
       expect(await reconnected.callTool({ name: 'write_file', arguments: {
         workspaceId: workspace.id, operationId: '123e4567-e89b-42d3-a456-426614174479',
         path: 'src/concurrent.txt', content: 'independent write', mode: 'create_new',
@@ -212,8 +217,13 @@ describe('modern MCP HTTP lost-response write safety', () => {
       expect(await readFile(path.join(root, 'src', 'late.txt'), 'utf8')).toBe(request.content);
       await client.close();
       await reconnected.connect(new StreamableHTTPClientTransport(handle.endpoint));
-      expect(await reconnected.callTool({ name: 'write_file_status', arguments: { workspaceId: workspace.id, operationId } }))
-        .toMatchObject({ structuredContent: { state: 'outcome_unverified' } });
+      // The durable outcome record is updated after the client response is
+      // lost. Poll the recorded state so a loaded CI runner cannot observe
+      // the intermediate admitted state.
+      await vi.waitFor(async () => {
+        expect(await reconnected.callTool({ name: 'write_file_status', arguments: { workspaceId: workspace.id, operationId } }))
+          .toMatchObject({ structuredContent: { state: 'outcome_unverified' } });
+      }, { timeout: 8000 });
       expect(await reconnected.callTool({ name: 'write_file', arguments: {
         workspaceId: workspace.id, operationId: '123e4567-e89b-42d3-a456-426614174480',
         path: 'src/concurrent.txt', content: 'concurrent committed write', mode: 'create_new',
