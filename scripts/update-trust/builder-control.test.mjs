@@ -81,7 +81,7 @@ test('protected main CI requires the Windows release gates before release verifi
   // v6 retires the Electron update-package builder: the Rust updater verifies
   // NATIVE-PROVENANCE and asset digests instead of consuming an attested
   // Electron update package.
-  assert.doesNotMatch(mainWorkflow, /\n  update-package-attestation:/);
+  assert.equal(mainWorkflow.includes('\n  update-package-attestation:'), false);
   assert.match(verifyJob, /needs: \[windows-release-tests, windows-release-build\]/);
   assert.match(verifyJob, /node-version: '24\.22\.2'/);
   const verificationCommand = verifyJob.match(/run: >-\r?\n\s+node --input-type=module -e '([^'\r\n]+)'/)?.[1];
