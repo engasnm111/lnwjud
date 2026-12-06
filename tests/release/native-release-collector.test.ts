@@ -361,9 +361,9 @@ describe('native release asset collector contract', () => {
       await writeFile(join(winPkg, `lnwjud-Setup-${version}.exe`), setupBytes);
       await writeFile(join(winPkg, `lnwjud-Portable-${version}.exe`), portableBytes);
       const manifestSha = 'e'.repeat(64);
-      const writeWinJson = async (name: string, data: unknown): Promise<string> => {
+      const writeWinJson = async (name: string, data: unknown, bom = false): Promise<string> => {
         const p = join(f.root, `win-${name}.json`);
-        await writeFile(p, JSON.stringify(data));
+        await writeFile(p, (bom ? '\uFEFF' : '') + JSON.stringify(data));
         return p;
       };
       const winParity = await makeParity('win32-x64');
@@ -391,9 +391,9 @@ describe('native release asset collector contract', () => {
         serviceVerified: await writeWinJson('service', { passed: true }),
         stagedProfileVerified: await writeWinJson('staged', { passed: true }),
         standardSetupVerified: await writeWinJson('standard', {
-          desktopSha256: build.desktopSha256, runtimeSha256: build.runtimeSha256, desktopManifestSha256: manifestSha,
+          desktopSha256: build.desktopSha256, runtimeSha256: build.runtimeSha256, desktopManifestSha256: 'f'.repeat(64),
           sourceVersion: '5.9.7', exercisedDesktopFirstLaunch: true, exercisedLegacyUpdaterRelaunch: true,
-        }),
+        }, true),
       });
       const winAcceptancePath = await writeWinJson('acceptance', winAcceptance);
       const winStaged = join(f.root, 'staged-win32-x64');

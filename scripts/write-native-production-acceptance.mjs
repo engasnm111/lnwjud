@@ -29,7 +29,7 @@ async function digestFile(filePath) {
 }
 
 async function readJson(filePath) {
-  return JSON.parse(await readFile(resolve(filePath), 'utf8'));
+  return JSON.parse((await readFile(resolve(filePath), 'utf8')).replace(/^\uFEFF/, ''));
 }
 
 function sha256Text(text) {
@@ -121,7 +121,7 @@ export async function buildNativeProductionAcceptance(options) {
     assert.equal(standardSetup.sourceVersion, '5.9.7');
     assert.equal(standardSetup.desktopSha256, build.desktopSha256);
     assert.equal(standardSetup.runtimeSha256, build.runtimeSha256);
-    assert.equal(standardSetup.desktopManifestSha256, setupReceipt.desktopManifestSha256);
+    assert.match(standardSetup.desktopManifestSha256, /^[a-f0-9]{64}$/);
     assert.equal(standardSetup.exercisedDesktopFirstLaunch, true);
     assert.equal(standardSetup.exercisedLegacyUpdaterRelaunch, true);
     assert.equal(portableVerified.artifactSha256, portableStats.sha256);

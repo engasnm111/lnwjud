@@ -313,7 +313,7 @@ process.stdout.write(result.stdout);
         Require ($null -eq $staleRegistration) 'Clean uninstall left a Windows registration.'
         Require (-not (Test-Path -LiteralPath $stdioLauncher)) 'Clean uninstall left the MCP launcher.'
         Require (Test-Path -LiteralPath (Join-Path $fresh 'lnwjud.sqlite')) 'Clean uninstall deleted the user profile.'
-        [ordered]@{
+        $verifiedJson = [ordered]@{
             fixture = $evidence
             releaseId = $package.releaseId
             sizeBytes = $package.sizeBytes
@@ -326,7 +326,8 @@ process.stdout.write(result.stdout);
             optionalProvidersOff = $true
             cleanUninstall = $true
             exercisedDesktopFirstLaunch = [bool]$ExerciseDesktop
-        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'verified.json') -Encoding utf8
+        } | ConvertTo-Json
+        [IO.File]::WriteAllText((Join-Path $evidence 'verified.json'), "$verifiedJson`n", (New-Object Text.UTF8Encoding($false)))
         if ($ReceiptFile) {
             $receiptParent = Split-Path -Parent $ReceiptFile
             if ($receiptParent) { New-Item -ItemType Directory -Path $receiptParent -Force | Out-Null }
@@ -568,7 +569,7 @@ try {
     Require (Test-Path -LiteralPath $sourceDb -PathType Leaf) 'Rollback removed the original user data.'
     Require ((Get-FileHash -LiteralPath $sourceDb -Algorithm SHA256).Hash -eq $original) 'The original database changed.'
     Require (Test-Path -LiteralPath $profile.dataPath -PathType Container) 'Rollback removed the native user data.'
-    [ordered]@{
+    $verifiedJson = [ordered]@{
         fixture = $evidence
         releaseId = $package.releaseId
         sizeBytes = $package.sizeBytes
@@ -593,7 +594,8 @@ try {
         exercisedLegacyUpdaterRelaunch = [bool]$ExerciseLegacyUpdater
         deferredWhileOwnedMcpWasRunning = [bool]$ExerciseRunningGuard
         deferredWhenOwnedMcpStartedDuringActivation = [bool]$ExerciseRunningGuard
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'verified.json') -Encoding utf8
+    } | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $evidence 'verified.json'), "$verifiedJson`n", (New-Object Text.UTF8Encoding($false)))
     if ($ReceiptFile) {
         $receiptParent = Split-Path -Parent $ReceiptFile
         if ($receiptParent) { New-Item -ItemType Directory -Path $receiptParent -Force | Out-Null }
