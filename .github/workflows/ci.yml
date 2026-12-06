@@ -757,7 +757,6 @@ jobs:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       LNWJUD_DESKTOP_RELEASE_READY: '1'
       LNWJUD_RUST_TARGET: ${{ matrix.rust_target }}
-      LNWJUD_PROD_ROOT: ${{ runner.temp }}/lnwjud-prod
 
     steps:
       - name: Checkout Code
@@ -765,6 +764,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Initialize native production root
+        shell: pwsh
+        run: |
+          $prodRoot = Join-Path $env:RUNNER_TEMP 'lnwjud-prod'
+          New-Item -ItemType Directory -Path $prodRoot -Force | Out-Null
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "LNWJUD_PROD_ROOT=$prodRoot"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v7
