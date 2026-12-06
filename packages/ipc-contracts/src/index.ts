@@ -2,7 +2,7 @@ import type { WorkflowPrepareRequest, WorkflowTemplate, WorkflowDraft, CallHisto
 export type * from './workflow-contracts.js';
 
 export const APP_NAME = 'lnwjud';
-export const APP_VERSION = '6.0.1';
+export const APP_VERSION = '6.0.2';
 
 export interface WorkflowChoicesRequest {
   readonly workspaceId: string;
@@ -99,6 +99,9 @@ export const ipcChannels = {
   factoryReset: 'lnwjud:factory-reset',
   checkForUpdates: 'lnwjud:check-for-updates',
   installUpdate: 'lnwjud:install-update',
+  getPortableMigrationStatus: 'lnwjud:get-portable-migration-status',
+  dismissPortableMigrationPrompt: 'lnwjud:dismiss-portable-migration-prompt',
+  importExistingProfileIntoPortable: 'lnwjud:import-existing-profile-into-portable',
   getGitDiff: 'lnwjud:get-git-diff',
 } as const;
 
@@ -1182,6 +1185,36 @@ export interface ResolveMutationApprovalPromptRequest {
   readonly approved: boolean;
 }
 
+export interface PortableMigrationCandidate {
+  readonly dataPath: string;
+  readonly flavor: 'legacy-5x' | 'native-setup';
+  readonly recognized: boolean;
+  readonly latestMigration: string | null;
+  readonly workspaceCount: number;
+  readonly settingsCount: number;
+  readonly modifiedAtMs: number | null;
+}
+
+export interface PortableMigrationStatus {
+  readonly isPortable: boolean;
+  readonly promptDismissed: boolean;
+  readonly alreadyImported: boolean;
+  readonly currentWorkspaceCount: number;
+  readonly currentSettingsCount: number;
+  readonly candidates: readonly PortableMigrationCandidate[];
+}
+
+export interface ImportExistingProfileIntoPortableRequest {
+  readonly sourcePath: string;
+}
+
+export interface PortableProfileImportResult {
+  readonly imported: boolean;
+  readonly sourcePath: string;
+  readonly workspaceCount: number;
+  readonly settingsCount: number;
+}
+
 export interface IpcRequestMap {
   readonly [ipcChannels.listWorkspaces]: undefined;
   readonly [ipcChannels.addWorkspace]: AddWorkspaceRequest;
@@ -1266,6 +1299,9 @@ export interface IpcRequestMap {
   readonly [ipcChannels.factoryReset]: undefined;
   readonly [ipcChannels.checkForUpdates]: undefined;
   readonly [ipcChannels.installUpdate]: undefined;
+  readonly [ipcChannels.getPortableMigrationStatus]: undefined;
+  readonly [ipcChannels.dismissPortableMigrationPrompt]: undefined;
+  readonly [ipcChannels.importExistingProfileIntoPortable]: ImportExistingProfileIntoPortableRequest;
   readonly [ipcChannels.getGitDiff]: GetGitDiffRequest;
 }
 
@@ -1355,6 +1391,9 @@ export interface IpcResponseMap {
   readonly [ipcChannels.factoryReset]: { readonly accepted: boolean };
   readonly [ipcChannels.checkForUpdates]: UpdateStatus;
   readonly [ipcChannels.installUpdate]: { readonly accepted: boolean; readonly status: UpdateStatus };
+  readonly [ipcChannels.getPortableMigrationStatus]: PortableMigrationStatus;
+  readonly [ipcChannels.dismissPortableMigrationPrompt]: { readonly dismissed: boolean };
+  readonly [ipcChannels.importExistingProfileIntoPortable]: PortableProfileImportResult;
   readonly [ipcChannels.getGitDiff]: GetGitDiffResponse;
 }
 
@@ -1441,6 +1480,9 @@ export interface LnwjudApi {
   factoryReset(): Promise<IpcResponseMap[typeof ipcChannels.factoryReset]>;
   checkForUpdates(): Promise<IpcResponseMap[typeof ipcChannels.checkForUpdates]>;
   installUpdate(): Promise<IpcResponseMap[typeof ipcChannels.installUpdate]>;
+  getPortableMigrationStatus(): Promise<IpcResponseMap[typeof ipcChannels.getPortableMigrationStatus]>;
+  dismissPortableMigrationPrompt(): Promise<IpcResponseMap[typeof ipcChannels.dismissPortableMigrationPrompt]>;
+  importExistingProfileIntoPortable(request: ImportExistingProfileIntoPortableRequest): Promise<IpcResponseMap[typeof ipcChannels.importExistingProfileIntoPortable]>;
   getGitDiff(request: GetGitDiffRequest): Promise<IpcResponseMap[typeof ipcChannels.getGitDiff]>;
   onLogEvent(callback: (line: LogLine) => void): () => void;
   onUpdateStatus(callback: (status: UpdateStatus) => void): () => void;

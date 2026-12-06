@@ -36,6 +36,7 @@ const APP_ORIGIN: (&str, &str) = ("http", "tauri.localhost");
 const APP_ORIGIN: (&str, &str) = ("tauri", "localhost");
 
 struct Desktop {
+    profile: cli::Profile,
     runtime: RuntimeSession,
     tray: Option<SystemTray>,
     tray_english: AtomicBool,
@@ -44,6 +45,7 @@ struct Desktop {
     ready: OnceCell<()>,
     checking_updates: Semaphore,
     installing_update: AtomicBool,
+    importing_profile: Mutex<()>,
     automatic_update_supported: bool,
     #[cfg(windows)]
     portable_update_executable: Option<PathBuf>,
@@ -91,6 +93,37 @@ impl Desktop {
     }
 }
 
+#[allow(unused_variables)]
+fn current_release_flavor(desktop: &Desktop) -> app_updates::ReleaseFlavor {
+    #[cfg(windows)]
+    {
+        if desktop.portable_update_executable.is_some() {
+            app_updates::ReleaseFlavor::WindowsPortable
+        } else {
+            app_updates::ReleaseFlavor::WindowsSetup
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if cfg!(target_arch = "aarch64") {
+            app_updates::ReleaseFlavor::MacOsArm64
+        } else {
+            app_updates::ReleaseFlavor::MacOsX64
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let appimage =
+            app_updates::appimage::supported() || std::env::var_os("APPIMAGE").is_some();
+        match (appimage, cfg!(target_arch = "aarch64")) {
+            (true, true) => app_updates::ReleaseFlavor::LinuxAppImageArm64,
+            (true, false) => app_updates::ReleaseFlavor::LinuxAppImageX64,
+            (false, true) => app_updates::ReleaseFlavor::LinuxDebArm64,
+            (false, false) => app_updates::ReleaseFlavor::LinuxDebX64,
+        }
+    }
+}
+
 enum ShellCommand {
     Minimize,
     ToggleMaximize,
@@ -110,6 +143,9 @@ enum ShellCommand {
     FactoryReset,
     ExportWorkLog(Value),
     CaptureIncident,
+    GetPortableMigrationStatus,
+    DismissPortableMigrationPrompt,
+    ImportExistingProfileIntoPortable(PathBuf),
 }
 
 impl ShellCommand {
@@ -137,6 +173,19 @@ impl ShellCommand {
             "chooseWorkflowDataFile" => Self::ChooseFile(FilePicker::WorkflowData),
             "openLogViewer" => Self::OpenLogViewer,
             "factoryReset" => Self::FactoryReset,
+            "getPortableMigrationStatus" => Self::GetPortableMigrationStatus,
+            "dismissPortableMigrationPrompt" => Self::DismissPortableMigrationPrompt,
+            "importExistingProfileIntoPortable" if request.len() == 2 => {
+                let source = request
+                    .get("sourcePath")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 4096)
+                    .ok_or_else(invalid)?;
+                return Ok(Some(Self::ImportExistingProfileIntoPortable(PathBuf::from(
+                    source,
+                ))));
+            }
+            "importExistingProfileIntoPortable" => return Err(invalid()),
             "exportWorkLog" => {
                 if request.len() != 3
                     || !request
@@ -270,7 +319,8 @@ impl ShellCommand {
                 let _check = desktop.checking_updates.try_acquire().map_err(|_| {
                     IpcError::new("CONFLICT", "A release check is already in progress")
                 })?;
-                return Ok(app_updates::latest()
+                let flavor = current_release_flavor(&desktop);
+                return Ok(app_updates::latest_for(flavor)
                     .await?
                     .map_or(Value::Null, Value::String));
             }
@@ -426,6 +476,88 @@ impl ShellCommand {
                     .try_acquire()
                     .map_err(|_| IpcError::new("CONFLICT", "A desktop dialog is already open"))?;
                 return shell::capture_incident(window, &desktop.runtime).await;
+            }
+            Self::GetPortableMigrationStatus => {
+                #[cfg(windows)]
+                if let Some(root) = desktop.profile.portable_root.clone() {
+                    let status = async_runtime::spawn_blocking(move || {
+                        lnwjud_runtime::desktop_profile::portable_migration_status(&root)
+                    })
+                    .await
+                    .map_err(|_| {
+                        IpcError::new("INTERNAL_ERROR", "Could not inspect portable profile status")
+                    })??;
+                    return serde_json::to_value(status).map_err(|_| {
+                        IpcError::new("INTERNAL_ERROR", "Could not encode portable profile status")
+                    });
+                }
+                return serde_json::to_value(
+                    lnwjud_runtime::desktop_profile::PortableMigrationStatus::non_portable(),
+                )
+                .map_err(|_| {
+                    IpcError::new("INTERNAL_ERROR", "Could not encode portable profile status")
+                });
+            }
+            Self::DismissPortableMigrationPrompt => {
+                #[cfg(windows)]
+                if let Some(root) = desktop.profile.portable_root.clone() {
+                    let dismissed = async_runtime::spawn_blocking(move || {
+                        lnwjud_runtime::desktop_profile::dismiss_portable_migration_prompt(&root)
+                    })
+                    .await
+                    .map_err(|_| {
+                        IpcError::new("INTERNAL_ERROR", "Could not update portable migration state")
+                    })??;
+                    return Ok(serde_json::json!({ "dismissed": dismissed }));
+                }
+                return Ok(serde_json::json!({ "dismissed": false }));
+            }
+            Self::ImportExistingProfileIntoPortable(source_path) => {
+                #[cfg(windows)]
+                {
+                    let Some(root) = desktop.profile.portable_root.clone() else {
+                        return Err(IpcError::new(
+                            "INVALID_INPUT",
+                            "Portable profile import is only available in Windows Portable mode",
+                        ));
+                    };
+                    if desktop.installing_update.load(Ordering::Acquire) {
+                        return Err(IpcError::new(
+                            "CONFLICT",
+                            "Cannot import a profile while an update is being installed",
+                        ));
+                    }
+                    let _import = desktop.importing_profile.try_lock().map_err(|_| {
+                        IpcError::new("CONFLICT", "A portable profile import is already in progress")
+                    })?;
+                    let staged = async_runtime::spawn_blocking(move || {
+                        lnwjud_runtime::desktop_profile::stage_portable_profile_import(
+                            &root,
+                            &source_path,
+                            None,
+                        )
+                    })
+                    .await
+                    .map_err(|_| {
+                        IpcError::new("INTERNAL_ERROR", "Could not stage portable profile import")
+                    })??;
+                    let result = desktop
+                        .runtime
+                        .rebind_after_profile_change(move || staged.commit())
+                        .await?;
+                    desktop.refresh_tray_locale();
+                    return serde_json::to_value(result).map_err(|_| {
+                        IpcError::new("INTERNAL_ERROR", "Could not encode portable import result")
+                    });
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = source_path;
+                    return Err(IpcError::new(
+                        "INVALID_INPUT",
+                        "Portable profile import is only available in Windows Portable mode",
+                    ));
+                }
             }
         }
         Ok(Value::Null)
@@ -725,6 +857,25 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         .build()?;
     async_runtime::set(executor.handle().clone());
 
+    if args.ready_file.is_none()
+        && args.profile.can_prompt_legacy_choice()
+        && let Ok(root) = lnwjud_runtime::desktop_profile::default_root()
+    {
+        if let lnwjud_runtime::desktop_profile::StartupProfileResolution::MultipleLegacy(
+            candidates,
+        ) = lnwjud_runtime::desktop_profile::resolve_or_list_legacy_profiles(&root, None, None)?
+        {
+            match choose_legacy_profile_interactively(&candidates)? {
+                Some(chosen) => {
+                    lnwjud_runtime::desktop_profile::initialize(&root, Some(&chosen), None)?;
+                }
+                None => {
+                    lnwjud_runtime::desktop_profile::initialize_fresh(&root)?;
+                }
+            }
+        }
+    }
+
     let app = tauri::Builder::default()
         .setup(move |app| {
             let start_minimized =
@@ -738,6 +889,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             };
             let hide_on_start = start_minimized && tray.is_some();
             app.manage(Desktop {
+                profile: args.profile.clone(),
                 runtime: RuntimeSession::start(args.profile),
                 tray,
                 tray_english: AtomicBool::new(false),
@@ -746,6 +898,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 ready: OnceCell::new(),
                 checking_updates: Semaphore::new(1),
                 installing_update: AtomicBool::new(false),
+                importing_profile: Mutex::new(()),
                 automatic_update_supported,
                 #[cfg(windows)]
                 portable_update_executable,
@@ -862,11 +1015,107 @@ fn main() -> ExitCode {
             if let Some(ready) = ready {
                 let _ =
                     cli::write_new(&ready.with_extension("error"), error.to_string().as_bytes());
+            } else {
+                #[cfg(windows)]
+                rfd::MessageDialog::new()
+                    .set_title("lnwjud")
+                    .set_description(error.to_string())
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
             }
             eprintln!("lnwjud: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn choose_legacy_profile_interactively(
+    candidates: &[lnwjud_runtime::profiles::LegacyProfileSummary],
+) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let summary = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            format!(
+                "{}. {} ({} workspaces, {} settings)",
+                index + 1,
+                item.data_path.display(),
+                item.workspace_count,
+                item.settings_count
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if candidates.len() == 2 {
+        let first_btn = format!("Use #1 ({} ws)", candidates[0].workspace_count);
+        let second_btn = format!("Use #2 ({} ws)", candidates[1].workspace_count);
+        let fresh_btn = "Start Fresh".to_owned();
+        let result = MessageDialog::new()
+            .set_title("lnwjud — Choose profile to migrate")
+            .set_description(format!(
+                "Multiple existing lnwjud profiles were found. Choose which profile to import, or start a fresh empty profile:\n\n{summary}"
+            ))
+            .set_level(MessageLevel::Info)
+            .set_buttons(MessageButtons::YesNoCancelCustom(
+                first_btn.clone(),
+                second_btn.clone(),
+                fresh_btn.clone(),
+            ))
+            .show();
+        return match result {
+            MessageDialogResult::Custom(choice) if choice == first_btn => {
+                Ok(Some(candidates[0].data_path.clone()))
+            }
+            MessageDialogResult::Custom(choice) if choice == second_btn => {
+                Ok(Some(candidates[1].data_path.clone()))
+            }
+            MessageDialogResult::Yes => Ok(Some(candidates[0].data_path.clone())),
+            MessageDialogResult::No => Ok(Some(candidates[1].data_path.clone())),
+            MessageDialogResult::Custom(choice) if choice == fresh_btn => Ok(None),
+            _ => Err("Profile selection was cancelled. No existing data was changed.".into()),
+        };
+    }
+
+    for (index, candidate) in candidates.iter().enumerate() {
+        let import_btn = format!("Import #{}", index + 1);
+        let next_btn = if index + 1 < candidates.len() {
+            "Next option".to_owned()
+        } else {
+            "Cancel".to_owned()
+        };
+        let fresh_btn = "Start Fresh".to_owned();
+        let result = MessageDialog::new()
+            .set_title("lnwjud — Choose profile to migrate")
+            .set_description(format!(
+                "Multiple existing lnwjud profiles were found:\n\n{summary}\n\nCandidate #{}:\n{}",
+                index + 1,
+                candidate.data_path.display()
+            ))
+            .set_level(MessageLevel::Info)
+            .set_buttons(MessageButtons::YesNoCancelCustom(
+                import_btn.clone(),
+                next_btn.clone(),
+                fresh_btn.clone(),
+            ))
+            .show();
+        match result {
+            MessageDialogResult::Custom(choice) if choice == import_btn => {
+                return Ok(Some(candidate.data_path.clone()));
+            }
+            MessageDialogResult::Yes => return Ok(Some(candidate.data_path.clone())),
+            MessageDialogResult::Custom(choice) if choice == fresh_btn => return Ok(None),
+            MessageDialogResult::Custom(choice)
+                if choice == next_btn && index + 1 < candidates.len() =>
+            {
+                continue;
+            }
+            MessageDialogResult::No if index + 1 < candidates.len() => continue,
+            _ => return Err("Profile selection was cancelled. No existing data was changed.".into()),
+        }
+    }
+    Err("No legacy profile was selected.".into())
 }
 
 #[cfg(test)]
@@ -1075,6 +1324,32 @@ mod tests {
                 ShellCommand::from_request("scheduleRestoreBackup", invalid.as_object().unwrap())
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn portable_migration_commands_are_main_window_only_and_validated() {
+        for command in [
+            "getPortableMigrationStatus",
+            "dismissPortableMigrationPrompt",
+            "importExistingProfileIntoPortable",
+        ] {
+            assert!(renderer_may_request(MAIN_WINDOW, command));
+            assert!(!renderer_may_request(LOG_WINDOW, command));
+        }
+        let import_ok = json!({"command":"importExistingProfileIntoPortable","sourcePath":"C:/Users/Test/AppData/Roaming/lnwjud"});
+        assert!(matches!(
+            ShellCommand::from_request("importExistingProfileIntoPortable", import_ok.as_object().unwrap()),
+            Ok(Some(ShellCommand::ImportExistingProfileIntoPortable(_)))
+        ));
+        for invalid in [
+            json!({"command":"importExistingProfileIntoPortable"}),
+            json!({"command":"importExistingProfileIntoPortable","sourcePath":""}),
+            json!({"command":"importExistingProfileIntoPortable","sourcePath":"C:/a","extra":true}),
+            json!({"command":"getPortableMigrationStatus","extra":true}),
+        ] {
+            let name = invalid["command"].as_str().unwrap();
+            assert!(ShellCommand::from_request(name, invalid.as_object().unwrap()).is_err());
         }
     }
 }

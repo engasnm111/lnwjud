@@ -152,6 +152,28 @@ impl Profile {
         }
         self.data_root.as_deref().or(self.data_path.as_deref())
     }
+
+    pub fn can_prompt_legacy_choice(&self) -> bool {
+        let non_default_target = {
+            #[cfg(windows)]
+            {
+                if self.portable_root.is_some() {
+                    return false;
+                }
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                if self.staged_app_profile.is_some() {
+                    return false;
+                }
+            }
+            false
+        };
+        !non_default_target
+            && self.data_path.is_none()
+            && self.data_root.is_none()
+            && self.legacy_profile.is_none()
+    }
 }
 
 #[derive(Serialize)]

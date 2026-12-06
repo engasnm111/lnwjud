@@ -429,9 +429,8 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       if (installPending !== null) return (await installPending).status;
       const previous = updateStatus;
       const status = previous?.phase === 'available' ? previous : await checkAppRelease(await snapshot());
-      if (status.phase === 'available' && status.availableVersion !== null) {
-        if (status.canInstall && status.mode === 'platform') return (await installNativeUpdate()).status;
-        if (previous?.phase === 'available') await request('openAppRelease', { version: status.availableVersion });
+      if (status.phase === 'available' && status.availableVersion !== null && previous?.phase === 'available' && !status.canInstall) {
+        await request('openAppRelease', { version: status.availableVersion });
       }
       return status;
     },
@@ -505,6 +504,9 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     resetRemoteMcpOAuth: () => request('resetRemoteMcpOAuth'),
     factoryReset: () => request('factoryReset'),
     installUpdate: installNativeUpdate,
+    getPortableMigrationStatus: () => request('getPortableMigrationStatus'),
+    dismissPortableMigrationPrompt: () => request('dismissPortableMigrationPrompt'),
+    importExistingProfileIntoPortable: (fields) => request('importExistingProfileIntoPortable', { ...fields }),
     getMutationApprovalPrompt: () => request('getMutationApprovalPrompt'),
     resolveMutationApprovalPrompt: ({ approved }) => request('resolveMutationApprovalPrompt', { approved }),
     launchManagedBrowser: () => request('launchManagedBrowser'),

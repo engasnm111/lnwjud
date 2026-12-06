@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result, RuntimeError,
     profiles::{
-        default_legacy_tunnel_dir, discover_legacy_profiles, is_regular, stage_legacy_profile,
+        LegacyProfileSummary, default_legacy_tunnel_dir, discover_legacy_profile_summaries,
+        discover_legacy_profiles, is_regular, stage_legacy_profile,
     },
     store::{DATABASE_NAME, Store},
 };
@@ -19,7 +20,10 @@ use crate::{
 #[cfg(any(windows, target_os = "linux", test))]
 mod update;
 #[cfg(windows)]
-pub use update::initialize_windows_portable;
+pub use update::{
+    StagedPortableImport, dismiss_portable_migration_prompt, initialize_windows_portable,
+    portable_migration_status, stage_portable_profile_import,
+};
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use update::pending_app_update_profile;
 #[cfg(any(windows, target_os = "linux"))]
@@ -35,6 +39,45 @@ pub struct ActiveProfile {
     pub data_path: PathBuf,
     pub source: Option<PathBuf>,
     pub upgrade_receipt: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableMigrationStatus {
+    pub is_portable: bool,
+    pub prompt_dismissed: bool,
+    pub already_imported: bool,
+    pub current_workspace_count: usize,
+    pub current_settings_count: usize,
+    pub candidates: Vec<LegacyProfileSummary>,
+}
+
+impl PortableMigrationStatus {
+    pub fn non_portable() -> Self {
+        Self {
+            is_portable: false,
+            prompt_dismissed: true,
+            already_imported: false,
+            current_workspace_count: 0,
+            current_settings_count: 0,
+            candidates: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableProfileImportResult {
+    pub imported: bool,
+    pub source_path: PathBuf,
+    pub workspace_count: usize,
+    pub settings_count: usize,
+}
+
+#[derive(Debug)]
+pub enum StartupProfileResolution {
+    Ready(ActiveProfile),
+    MultipleLegacy(Vec<LegacyProfileSummary>),
 }
 
 pub fn default_root() -> Result<PathBuf> {
@@ -94,6 +137,24 @@ pub fn initialize(
     legacy_tunnel: Option<&Path>,
 ) -> Result<ActiveProfile> {
     initialize_profile(root, legacy_profile, legacy_tunnel, true)
+}
+
+pub fn initialize_fresh(root: &Path) -> Result<ActiveProfile> {
+    initialize_profile(root, None, None, false)
+}
+
+pub fn resolve_or_list_legacy_profiles(
+    root: &Path,
+    legacy_profile: Option<&Path>,
+    legacy_tunnel: Option<&Path>,
+) -> Result<StartupProfileResolution> {
+    match initialize(root, legacy_profile, legacy_tunnel) {
+        Ok(active) => Ok(StartupProfileResolution::Ready(active)),
+        Err(RuntimeError::MultipleLegacyProfiles(candidates)) => {
+            Ok(StartupProfileResolution::MultipleLegacy(candidates))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn initialize_isolated(
@@ -211,30 +272,45 @@ fn choose_source(root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>
         .map(Path::to_path_buf)
         .into_iter()
         .collect::<Vec<_>>();
-    let candidates = discover_legacy_profiles(&inspected)?;
-    let mut profiles = candidates
-        .into_iter()
-        .filter(|profile| !profile.data_path.starts_with(root));
-    let first = profiles.next();
-    if profiles.next().is_some() {
-        return Err(RuntimeError::Conflict(
-            "More than one legacy profile was found. Choose the profile to import.".to_owned(),
-        ));
-    }
-    match first {
-        Some(profile) if profile.recognized => Ok(Some(profile.data_path)),
-        Some(_) => Err(RuntimeError::Conflict(
-            "The legacy profile format could not be confirmed. Its source is still available."
-                .to_owned(),
-        )),
-        None if explicit.is_some() => Err(RuntimeError::NotFound(
-            "The selected legacy profile was not found".to_owned(),
-        )),
-        None => Ok(None),
-    }
+    choose_source_from(root, explicit.is_some(), &inspected)
 }
 
-fn read_active(root: &Path) -> Result<Option<ActiveProfile>> {
+fn choose_source_from(
+    root: &Path,
+    explicit: bool,
+    search_paths: &[PathBuf],
+) -> Result<Option<PathBuf>> {
+    let candidates = discover_legacy_profile_summaries(search_paths)?;
+    let profiles = candidates
+        .into_iter()
+        .filter(|profile| !profile.data_path.starts_with(root))
+        .collect::<Vec<_>>();
+    let recognized = profiles
+        .iter()
+        .filter(|profile| profile.recognized)
+        .cloned()
+        .collect::<Vec<_>>();
+    if recognized.len() > 1 {
+        return Err(RuntimeError::MultipleLegacyProfiles(recognized));
+    }
+    if let Some(selected) = recognized.into_iter().next() {
+        return Ok(Some(selected.data_path));
+    }
+    if !profiles.is_empty() {
+        return Err(RuntimeError::Conflict(
+            "The legacy profile format could not be confirmed. Its source is still available."
+                .to_owned(),
+        ));
+    }
+    if explicit {
+        return Err(RuntimeError::NotFound(
+            "The selected legacy profile was not found".to_owned(),
+        ));
+    }
+    Ok(None)
+}
+
+pub(crate) fn read_active(root: &Path) -> Result<Option<ActiveProfile>> {
     let pointer = root.join(POINTER);
     let metadata = match fs::symlink_metadata(&pointer) {
         Ok(metadata) => metadata,
@@ -287,4 +363,62 @@ fn validate_active(root: &Path, active: &ActiveProfile) -> Result<()> {
 
 fn invalid_pointer() -> RuntimeError {
     RuntimeError::Conflict("The active native profile record could not be verified".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn write_legacy_db(dir: &Path, setting_val: &str) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let db = Connection::open(dir.join(DATABASE_NAME))?;
+        db.execute_batch(include_str!(
+            "../../../packages/storage/src/migrations/001_initial.sql"
+        ))?;
+        db.execute_batch(
+            "CREATE TABLE schema_migrations (id TEXT PRIMARY KEY NOT NULL);
+             INSERT INTO schema_migrations VALUES ('001_initial');",
+        )?;
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES ('ui_locale', ?1)",
+            [setting_val],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_legacy_profiles_return_candidates_for_explicit_selection_or_fresh_start()
+    -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let base = dunce::canonicalize(sandbox.path())?;
+        let first = base.join("config-lnwjud");
+        let second = base.join("share-lnwjud");
+        let native_root = base.join("native");
+        write_legacy_db(&first, "th")?;
+        write_legacy_db(&second, "en")?;
+
+        let err = choose_source_from(&native_root, false, &[first.clone(), second.clone()])
+            .expect_err("expected ambiguity error");
+        let RuntimeError::MultipleLegacyProfiles(candidates) = err else {
+            panic!("expected MultipleLegacyProfiles error, got {err:?}");
+        };
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().all(|c| c.recognized && c.settings_count == 1));
+
+        let chosen = initialize_isolated(&native_root, Some(&second), None)?;
+        assert_eq!(chosen.source, Some(second));
+        assert_eq!(
+            Store::open(&chosen.data_path)?
+                .setting("ui_locale")?
+                .as_deref(),
+            Some("en")
+        );
+
+        let fresh_root = base.join("native-fresh");
+        let fresh = initialize_fresh(&fresh_root)?;
+        assert_eq!(fresh.source, None);
+        assert_eq!(Store::open(&fresh.data_path)?.list_workspaces()?.len(), 0);
+        Ok(())
+    }
 }

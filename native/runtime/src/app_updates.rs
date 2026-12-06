@@ -28,7 +28,6 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
-    #[cfg(any(windows, target_os = "linux"))]
     #[serde(default)]
     assets: Vec<Asset>,
 }
@@ -76,12 +75,13 @@ async fn fetch_release(url: &str) -> Result<Release> {
     serde_json::from_slice(&bytes).map_err(|_| RuntimeError::Unavailable)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 #[derive(Deserialize)]
 struct Asset {
     name: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     browser_download_url: String,
     size: u64,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     digest: Option<String>,
 }
 
@@ -223,9 +223,41 @@ fn invalid_asset(message: &str) -> RuntimeError {
     RuntimeError::Denied(message.to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseFlavor {
+    WindowsSetup,
+    WindowsPortable,
+    MacOsArm64,
+    MacOsX64,
+    LinuxAppImageX64,
+    LinuxAppImageArm64,
+    LinuxDebX64,
+    LinuxDebArm64,
+}
+
+impl ReleaseFlavor {
+    pub fn expected_asset_name(&self, version: &str) -> String {
+        match self {
+            Self::WindowsSetup => format!("lnwjud-Setup-{version}.exe"),
+            Self::WindowsPortable => format!("lnwjud-Portable-{version}.exe"),
+            Self::MacOsArm64 => format!("lnwjud-{version}-arm64.dmg"),
+            Self::MacOsX64 => format!("lnwjud-{version}-x64.dmg"),
+            Self::LinuxAppImageX64 => format!("lnwjud-{version}-x64.AppImage"),
+            Self::LinuxAppImageArm64 => format!("lnwjud-{version}-arm64.AppImage"),
+            Self::LinuxDebX64 => format!("lnwjud-{version}-x64.deb"),
+            Self::LinuxDebArm64 => format!("lnwjud-{version}-arm64.deb"),
+        }
+    }
+}
+
 pub async fn latest() -> Result<Option<String>> {
     let release = fetch_latest().await?;
     Ok(newer_release(&release, env!("CARGO_PKG_VERSION")).map(str::to_owned))
+}
+
+pub async fn latest_for(flavor: ReleaseFlavor) -> Result<Option<String>> {
+    let release = fetch_latest().await?;
+    Ok(newer_release_for(&release, env!("CARGO_PKG_VERSION"), flavor).map(str::to_owned))
 }
 
 fn version_tuple(version: &str) -> Option<(u64, u64, u64)> {
@@ -250,6 +282,20 @@ fn newer_release<'a>(release: &'a Release, current: &str) -> Option<&'a str> {
     }
     let candidate = release.tag_name.strip_prefix('v')?;
     (version_tuple(candidate)? > version_tuple(current)?).then_some(candidate)
+}
+
+fn newer_release_for<'a>(
+    release: &'a Release,
+    current: &str,
+    flavor: ReleaseFlavor,
+) -> Option<&'a str> {
+    let candidate = newer_release(release, current)?;
+    let expected = flavor.expected_asset_name(candidate);
+    release
+        .assets
+        .iter()
+        .any(|asset| asset.name == expected && asset.size > 0)
+        .then_some(candidate)
 }
 
 pub async fn open_release(version: &str) -> Result<()> {
@@ -322,7 +368,6 @@ mod tests {
             tag_name: "v6.1.0".to_owned(),
             draft: false,
             prerelease: false,
-            #[cfg(any(windows, target_os = "linux"))]
             assets: Vec::new(),
         };
         assert_eq!(newer_release(&release, "6.0.0"), Some("6.1.0"));
@@ -336,5 +381,56 @@ mod tests {
         release.prerelease = false;
         release.tag_name = "v6.1.0/../download".to_owned();
         assert_eq!(newer_release(&release, "6.0.0"), None);
+    }
+
+    #[test]
+    fn newer_release_for_requires_matching_platform_asset() {
+        let windows_only = Release {
+            tag_name: "v6.0.1".to_owned(),
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                Asset {
+                    name: "lnwjud-Setup-6.0.1.exe".to_owned(),
+                    browser_download_url: format!(
+                        "{REPOSITORY}/releases/download/v6.0.1/lnwjud-Setup-6.0.1.exe"
+                    ),
+                    size: 1024,
+                    digest: None,
+                },
+                Asset {
+                    name: "lnwjud-Portable-6.0.1.exe".to_owned(),
+                    browser_download_url: format!(
+                        "{REPOSITORY}/releases/download/v6.0.1/lnwjud-Portable-6.0.1.exe"
+                    ),
+                    size: 1024,
+                    digest: None,
+                },
+            ],
+        };
+        assert_eq!(
+            newer_release_for(&windows_only, "6.0.0", ReleaseFlavor::WindowsSetup),
+            Some("6.0.1")
+        );
+        assert_eq!(
+            newer_release_for(&windows_only, "6.0.0", ReleaseFlavor::WindowsPortable),
+            Some("6.0.1")
+        );
+        assert_eq!(
+            newer_release_for(&windows_only, "6.0.0", ReleaseFlavor::MacOsArm64),
+            None
+        );
+        assert_eq!(
+            newer_release_for(&windows_only, "6.0.0", ReleaseFlavor::MacOsX64),
+            None
+        );
+        assert_eq!(
+            newer_release_for(&windows_only, "6.0.0", ReleaseFlavor::LinuxAppImageX64),
+            None
+        );
+        assert_eq!(
+            newer_release_for(&windows_only, "6.0.0", ReleaseFlavor::LinuxDebArm64),
+            None
+        );
     }
 }

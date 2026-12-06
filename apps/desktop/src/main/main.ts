@@ -921,6 +921,30 @@ export function registerIpcHandlers(
     assertNoPayload(payload);
     return requestUpdateInstall();
   });
+  registerHandler(ipcChannels.getPortableMigrationStatus, async (event, payload: unknown) => {
+    assertTrustedSender(event, getMainWindow());
+    assertNoPayload(payload);
+    return {
+      isPortable: false,
+      promptDismissed: true,
+      alreadyImported: false,
+      currentWorkspaceCount: 0,
+      currentSettingsCount: 0,
+      candidates: [],
+    };
+  });
+  registerHandler(ipcChannels.dismissPortableMigrationPrompt, async (event, payload: unknown) => {
+    assertTrustedSender(event, getMainWindow());
+    assertNoPayload(payload);
+    return { dismissed: false };
+  });
+  registerHandler(ipcChannels.importExistingProfileIntoPortable, async (event, payload: unknown) => {
+    assertTrustedSender(event, getMainWindow());
+    if (!isRecord(payload) || typeof payload.sourcePath !== 'string' || payload.sourcePath.trim().length === 0) {
+      throw new Error('Invalid importExistingProfileIntoPortable payload');
+    }
+    throw new Error('Portable profile import is only available in the native Windows Portable build');
+  });
   registerHandler(ipcChannels.getGitDiff, async (event, payload: unknown) => {
     assertTrustedSender(event, getMainWindow());
     return services.getGitDiff(parseGetGitDiffRequest(payload));

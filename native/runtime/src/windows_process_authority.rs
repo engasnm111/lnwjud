@@ -32,11 +32,35 @@ use winreg::{
 
 use crate::{Result, RuntimeError, profiles::is_regular};
 
-// v5.9.7 Windows release provenance, containment.helper, independently checked
-// against the installed release. The service authenticates the same digest.
-const PROTECTED_RELEASE_SHA: &str =
-    "98b8290977cc98fc791824e9807416910df572ecc25619eb74696209d6bce685";
-const PROTECTED_RELEASE_BYTES: u64 = 35_311_842;
+// Released Windows containment helper pins (v5.9.5/v5.9.6, v5.9.7, v6.0.0)
+// independently checked against the installed service image.
+const PROTECTED_RELEASES: &[(&str, u64)] = &[
+    (
+        "c0896bdb3f24b44c6ea06fe62455c9e144372d4b00d9e5303c3b269e6ce56b4d",
+        35_311_161,
+    ),
+    (
+        "98b8290977cc98fc791824e9807416910df572ecc25619eb74696209d6bce685",
+        35_311_842,
+    ),
+    (
+        "05eee316a08dd069793b5083c193f253a5784756326b10db42b3523f0131f892",
+        35_312_234,
+    ),
+];
+
+fn has_protected_release_size(size: u64) -> bool {
+    PROTECTED_RELEASES
+        .iter()
+        .any(|(_, expected_size)| *expected_size == size)
+}
+
+fn matching_protected_release(size: u64, actual: &str) -> Option<&'static str> {
+    PROTECTED_RELEASES
+        .iter()
+        .find(|(sha256, expected_size)| *expected_size == size && *sha256 == actual)
+        .map(|(sha256, _)| *sha256)
+}
 const SERVICE_REGISTRY: &str = r"SYSTEM\CurrentControlSet\Services\LnwjudContainment";
 const PROGRAM_FILES_REGISTRY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion";
 const MAX_FRAME: u64 = 1024 * 1024;
@@ -224,7 +248,7 @@ impl Authority {
         let metadata = file.metadata()?;
         let size = metadata.len();
         let bundled = bundled_service_pin().filter(|pin| pin.size_bytes == size);
-        let legacy = !require_bundled && size == PROTECTED_RELEASE_BYTES;
+        let legacy = !require_bundled && has_protected_release_size(size);
         if !is_regular(&metadata) || !legacy && bundled.is_none() {
             return Err(unavailable());
         }
@@ -247,9 +271,7 @@ impl Authority {
         let sha256 = bundled
             .filter(|pin| pin.sha256 == actual)
             .map(|pin| pin.sha256)
-            .or_else(|| {
-                (legacy && PROTECTED_RELEASE_SHA == actual).then_some(PROTECTED_RELEASE_SHA)
-            })
+            .or_else(|| legacy.then(|| matching_protected_release(size, &actual)).flatten())
             .ok_or_else(unavailable)?;
         Ok(Self {
             image,
@@ -557,4 +579,26 @@ pub(crate) fn verified_application(path: &Path) -> Result<PathBuf> {
         ));
     }
     Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_release_pins_cover_v595_v597_and_v600_only() {
+        for &(sha, bytes) in PROTECTED_RELEASES {
+            assert!(has_protected_release_size(bytes));
+            assert_eq!(matching_protected_release(bytes, sha), Some(sha));
+            assert_eq!(matching_protected_release(bytes + 1, sha), None);
+        }
+        assert_eq!(
+            matching_protected_release(
+                35_311_161,
+                "98b8290977cc98fc791824e9807416910df572ecc25619eb74696209d6bce685"
+            ),
+            None
+        );
+        assert!(!has_protected_release_size(1234));
+    }
 }

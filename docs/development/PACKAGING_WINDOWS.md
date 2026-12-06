@@ -2,7 +2,7 @@
 
 ## Rust Setup on Windows x64
 
-The current v6.0.1 packaging contract uses `lnwjud.exe` for the Tauri desktop, `lnwjud-runtime.exe` for direct STDIO, and the verified Windows containment helper. The desktop embeds the original React renderer. Setup activates a versioned release under `native/releases/<release-id>` and points the Start menu shortcut to `desktop/lnwjud.exe`. The existing `lnwjud-mcp-stdio.cmd` routes clients to the sibling Rust runtime. Setup checks the system WebView2 Runtime before it activates the release. [Microsoft WebView2 prerequisites](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)
+The current v6.0.2 packaging contract uses `lnwjud.exe` for the Tauri desktop, `lnwjud-runtime.exe` for direct STDIO, and the verified Windows containment helper. The desktop embeds the original React renderer. Setup activates a versioned release under `native/releases/<release-id>` and points the Start menu shortcut to `desktop/lnwjud.exe`. The existing `lnwjud-mcp-stdio.cmd` routes clients to the sibling Rust runtime. Setup checks the system WebView2 Runtime before it activates the release. [Microsoft WebView2 prerequisites](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)
 
 Use the .NET 8.0.4xx SDK selected by the repository's `global.json` (minimum 8.0.426, latest patch within that feature band). Use the same SDK for native helper packaging and TypeScript containment preparation; a different SDK can produce a different helper digest and the installed service will correctly refuse it. Do not run overlapping preparation commands with different SDKs or weaken package identity checks.
 
@@ -18,7 +18,7 @@ An all-users installation registers the verified helper from protected Program F
 
 ### Build the production installer
 
-`package:windows` invokes the native builder for version 6 and newer. Supply `-RuntimeExe`, `-DesktopDirectory`, and `-ParityEvidence`. The native verifier checks the platform binary digests, the embedded renderer digest, the retained IPC methods, and the retained MCP catalog. It checks linked and standalone containment pins before invoking NSIS. Successful packaging writes `apps/desktop/dist/installers/lnwjud-Setup-6.0.1.exe` by default. The adjacent receipt records the setup hash and Authenticode result. Unsigned Windows community releases are supported: `NotSigned` is acceptable without production publisher credentials. A paid certificate is not a release prerequisite. The integrity and behavior gates are independent of Authenticode.
+`package:windows` invokes the native builder for version 6 and newer. Supply `-RuntimeExe`, `-DesktopDirectory`, and `-ParityEvidence`. The native verifier checks the platform binary digests, the embedded renderer digest, the retained IPC methods, and the retained MCP catalog. It checks linked and standalone containment pins before invoking NSIS. Successful packaging writes `apps/desktop/dist/installers/lnwjud-Setup-6.0.2.exe` by default. The adjacent receipt records the setup hash and Authenticode result. Unsigned Windows community releases are supported: `NotSigned` is acceptable without production publisher credentials. A paid certificate is not a release prerequisite. The integrity and behavior gates are independent of Authenticode.
 
 Production packaging remains gated on full native parity evidence. The user's installed acceptance and exact-commit CI artifacts gate publication. [Release process](RELEASE_PROCESS.md)
 
@@ -155,8 +155,8 @@ The Electron packaging workflow uses the source version for its reference builds
 For v6.0.0:
 
 ```text
-apps/desktop/dist/installers/lnwjud-Setup-6.0.1.exe
-apps/desktop/dist/installers/lnwjud-Setup-6.0.1.exe.blockmap
+apps/desktop/dist/installers/lnwjud-Setup-6.0.2.exe
+apps/desktop/dist/installers/lnwjud-Setup-6.0.2.exe.blockmap
 apps/desktop/dist/installers/lnwjud-Portable-5.9.7.exe
 apps/desktop/dist/installers/latest.yml
 apps/desktop/dist/installers/portable.yml

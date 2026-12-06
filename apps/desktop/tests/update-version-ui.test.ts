@@ -171,6 +171,9 @@ describe('titlebar update notification', () => {
     expect(shell).toContain("status.phase === 'downloading'");
     expect(app).toContain('window.lnwjud.onUpdateStatus');
     expect(app).toContain('window.lnwjud.installUpdate()');
+    expect(app).toContain("t('shell.confirmInstallUpdate'");
+    expect(app).toContain("openExternalSetupPage('lnwjud_releases')");
+    expect(app).toContain("t('shell.openReleasesFallback')");
     expect(app).toContain("updateStatus?.phase === 'installing'");
     expect(app).toContain('updateInstallTransitionRef.current');
     expect(app).toContain('refreshBusyRef.current || updateInstallTransitionRef.current');

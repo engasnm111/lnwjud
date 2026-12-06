@@ -248,6 +248,16 @@ describe('MVP release verification gate', () => {
     const releaseNotes = await readFile(path.join(repositoryRoot, 'scripts', 'release-notes.mjs'), 'utf8');
 
     expect(ci).toContain('actions/upload-artifact@v7');
+    expect(ci).toContain('native-production-release:');
+    expect(ci).toContain('native-production-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
+    expect(ci).toContain('native-production-preview-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
+    for (const target of [
+      'platform: win32',
+      'platform: darwin',
+      'platform: linux',
+      'arch: x64',
+      'arch: arm64',
+    ]) expect(ci).toContain(target);
     expect(nativeCandidate).toContain('name: native-rust-candidate-packages-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
     expect(nativeCandidate).toContain('scripts/verify-native-desktop-candidate.mjs');
     for (const target of ['platform: darwin', 'arch: arm64', 'arch: x64', 'platform: linux']) expect(nativeCandidate).toContain(target);

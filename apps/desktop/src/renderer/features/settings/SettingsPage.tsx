@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactElement, type UIEvent } from 'react';
-import { EMPTY_REMOTE_MCP_STATUS, type DashboardSnapshot, type DestructiveDeletePolicy, type ExternalSetupTarget, type PdfProviderInstallResult, type PermissionProfileName, type RemoteMcpTransport, type TunnelClientVersions, type TunnelOAuthLoginStatus, type TunnelStatus, type UiLocale, type UserSettings } from '@lnwjud/ipc-contracts';
+import { EMPTY_REMOTE_MCP_STATUS, type DashboardSnapshot, type DestructiveDeletePolicy, type ExternalSetupTarget, type PdfProviderInstallResult, type PermissionProfileName, type PortableMigrationStatus, type PortableProfileImportResult, type RemoteMcpTransport, type TunnelClientVersions, type TunnelOAuthLoginStatus, type TunnelStatus, type UiLocale, type UserSettings } from '@lnwjud/ipc-contracts';
 import { parseDelimitedList } from '@lnwjud/shared/text-list';
 import { formatDateTime } from '../../date-time.js';
 import { createTranslator, type Translator } from '../../i18n/index.js';
@@ -53,6 +53,8 @@ interface SettingsPageProps {
   readonly onGuidedTunnelLocalComplete: () => void;
   readonly initialSection?: SettingsSection;
   readonly requestedSection?: { readonly section: SettingsSection; readonly focus?: SettingsFocusTarget; readonly requestId: number } | undefined;
+  readonly portableMigration?: PortableMigrationStatus | null;
+  readonly onImportPortableProfile?: (sourcePath: string) => Promise<PortableProfileImportResult>;
 }
 
 export type SettingsSection = 'general' | 'security' | 'engineering' | 'tools' | 'mcp' | 'tunnel' | 'backup';
@@ -118,6 +120,34 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   const [recoveryBusyId, setRecoveryBusyId] = useState<string | null>(null);
   const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [portableSourcePath, setPortableSourcePath] = useState<string>(props.portableMigration?.candidates[0]?.dataPath ?? '');
+  const [portableImportBusy, setPortableImportBusy] = useState(false);
+  const [portableImportMessage, setPortableImportMessage] = useState<string | null>(null);
+  const [portableImportError, setPortableImportError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const candidates = props.portableMigration?.candidates ?? [];
+    if (!candidates.some((candidate) => candidate.dataPath === portableSourcePath)) {
+      setPortableSourcePath(candidates[0]?.dataPath ?? '');
+    }
+  }, [props.portableMigration, portableSourcePath]);
+
+  async function handlePortableImport(): Promise<void> {
+    if (!props.onImportPortableProfile || portableSourcePath.length === 0) return;
+    setPortableImportError(null);
+    setPortableImportMessage(null);
+    const confirmed = await confirmAction(t('portableMigration.confirmOverwrite'), props.locale);
+    if (!confirmed) return;
+    setPortableImportBusy(true);
+    try {
+      const result = await props.onImportPortableProfile(portableSourcePath);
+      setPortableImportMessage(t('portableMigration.importSuccess', { workspaces: result.workspaceCount }));
+    } catch (cause: unknown) {
+      setPortableImportError(cause instanceof Error ? cause.message : t('portableMigration.importFailed'));
+    } finally {
+      setPortableImportBusy(false);
+    }
+  }
   const [trashVisibleCount, setTrashVisibleCount] = useState(RECOVERY_PAGE_SIZE);
   const [checkpointVisibleCount, setCheckpointVisibleCount] = useState(RECOVERY_PAGE_SIZE);
   const [backupVisibleCount, setBackupVisibleCount] = useState(RECOVERY_PAGE_SIZE);
@@ -541,6 +571,34 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
               </div>
               <p className="hint">{t('settingsPage.languageHint')}</p>
             </section>
+            {props.portableMigration?.isPortable && props.portableMigration.candidates.length > 0 && props.onImportPortableProfile ? (
+              <section className="panel settings-card settings-card-polished" aria-label={t('portableMigration.settingsTitle')}>
+                <SettingsCardHeading icon="⇄" title={t('portableMigration.settingsTitle')} subtitle={t('portableMigration.settingsSubtitle')} badge="PORTABLE" />
+                <div className="setting-field max-field-width">
+                  <label className="field-label" htmlFor="portable-migration-source-select">{t('portableMigration.selectSource')}</label>
+                  <FormSelect
+                    id="portable-migration-source-select"
+                    className="settings-select"
+                    disabled={portableImportBusy}
+                    value={portableSourcePath}
+                    onChange={(event) => setPortableSourcePath(event.target.value)}
+                  >
+                    {props.portableMigration.candidates.map((candidate) => (
+                      <option key={candidate.dataPath} value={candidate.dataPath}>
+                        {t(candidate.flavor === 'native-setup' ? 'portableMigration.flavorNative' : 'portableMigration.flavorLegacy')} — {candidate.dataPath} ({t('portableMigration.stats', { workspaces: candidate.workspaceCount, settings: candidate.settingsCount })})
+                      </option>
+                    ))}
+                  </FormSelect>
+                </div>
+                {portableImportMessage === null ? null : <StatusMessage tone="success" role="status">{portableImportMessage}</StatusMessage>}
+                {portableImportError === null ? null : <StatusMessage tone="warning" role="alert" prefix="⚠️ ">{portableImportError}</StatusMessage>}
+                <div className="inline-actions">
+                  <ActionButton type="button" disabled={portableImportBusy || portableSourcePath.length === 0} onClick={() => { void handlePortableImport(); }}>
+                    {portableImportBusy ? t('portableMigration.importing') : t('portableMigration.importButton')}
+                  </ActionButton>
+                </div>
+              </section>
+            ) : null}
             <section className="panel settings-card settings-card-polished" aria-label={t('settingsPage.factoryResetTitle')}>
               <SettingsCardHeading icon="↻" title={t('settingsPage.factoryResetTitle')} subtitle={t('settingsPage.factoryResetSubtitle')} badge="RESET" />
               <StatusMessage tone="warning" role="note" prefix="⚠️ ">{t('settingsPage.factoryResetWarning')}</StatusMessage>

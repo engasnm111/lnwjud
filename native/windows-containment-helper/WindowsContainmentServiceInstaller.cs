@@ -269,10 +269,15 @@ internal static class WindowsContainmentServiceInstaller
         VerifyPackageManifest(imagePath);
     }
 
-    private static void RequireIdleForUpgrade()
+    private static void RequireIdleForUpgrade() =>
+        RequireIdleForUpgrade(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+
+    internal static void RequireIdleForUpgrade(string commonApplicationDataRoot)
     {
-        var store = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "lnwjud-containment");
-        using var directory = ServiceEndpointIdentity.OpenProtected(store, directory: true);
+        using var rootPin = ServiceEndpointIdentity.PinKnownFolder(commonApplicationDataRoot);
+        var store = Path.Combine(commonApplicationDataRoot, "lnwjud-containment");
+        using var directory = ServiceEndpointIdentity.TryOpenProtectedIfExists(store, directory: true);
+        if (directory is null) return;
         var persistence = new ServiceAttemptLedgerPersistence(Path.Combine(store, "attempts.json"));
         foreach (var attempt in persistence.Load())
         {

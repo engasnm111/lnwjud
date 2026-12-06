@@ -28,7 +28,8 @@ use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{
         CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, SECURITY_MAX_SID_SIZE,
-        TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, WinBuiltinAdministratorsSid,
+        TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevation, TokenElevationType,
+        TokenElevationTypeFull, WinBuiltinAdministratorsSid,
     },
     System::Threading::{
         CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
@@ -258,8 +259,12 @@ pub fn supported() -> bool {
         .is_some()
 }
 
-fn desktop_is_administrative(elevated: bool, administrators_enabled: bool) -> bool {
-    elevated && administrators_enabled
+fn desktop_is_administrative(
+    elevated: bool,
+    administrators_enabled: bool,
+    split_full_elevation: bool,
+) -> bool {
+    elevated && administrators_enabled && split_full_elevation
 }
 
 fn token_has_administrator_privileges() -> Result<bool> {
@@ -311,12 +316,30 @@ pub fn require_unelevated_desktop() -> Result<()> {
     if returned as usize != std::mem::size_of::<TOKEN_ELEVATION>() {
         return Err(denied("Update restart requires a non-elevated Desktop"));
     }
-    // A restricted token can still report TokenElevation on hosts with UAC
-    // disabled. What matters is whether the Administrators group is actually
-    // enabled; deny-only restricted tokens have no administrator privileges.
+    let mut elevation_type: TOKEN_ELEVATION_TYPE = 0;
+    let mut type_returned = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevationType,
+            (&mut elevation_type as *mut TOKEN_ELEVATION_TYPE).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut type_returned,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    if type_returned as usize != std::mem::size_of::<TOKEN_ELEVATION_TYPE>() {
+        return Err(denied("Update restart requires a non-elevated Desktop"));
+    }
+    // Only explicit split-token full elevation (TokenElevationTypeFull) is
+    // rejected; UAC-disabled / non-split hosts (TokenElevationTypeDefault) and
+    // limited tokens cannot be de-elevated by Explorer.
     if desktop_is_administrative(
         elevation.TokenIsElevated != 0,
         token_has_administrator_privileges()?,
+        elevation_type == TokenElevationTypeFull,
     ) {
         return Err(denied("Update restart requires a non-elevated Desktop"));
     }
@@ -421,13 +444,51 @@ fn verified_package(path: &Path, package: &Package) -> Result<File> {
     Ok(file)
 }
 
+fn installation_scope_for_root(root: &Path) -> Option<crate::windows_installations::InstallScope> {
+    let target = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    for (hive, scope) in [
+        (
+            HKEY_CURRENT_USER,
+            crate::windows_installations::InstallScope::CurrentUser,
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            crate::windows_installations::InstallScope::AllUsers,
+        ),
+    ] {
+        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            let Ok(key) =
+                RegKey::predef(hive).open_subkey_with_flags(REGISTRY, KEY_QUERY_VALUE | view)
+            else {
+                continue;
+            };
+            let Ok(location) = key.get_value::<String, _>("InstallLocation") else {
+                continue;
+            };
+            if dunce::canonicalize(location).ok().as_deref() == Some(target.as_path()) {
+                return Some(scope);
+            }
+        }
+    }
+    None
+}
+
+fn setup_shell_verb(scope: Option<crate::windows_installations::InstallScope>) -> &'static str {
+    match scope {
+        Some(crate::windows_installations::InstallScope::CurrentUser) => "open",
+        Some(crate::windows_installations::InstallScope::AllUsers) | None => "runas",
+    }
+}
+
 fn silent_setup(path: &Path, root: &Path) -> Result<()> {
     let file = wide(path.as_os_str());
     let mut parameters = std::ffi::OsString::from("/S /oneclick-update /D=");
     parameters.push(root);
     let args = wide(&parameters);
     let dir = wide(root.as_os_str());
-    let verb = wide(std::ffi::OsStr::new("runas"));
+    let verb = wide(std::ffi::OsStr::new(setup_shell_verb(
+        installation_scope_for_root(root),
+    )));
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -741,10 +802,19 @@ mod tests {
 
     #[test]
     fn restricted_administrator_tokens_are_not_administrative() {
-        assert!(desktop_is_administrative(true, true));
-        assert!(!desktop_is_administrative(true, false));
-        assert!(!desktop_is_administrative(false, true));
-        assert!(!desktop_is_administrative(false, false));
+        assert!(desktop_is_administrative(true, true, true));
+        assert!(!desktop_is_administrative(true, true, false));
+        assert!(!desktop_is_administrative(true, false, true));
+        assert!(!desktop_is_administrative(false, true, true));
+        assert!(!desktop_is_administrative(false, false, false));
+    }
+
+    #[test]
+    fn setup_shell_verb_matches_installation_scope() {
+        use crate::windows_installations::InstallScope;
+        assert_eq!(setup_shell_verb(Some(InstallScope::CurrentUser)), "open");
+        assert_eq!(setup_shell_verb(Some(InstallScope::AllUsers)), "runas");
+        assert_eq!(setup_shell_verb(None), "runas");
     }
 
     #[test]

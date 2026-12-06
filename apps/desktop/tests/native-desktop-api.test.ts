@@ -59,7 +59,7 @@ const snapshot: NativeDesktopSnapshot = {
 };
 
 describe('the original renderer on the Rust desktop host', () => {
-  it.each(['windows', 'linux'] as const)('installs an available %s update on the first explicit version click and deduplicates concurrent clicks', async (platform) => {
+  it.each(['windows', 'linux'] as const)('separates update discovery from confirmed %s installation and deduplicates both', async (platform) => {
     let progress: (event: { payload: { version: string; percent: number } }) => void = () => {
       throw new Error('The progress listener must be registered before the download begins');
     };
@@ -90,9 +90,15 @@ describe('the original renderer on the Rust desktop host', () => {
       if (status.phase === 'downloading') percentages.push(status.progressPercent);
     });
     try {
-      const [first, second] = await Promise.all([api.checkForUpdates(), api.checkForUpdates()]);
-      expect(first).toMatchObject({ phase: 'installing', mode: 'platform', availableVersion: '6.0.1', canInstall: false });
-      expect(second).toEqual(first);
+      const [checkedFirst, checkedSecond] = await Promise.all([api.checkForUpdates(), api.checkForUpdates()]);
+      expect(checkedFirst).toMatchObject({ phase: 'available', mode: 'platform', availableVersion: '6.0.1', canInstall: true });
+      expect(checkedSecond).toEqual(checkedFirst);
+      expect(invoke.mock.calls.some(([command]) => command === 'installAppUpdate')).toBe(false);
+      expect(invoke.mock.calls.some(([command]) => command === 'openAppRelease')).toBe(false);
+
+      const [installedFirst, installedSecond] = await Promise.all([api.installUpdate(), api.installUpdate()]);
+      expect(installedFirst.status).toMatchObject({ phase: 'installing', mode: 'platform', availableVersion: '6.0.1', canInstall: false });
+      expect(installedSecond.status).toEqual(installedFirst.status);
       expect(invoke.mock.calls.filter(([command]) => command === 'installAppUpdate')).toHaveLength(1);
       expect(invoke.mock.calls.some(([command]) => command === 'openAppRelease')).toBe(false);
       expect(listen).toHaveBeenCalledWith('desktop-update-progress', expect.any(Function));

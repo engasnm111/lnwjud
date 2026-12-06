@@ -260,10 +260,16 @@ test('real pinned executor retains executable and exact input through child clos
         process.env.LNWJUD_UPDATE_RELEASE_PRIVATE_KEY_PEM = '';
         assert.throws(() => session.run(['-e', 'process.stdout.write("unsafe")']), /RELEASE_VERIFIER_SIGNER_ENVIRONMENT_REFUSED/);
         delete process.env.LNWJUD_UPDATE_RELEASE_PRIVATE_KEY_PEM;
-        const completion = session.run(['-e', 'setTimeout(() => process.stdout.write("SIGNER=" + String(process.env.LNWJUD_UPDATE_RELEASE_PRIVATE_KEY_PEM)), 150)']);
+        const releaseGate = path.join(inputDirectory, 'release-child.flag');
+        const completion = session.run([
+          '-e',
+          'const fs=require("fs"),gate=process.argv[1];const t=setInterval(()=>{if(fs.existsSync(gate)){clearInterval(t);process.stdout.write("SIGNER="+String(process.env.LNWJUD_UPDATE_RELEASE_PRIVATE_KEY_PEM));}},20);setTimeout(()=>{clearInterval(t);process.exit(1);},15000).unref();',
+          releaseGate,
+        ]);
         const closing = session.close();
         await assert.rejects(writeFile(filename, 'changed')); await assert.rejects(rename(filename, filename + '.moved'));
         await assert.rejects(writeFile(input, 'swapped')); await assert.rejects(rename(input, input + '.moved'));
+        await writeFile(releaseGate, 'go');
         assert.equal((await completion).toString(), 'SIGNER=undefined'); await closing;
         delete process.env.LNWJUD_UPDATE_RELEASE_PRIVATE_KEY_PEM;
         process.env.lnwjud_update_release_private_key_pem = '';

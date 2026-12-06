@@ -119,17 +119,17 @@ LangString MissingWebView ${LANG_THAI} "ติดตั้ง Microsoft Edge Web
   StrCpy $Mutex $0
 !macroend
 
-!macro DetectInstallation hive scope view
+!macro DetectInstallation hive scope view match
   ${If} $LegacyPath == ""
     SetRegView ${view}
     ReadRegStr $0 ${hive} "${UNINSTALL_KEY}" "DisplayVersion"
     ${If} $0 != ""
-      StrCpy $LegacyVersion $0
-      ReadRegStr $LegacyPath ${hive} "${LOCATION_KEY}" "InstallLocation"
-      ${If} $LegacyPath == ""
-        ReadRegStr $LegacyPath ${hive} "${UNINSTALL_KEY}" "InstallLocation"
+      StrCpy $R0 $0
+      ReadRegStr $R1 ${hive} "${LOCATION_KEY}" "InstallLocation"
+      ${If} $R1 == ""
+        ReadRegStr $R1 ${hive} "${UNINSTALL_KEY}" "InstallLocation"
       ${EndIf}
-      ${If} $LegacyPath == ""
+      ${If} $R1 == ""
         ; Very old installers only registered their uninstaller command.
         ReadRegStr $1 ${hive} "${UNINSTALL_KEY}" "UninstallString"
         StrCpy $2 $1 1
@@ -141,22 +141,38 @@ LangString MissingWebView ${LANG_THAI} "ติดตั้ง Microsoft Edge Web
             ${If} $2 == '$\"'
               IntOp $3 $3 - 1
               StrCpy $1 $1 $3 1
-              ${GetParent} "$1" $LegacyPath
+              ${GetParent} "$1" $R1
               ${ExitDo}
             ${EndIf}
             IntOp $3 $3 + 1
           ${Loop}
         ${EndIf}
       ${EndIf}
-      ${If} $LegacyPath == ""
-        DetailPrint "The existing Windows registration does not identify an install folder."
-        IfSilent +2
-        MessageBox MB_ICONSTOP|MB_OK "$(SetupFailed)"
-        SetErrorLevel 5
-        Abort
+      StrCpy $2 $R1 1 -1
+      ${If} $2 == "\"
+        StrLen $3 $R1
+        ${If} $3 > 3
+          IntOp $3 $3 - 1
+          StrCpy $R1 $R1 $3
+        ${EndIf}
       ${EndIf}
-      StrCpy $Scope "${scope}"
-      StrCpy $RegistryView "${view}"
+      ${If} $R1 == ""
+        ${If} "${match}" == ""
+          DetailPrint "The existing Windows registration does not identify an install folder."
+          IfSilent +2
+          MessageBox MB_ICONSTOP|MB_OK "$(SetupFailed)"
+          SetErrorLevel 5
+          Abort
+        ${EndIf}
+      ${Else}
+        ${If} "${match}" == ""
+        ${OrIf} $R1 == "${match}"
+          StrCpy $LegacyVersion $R0
+          StrCpy $LegacyPath $R1
+          StrCpy $Scope "${scope}"
+          StrCpy $RegistryView "${view}"
+        ${EndIf}
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 !macroend
@@ -199,17 +215,25 @@ Function .onInit
   ${EndIf}
   !ifdef FIXTURE_INSTALL_DIR
     StrCpy $INSTDIR "${FIXTURE_INSTALL_DIR}"
-    !insertmacro DetectInstallation HKCU user 64
+    !insertmacro DetectInstallation HKCU user 64 ""
     ${If} $LegacyPath != ""
     ${AndIf} $LegacyPath != "${FIXTURE_INSTALL_DIR}"
       SetErrorLevel 5
       Abort
     ${EndIf}
   !else
-    !insertmacro DetectInstallation HKCU user 64
-    !insertmacro DetectInstallation HKCU user 32
-    !insertmacro DetectInstallation HKLM all 64
-    !insertmacro DetectInstallation HKLM all 32
+    ; When /D= (or UpdateRoot) targets a specific path, match that exact
+    ; installation across HKCU and HKLM before falling back to hive order.
+    ${If} $INSTDIR != ""
+      !insertmacro DetectInstallation HKCU user 64 "$INSTDIR"
+      !insertmacro DetectInstallation HKCU user 32 "$INSTDIR"
+      !insertmacro DetectInstallation HKLM all 64 "$INSTDIR"
+      !insertmacro DetectInstallation HKLM all 32 "$INSTDIR"
+    ${EndIf}
+    !insertmacro DetectInstallation HKCU user 64 ""
+    !insertmacro DetectInstallation HKCU user 32 ""
+    !insertmacro DetectInstallation HKLM all 64 ""
+    !insertmacro DetectInstallation HKLM all 32 ""
     ${If} $LegacyPath == ""
       ${GetParameters} $0
       ${GetOptions} $0 "/allusers" $1
@@ -407,7 +431,19 @@ Section "Install lnwjud"
   nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --check-windows-install-idle "$INSTDIR"'
   Pop $0
   StrCmp $0 "0" install_payload
-  IfSilent setup_failed
+  IfSilent 0 prompt_stop_running
+    ; Allow an exiting Desktop/updater handoff (e.g. legacy 5.x electron-updater
+    ; quit race) up to 15 seconds to finish releasing installation locks.
+    StrCpy $8 60
+    wait_idle_loop:
+      Sleep 250
+      nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --check-windows-install-idle "$INSTDIR"'
+      Pop $0
+      StrCmp $0 "0" install_payload
+      IntOp $8 $8 - 1
+      StrCmp $8 0 setup_failed
+      Goto wait_idle_loop
+  prompt_stop_running:
   MessageBox MB_YESNO|MB_ICONQUESTION "$(StopRunning)" IDNO setup_failed
     DetailPrint "Stopping running lnwjud and MCP processes under $INSTDIR"
     nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --stop-windows-install-processes "$INSTDIR"'

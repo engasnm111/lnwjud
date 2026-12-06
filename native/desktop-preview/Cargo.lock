@@ -3491,7 +3491,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lnwjud-desktop-preview"
-version = "6.0.1"
+version = "6.0.2"
 dependencies = [
  "serde",
  "serde_json",

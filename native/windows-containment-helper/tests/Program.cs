@@ -133,6 +133,7 @@ internal static class NativeTests
                 case "terminal-release-recovery-test": TestTerminalReleaseRecovery(); return 0;
                 case "attempt-history-capacity-test": AttemptHistoryCapacityTests.Run(); return 0;
                 case "attempt-history-rpc-test": AttemptHistoryCapacityTests.RunRpcAsync().GetAwaiter().GetResult(); return 0;
+                case "upgrade-idle-missing-store-test": TestUpgradeIdleMissingOrPresentStore(); return 0;
                 case "post-reboot-recovery-test": TestPostRebootRecovery(); TestManagedWriterRegistration(); return 0;
                 case "rpc-absent-child":
                     WindowsContainmentServiceClient.ServiceNameForAbsenceTest = "lnwjud-absent-" + Guid.NewGuid().ToString("N");
@@ -2826,5 +2827,61 @@ internal static class NativeTests
         Console.WriteLine("MCP_PROXY_EOF_RESPONSE:" + Convert.ToBase64String(input.ToArray()));
         Console.Out.Flush();
         return 0;
+    }
+
+    private static void TestUpgradeIdleMissingOrPresentStore()
+    {
+        var sandbox = Directory.CreateTempSubdirectory("lnwjud-upgrade-idle-test-");
+        try
+        {
+            // (a) Missing lnwjud-containment directory succeeds (service installed in 5.x, never started).
+            var emptyRoot = Path.Combine(sandbox.FullName, "missing-store");
+            Directory.CreateDirectory(emptyRoot);
+            WindowsContainmentServiceInstaller.RequireIdleForUpgrade(emptyRoot);
+
+            // (b) Existing protected empty lnwjud-containment directory succeeds.
+            var caller = WindowsIdentity.GetCurrent().User?.Value ?? throw new Exception("Missing current SID");
+            var fixtureSecurity = new DirectorySecurity();
+            fixtureSecurity.SetSecurityDescriptorSddlForm($"O:{caller}D:P(A;OICI;FA;;;{caller})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+            var validRoot = Path.Combine(sandbox.FullName, "valid-empty-store");
+            var validStore = Path.Combine(validRoot, "lnwjud-containment");
+            Directory.CreateDirectory(validRoot);
+            fixtureSecurity.CreateDirectory(validStore);
+            WindowsContainmentServiceInstaller.RequireIdleForUpgrade(validRoot);
+
+            // (c) Regular file standing in place of lnwjud-containment refuses fail-closed.
+            var fileRoot = Path.Combine(sandbox.FullName, "file-store");
+            Directory.CreateDirectory(fileRoot);
+            File.WriteAllText(Path.Combine(fileRoot, "lnwjud-containment"), "not-a-directory");
+            try
+            {
+                WindowsContainmentServiceInstaller.RequireIdleForUpgrade(fileRoot);
+                throw new Exception("File at store path was not refused");
+            }
+            catch (IOException error) when (error.Message == "SERVICE_ENDPOINT_IMAGE_PATH_MISMATCH") { }
+
+            // (d) Unresolved attempt in attempts.json refuses with SERVICE_INSTALL_ATTEMPTS_UNRESOLVED.
+            var busyRoot = Path.Combine(sandbox.FullName, "unresolved-store");
+            var busyStore = Path.Combine(busyRoot, "lnwjud-containment");
+            Directory.CreateDirectory(busyRoot);
+            fixtureSecurity.CreateDirectory(busyStore);
+            var request = new ServiceAttemptRequest(
+                new ServiceAttemptIdentity("task-1", "res-1", "attempt-1", 1, new string('a', 64), "c", "s", "w"),
+                caller, ServiceAttemptLedger.GlobalReservationKey, new string('b', 64), Shared: true);
+            var unresolved = new PersistedServiceAttempt(request, ServiceAttemptPhase.Prepared, null, null, null, null, null, ReservationHeld: true);
+            File.WriteAllBytes(
+                Path.Combine(busyStore, "attempts.json"),
+                JsonSerializer.SerializeToUtf8Bytes(new ServiceAttemptLedgerDocument(2, [unresolved]),
+                    new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+            try
+            {
+                WindowsContainmentServiceInstaller.RequireIdleForUpgrade(busyRoot);
+                throw new Exception("Unresolved attempt did not block upgrade");
+            }
+            catch (IOException error) when (error.Message == "SERVICE_INSTALL_ATTEMPTS_UNRESOLVED") { }
+
+            Console.WriteLine("PASS upgrade idle check handles absent containment store while validating existing and unresolved ledgers");
+        }
+        finally { sandbox.Delete(true); }
     }
 }

@@ -70,6 +70,8 @@ pub enum RuntimeError {
     ApprovalRequired(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("More than one legacy profile was found. Choose the profile to import.")]
+    MultipleLegacyProfiles(Vec<profiles::LegacyProfileSummary>),
     #[cfg(windows)]
     #[error("{message}")]
     WindowsService {
@@ -100,7 +102,7 @@ impl RuntimeError {
             Self::NotFound(_) => "NOT_FOUND",
             Self::Denied(_) => "PERMISSION_DENIED",
             Self::ApprovalRequired(_) => "APPROVAL_REQUIRED",
-            Self::Conflict(_) => "CONFLICT",
+            Self::Conflict(_) | Self::MultipleLegacyProfiles(_) => "CONFLICT",
             #[cfg(windows)]
             Self::WindowsService { code, .. } => code,
             Self::Limit(_) => "RESOURCE_LIMIT",

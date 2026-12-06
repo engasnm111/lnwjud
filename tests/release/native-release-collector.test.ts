@@ -6,7 +6,8 @@ import { mkdtemp, mkdir, readFile, rm, rename, writeFile, readdir, realpath } fr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { collectNativeReleaseAssets, prepareLegacyAppImageFeed, prepareLegacyWindowsFeed, stageNativeReleaseTarget, verifyPublishedNativeRelease } from '../../scripts/collect-native-release-assets.mjs';
+import { collectNativeReleaseAssets, prepareLegacyAppImageFeed, prepareLegacyPortableFeed, prepareLegacyWindowsFeed, stageNativeReleaseTarget, verifyPublishedNativeRelease } from '../../scripts/collect-native-release-assets.mjs';
+import { buildNativeProductionAcceptance } from '../../scripts/write-native-production-acceptance.mjs';
 
 const expected = { version: '6.0.0', commit: 'a'.repeat(40), runId: '1234', runAttempt: '2' };
 const contracts = {
@@ -58,10 +59,14 @@ async function fixture(): Promise<{ root: string; staging: string; output: strin
       artifacts.push({ name, sha256: hash(data), sizeBytes: data.length });
     }
     let legacyFeed: string | undefined;
+    let portableFeed: string | undefined;
     if (platform === 'win32') {
       const { name, sizeBytes, sha256 } = artifacts[0];
       legacyFeed = await prepareLegacyWindowsFeed(join(dir, name), expected.version, { sizeBytes, sha256 });
       await writeFile(join(dir, 'latest.yml'), legacyFeed);
+      const portable = artifacts[1];
+      portableFeed = await prepareLegacyPortableFeed(join(dir, portable.name), expected.version, { sizeBytes: portable.sizeBytes, sha256: portable.sha256 });
+      await writeFile(join(dir, 'portable.yml'), portableFeed);
     } else if (platform === 'linux') {
       const { name, sizeBytes, sha256 } = artifacts[0];
       legacyFeed = await prepareLegacyAppImageFeed(join(dir, name), expected.version, arch, { sizeBytes, sha256 });
@@ -83,6 +88,7 @@ async function fixture(): Promise<{ root: string; staging: string; output: strin
       ...(platform === 'win32' ? {
         signing: { publisherConfigured: false, setup: 'NotSigned', portable: 'NotSigned' },
         legacySetupUpdate: { ...legacyObservation(legacyFeed!), setupSha256: artifacts[0].sha256 },
+        portableFeed: { feedSha256: hash(portableFeed!) },
         updater: updaterObservation(artifacts[0].sha256, 'f'.repeat(64)),
         portableUpdater: updaterObservation(artifacts[1].sha256, 'e'.repeat(64)),
       } : platform === 'linux' ? {
@@ -111,7 +117,8 @@ describe('native release asset collector contract', () => {
       const manifest = await collectNativeReleaseAssets({ ...f, expected, contracts });
       expect(manifest.host).toBe('tauri');
       expect(manifest.targets).toHaveLength(5);
-      expect(manifest.assets).toHaveLength(28);
+      expect(manifest.assets).toHaveLength(29);
+      expect(manifest.targets.find(entry => entry.target === 'win32-x64')?.assets).toContain('portable.yml');
       const sums = await readFile(join(f.output, 'SHA256SUMS.txt'), 'utf8');
       for (const name of (await readdir(f.output)).filter(name => name !== 'SHA256SUMS.txt')) {
         expect(sums).toContain(hash(await readFile(join(f.output, name))) + '  ' + name);
@@ -180,7 +187,7 @@ describe('native release asset collector contract', () => {
       });
       const manifest = await collectNativeReleaseAssets({ ...f, expected, contracts });
       expect(manifest.targets.find(entry => entry.target === target)?.assets).toEqual(expect.arrayContaining([
-        'lnwjud-Setup-6.0.0.exe', 'lnwjud-Portable-6.0.0.exe', 'NATIVE-PROVENANCE-win32-x64.json', 'latest.yml',
+        'lnwjud-Setup-6.0.0.exe', 'lnwjud-Portable-6.0.0.exe', 'NATIVE-PROVENANCE-win32-x64.json', 'latest.yml', 'portable.yml',
       ]));
       expect(manifest.assets.find(entry => entry.name === 'extra-log.txt')).toBeUndefined();
     } finally { await rm(f.root, { recursive: true, force: true }); }
@@ -225,7 +232,7 @@ describe('native release asset collector contract', () => {
       .toThrow('Published digest changed');
   });
 
-  it.each(['candidate', 'electron', 'wrong-run', 'wrong-commit', 'partial-parity', 'missing-acceptance', 'tampered-package', 'acceptance-wrong-package', 'same-version-updater', 'missing-rollback', 'portable-no-rollback', 'portable-bound-to-setup', 'wrong-signing', 'tampered-legacy-feed', 'unobserved-legacy-feed', 'legacy-restart-failed'])(
+  it.each(['candidate', 'electron', 'wrong-run', 'wrong-commit', 'partial-parity', 'missing-acceptance', 'tampered-package', 'acceptance-wrong-package', 'same-version-updater', 'missing-rollback', 'portable-no-rollback', 'portable-bound-to-setup', 'wrong-signing', 'tampered-legacy-feed', 'tampered-portable-feed', 'unobserved-legacy-feed', 'legacy-restart-failed'])(
     'refuses %s before creating publication output', async (scenario) => {
       const f = await fixture();
       try {
@@ -253,10 +260,216 @@ describe('native release asset collector contract', () => {
         receipt.acceptance = { sha256: hash(acceptanceText), sizeBytes: Buffer.byteLength(acceptanceText) };
         if (scenario === 'tampered-package') await writeFile(join(dir, 'lnwjud-Setup-6.0.0.exe'), 'modified bytes');
         if (scenario === 'tampered-legacy-feed') await writeFile(join(dir, 'latest.yml'), 'version: 6.1.0');
+        if (scenario === 'tampered-portable-feed') await writeFile(join(dir, 'portable.yml'), 'version: 6.1.0');
         await writeFile(path, JSON.stringify(receipt));
         await expect(collectNativeReleaseAssets({ ...f, expected, contracts })).rejects.toThrow();
         expect(await readdir(f.root)).toEqual(['staging']);
       } finally { await rm(f.root, { recursive: true, force: true }); }
     },
   );
+
+  it('supports 6.0.2 production staging with portable.yml and truthful ci-verified updater receipts', async () => {
+    const f = await fixture();
+    try {
+      const target = 'win32-x64';
+      const packages = join(f.root, 'built-602');
+      await mkdir(packages, { recursive: true });
+      const v602 = { version: '6.0.2', commit: expected.commit, runId: expected.runId, runAttempt: expected.runAttempt };
+      const setupBytes = Buffer.from('synthetic 6.0.2 setup');
+      const portableBytes = Buffer.from('synthetic 6.0.2 portable');
+      const setupName = 'lnwjud-Setup-6.0.2.exe';
+      const portableName = 'lnwjud-Portable-6.0.2.exe';
+      await writeFile(join(packages, setupName), setupBytes);
+      await writeFile(join(packages, portableName), portableBytes);
+      const artifacts = [
+        { name: setupName, sizeBytes: setupBytes.length, sha256: hash(setupBytes) },
+        { name: portableName, sizeBytes: portableBytes.length, sha256: hash(portableBytes) },
+      ];
+      const latestFeed = await prepareLegacyWindowsFeed(join(packages, setupName), '6.0.2', { sizeBytes: artifacts[0].sizeBytes, sha256: artifacts[0].sha256 });
+      const portableFeed = await prepareLegacyPortableFeed(join(packages, portableName), '6.0.2', { sizeBytes: artifacts[1].sizeBytes, sha256: artifacts[1].sha256 });
+      const desktopBuild = { schemaVersion: 1, product: 'lnwjud-desktop', host: 'tauri', version: '6.0.2',
+        renderer: 'original-react', rendererEntry: 'apps/desktop/src/renderer/main.tsx', releaseReady: true,
+        rendererSha256: 'b'.repeat(64), desktopSha256: 'c'.repeat(64), runtimeSha256: 'd'.repeat(64) };
+      const parityPath = join(f.root, 'parity-602.json');
+      await writeFile(parityPath, JSON.stringify({
+        schemaVersion: 1, releaseParity: true, version: '6.0.2', target, sourceCommit: expected.commit, sourceDirty: false,
+        ciRunId: expected.runId, ciRunAttempt: expected.runAttempt,
+        rendererSha256: desktopBuild.rendererSha256, desktopSha256: desktopBuild.desktopSha256, runtimeSha256: desktopBuild.runtimeSha256,
+        rendererIpc: { required: ['getDashboard'], verified: ['getDashboard'] },
+        publicMcp: { required: ['workspace_info'], verified: ['workspace_info'] },
+      }));
+      const acceptancePath = join(f.root, 'acceptance-602.json');
+      await writeFile(acceptancePath, JSON.stringify({
+        schemaVersion: 1, kind: 'lnwjud-native-installed-acceptance', mode: 'target-native-installed',
+        version: '6.0.2', target, sourceCommit: expected.commit, sourceDirty: false,
+        ciRunId: expected.runId, ciRunAttempt: expected.runAttempt, releaseParity: true,
+        passed: true, checks: targetChecks.win32, artifacts,
+        desktopSha256: desktopBuild.desktopSha256, runtimeSha256: desktopBuild.runtimeSha256,
+        signing: { publisherConfigured: false, setup: 'NotSigned', portable: 'NotSigned' },
+        legacySetupUpdate: { ...legacyObservation(latestFeed), targetVersion: '6.0.2', setupSha256: artifacts[0].sha256 },
+        portableFeed: { feedSha256: hash(portableFeed) },
+        updater: {
+          mode: 'ci-verified', sourceVersion: '6.0.2', sourcePackageSha256: artifacts[0].sha256,
+          digestVerified: true, stagedProfileVerified: true, rollbackVerified: true,
+          interactiveInstallerPrompts: 0, evidenceFiles: ['setup-verified.json'],
+        },
+        portableUpdater: {
+          mode: 'ci-verified', sourceVersion: '6.0.2', sourcePackageSha256: artifacts[1].sha256,
+          digestVerified: true, stagedProfileVerified: true, rollbackVerified: true,
+          interactiveInstallerPrompts: 0, evidenceFiles: ['windows-portable.json'],
+        },
+      }));
+      const stagedOut = join(f.root, 'staged-602');
+      await stageNativeReleaseTarget({ packages, parityPath, acceptancePath, output: stagedOut, expected: v602, target, build: desktopBuild, contracts });
+      expect((await readdir(stagedOut)).sort()).toEqual([
+        'NATIVE-PROVENANCE.json', 'latest.yml', 'lnwjud-Portable-6.0.2.exe', 'lnwjud-Setup-6.0.2.exe',
+        'native-acceptance.json', 'native-parity.json', 'portable.yml',
+      ]);
+      expect(await readFile(join(stagedOut, 'portable.yml'), 'utf8')).toBe(portableFeed);
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
+
+  it('builds and stages verified 6.0.2 production acceptance across win32-x64, linux-x64, and darwin-arm64', async () => {
+    const f = await fixture();
+    try {
+      const version = '6.0.2';
+      const v602 = { version, commit: expected.commit, runId: expected.runId, runAttempt: expected.runAttempt };
+      const build = {
+        schemaVersion: 1, product: 'lnwjud-desktop', host: 'tauri', version,
+        renderer: 'original-react', rendererEntry: 'apps/desktop/src/renderer/main.tsx', releaseReady: true,
+        rendererSha256: 'b'.repeat(64), desktopSha256: 'c'.repeat(64), runtimeSha256: 'd'.repeat(64),
+      };
+
+      const makeParity = async (target: string): Promise<string> => {
+        const parityPath = join(f.root, `parity-${target}.json`);
+        await writeFile(parityPath, JSON.stringify({
+          schemaVersion: 1, releaseParity: true, version, target,
+          sourceCommit: expected.commit, sourceDirty: false,
+          ciRunId: expected.runId, ciRunAttempt: expected.runAttempt,
+          rendererSha256: build.rendererSha256, desktopSha256: build.desktopSha256, runtimeSha256: build.runtimeSha256,
+          rendererIpc: { required: ['getDashboard'], verified: ['getDashboard'] },
+          publicMcp: { required: ['workspace_info'], verified: ['workspace_info'] },
+        }));
+        return parityPath;
+      };
+
+      // win32-x64
+      const winPkg = join(f.root, 'pkg-win32-x64');
+      await mkdir(winPkg, { recursive: true });
+      const setupBytes = Buffer.from('synthetic win setup 6.0.2');
+      const portableBytes = Buffer.from('synthetic win portable 6.0.2');
+      await writeFile(join(winPkg, `lnwjud-Setup-${version}.exe`), setupBytes);
+      await writeFile(join(winPkg, `lnwjud-Portable-${version}.exe`), portableBytes);
+      const manifestSha = 'e'.repeat(64);
+      const writeWinJson = async (name: string, data: unknown): Promise<string> => {
+        const p = join(f.root, `win-${name}.json`);
+        await writeFile(p, JSON.stringify(data));
+        return p;
+      };
+      const winParity = await makeParity('win32-x64');
+      const winAcceptance = await buildNativeProductionAcceptance({
+        target: 'win32-x64', version, sourceCommit: expected.commit, ciRunId: expected.runId, ciRunAttempt: expected.runAttempt,
+        packagesDir: winPkg, parityPath: winParity, build, publisherConfigured: false,
+        setupReceipt: await writeWinJson('setup-receipt', {
+          setupSha256: hash(setupBytes), authenticode: 'NotSigned', desktopManifestSha256: manifestSha,
+          desktopBuild: { desktopSha256: build.desktopSha256, runtimeSha256: build.runtimeSha256 },
+        }),
+        portableReceipt: await writeWinJson('portable-receipt', { portableSha256: hash(portableBytes), authenticode: 'NotSigned' }),
+        setupVerified: await writeWinJson('setup-verified', {
+          desktopSha256: build.desktopSha256, runtimeSha256: build.runtimeSha256, desktopManifestSha256: manifestSha,
+          sourceVersion: '5.9.7', exercisedDesktopFirstLaunch: true, exercisedLegacyUpdaterRelaunch: false,
+          deferredWhileOwnedMcpWasRunning: true, deferredWhenOwnedMcpStartedDuringActivation: true,
+        }),
+        cleanSetupVerified: await writeWinJson('clean-setup', {
+          desktopSha256: build.desktopSha256, runtimeSha256: build.runtimeSha256, cleanInstall: true, cleanUninstall: true,
+        }),
+        portableVerified: await writeWinJson('portable-verified', {
+          artifactSha256: hash(portableBytes), releaseParityVerified: true, desktopLaunched: true,
+          profilePreserved: true, stdioProfileIsolated: true, runningGuard: true,
+          unrelatedFolderRejected: true, tamperedReleaseRejected: true,
+        }),
+        serviceVerified: await writeWinJson('service', { passed: true }),
+        stagedProfileVerified: await writeWinJson('staged', { passed: true }),
+        standardSetupVerified: await writeWinJson('standard', {
+          desktopSha256: build.desktopSha256, runtimeSha256: build.runtimeSha256, desktopManifestSha256: manifestSha,
+          sourceVersion: '5.9.7', exercisedDesktopFirstLaunch: true, exercisedLegacyUpdaterRelaunch: true,
+        }),
+      });
+      const winAcceptancePath = await writeWinJson('acceptance', winAcceptance);
+      const winStaged = join(f.root, 'staged-win32-x64');
+      await stageNativeReleaseTarget({
+        packages: winPkg, parityPath: winParity, acceptancePath: winAcceptancePath,
+        output: winStaged, expected: v602, target: 'win32-x64', build, contracts,
+      });
+      expect((await readdir(winStaged)).sort()).toEqual([
+        'NATIVE-PROVENANCE.json', 'latest.yml', 'lnwjud-Portable-6.0.2.exe', 'lnwjud-Setup-6.0.2.exe',
+        'native-acceptance.json', 'native-parity.json', 'portable.yml',
+      ]);
+
+      // linux-x64
+      const linuxPkg = join(f.root, 'pkg-linux-x64');
+      await mkdir(linuxPkg, { recursive: true });
+      await writeFile(join(linuxPkg, `lnwjud-${version}-x64.AppImage`), Buffer.from('synthetic linux appimage 6.0.2'));
+      await writeFile(join(linuxPkg, `lnwjud-${version}-x64.deb`), Buffer.from('synthetic linux deb 6.0.2'));
+      const writeLinuxJson = async (name: string, data: unknown): Promise<string> => {
+        const p = join(f.root, `linux-${name}.json`);
+        await writeFile(p, JSON.stringify(data));
+        return p;
+      };
+      const linuxParity = await makeParity('linux-x64');
+      const linuxAcceptance = await buildNativeProductionAcceptance({
+        target: 'linux-x64', version, sourceCommit: expected.commit, ciRunId: expected.runId, ciRunAttempt: expected.runAttempt,
+        packagesDir: linuxPkg, parityPath: linuxParity, build,
+        unixPackage: await writeLinuxJson('unix', {
+          mode: 'native-production-package', releaseParity: true, rendererStarted: true,
+          legacyPackage: { version: '5.9.7' },
+          checks: ['deb-system-install-remove', 'installed-predecessor-replacement', 'appimage-launch'],
+        }),
+        stagedProfileVerified: await writeLinuxJson('staged', { passed: true }),
+        appImageRollbackVerified: await writeLinuxJson('rollback', { passed: true }),
+      });
+      const linuxAcceptancePath = await writeLinuxJson('acceptance', linuxAcceptance);
+      const linuxStaged = join(f.root, 'staged-linux-x64');
+      await stageNativeReleaseTarget({
+        packages: linuxPkg, parityPath: linuxParity, acceptancePath: linuxAcceptancePath,
+        output: linuxStaged, expected: v602, target: 'linux-x64', build, contracts,
+      });
+      expect((await readdir(linuxStaged)).sort()).toEqual([
+        'NATIVE-PROVENANCE.json', 'latest-linux.yml', 'lnwjud-6.0.2-x64.AppImage', 'lnwjud-6.0.2-x64.deb',
+        'native-acceptance.json', 'native-parity.json',
+      ]);
+
+      // darwin-arm64
+      const macPkg = join(f.root, 'pkg-darwin-arm64');
+      await mkdir(macPkg, { recursive: true });
+      await writeFile(join(macPkg, `lnwjud-${version}-arm64.dmg`), Buffer.from('synthetic mac dmg 6.0.2'));
+      await writeFile(join(macPkg, `lnwjud-${version}-arm64.zip`), Buffer.from('synthetic mac zip 6.0.2'));
+      const writeMacJson = async (name: string, data: unknown): Promise<string> => {
+        const p = join(f.root, `mac-${name}.json`);
+        await writeFile(p, JSON.stringify(data));
+        return p;
+      };
+      const macParity = await makeParity('darwin-arm64');
+      const macAcceptance = await buildNativeProductionAcceptance({
+        target: 'darwin-arm64', version, sourceCommit: expected.commit, ciRunId: expected.runId, ciRunAttempt: expected.runAttempt,
+        packagesDir: macPkg, parityPath: macParity, build,
+        unixPackage: await writeMacJson('unix', {
+          mode: 'native-production-package', releaseParity: true, rendererStarted: true,
+          legacyPackage: { version: '5.9.7' },
+          checks: ['dmg-copied-install', 'installed-predecessor-replacement'],
+        }),
+        macosSigning: await writeMacJson('signing', { mode: 'ad-hoc', verified: true }),
+      });
+      const macAcceptancePath = await writeMacJson('acceptance', macAcceptance);
+      const macStaged = join(f.root, 'staged-darwin-arm64');
+      await stageNativeReleaseTarget({
+        packages: macPkg, parityPath: macParity, acceptancePath: macAcceptancePath,
+        output: macStaged, expected: v602, target: 'darwin-arm64', build, contracts,
+      });
+      expect((await readdir(macStaged)).sort()).toEqual([
+        'NATIVE-PROVENANCE.json', 'lnwjud-6.0.2-arm64.dmg', 'lnwjud-6.0.2-arm64.zip',
+        'native-acceptance.json', 'native-parity.json',
+      ]);
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
 });

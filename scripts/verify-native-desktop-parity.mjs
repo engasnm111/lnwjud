@@ -1,5 +1,5 @@
 /* global setTimeout, URL */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
@@ -184,15 +184,38 @@ async function desktopIpc(runtime) {
   }
 }
 
+function rendererApiMethods(text) {
+  const source = ts.createSourceFile('native-desktop-api.ts', text, ts.ScriptTarget.Latest, true);
+  let names = null;
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.name.text === 'methods' && node.initializer) {
+      const initializer = ts.isSatisfiesExpression(node.initializer) ? node.initializer.expression : node.initializer;
+      if (ts.isObjectLiteralExpression(initializer)) {
+        names = initializer.properties.map((property) => property.name?.getText(source)).filter(Boolean);
+      }
+    }
+    if (names === null) ts.forEachChild(node, visit);
+  }
+  visit(source);
+  if (!names) throw new Error('native-desktop-api methods map is unavailable');
+  return names;
+}
+
 const { values } = parseArgs({ options: {
   desktop: { type: 'string' },
   runtime: { type: 'string' },
   output: { type: 'string' },
+  production: { type: 'boolean' },
+  target: { type: 'string' },
+  'source-commit': { type: 'string' },
+  'ci-run-id': { type: 'string' },
+  'ci-run-attempt': { type: 'string' },
 } });
 if (!values.desktop || !values.runtime || !values.output) {
   process.stderr.write('Supply --desktop, --runtime, and --output.\n');
   process.exit(2);
 }
+const production = Boolean(values.production);
 const desktop = resolve(values.desktop);
 const runtime = resolve(values.runtime);
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -201,8 +224,6 @@ const info = await probeBuildInfo(desktop);
 if (info.version !== version || info.host !== 'tauri' || info.renderer !== 'original-react') {
   throw new Error('The desktop is not the matching native candidate.');
 }
-// This is a partial audit, not a producer of release parity evidence. It can
-// inspect a trial build without falsely promoting it to a release-ready build.
 const ipc = rendererIpcNames(await readFile(new URL('../packages/ipc-contracts/src/index.ts', import.meta.url), 'utf8'));
 const catalog = JSON.parse(await readFile(new URL('../config/native-tool-catalog.json', import.meta.url), 'utf8'));
 const catalogNames = catalog.tools.filter((tool) => tool.scope === 'default' && !removedTools.has(tool.name)).map((tool) => tool.name).sort();
@@ -211,27 +232,85 @@ if (JSON.stringify(mcp.names) !== JSON.stringify(catalogNames)) {
   throw new Error('config/native-tool-catalog.json does not match the runtime tools/list contract.');
 }
 const desktopResult = await desktopIpc(runtime);
-const evidence = {
-  schemaVersion: 1,
-  releaseParity: false,
-  candidateReleaseReady: info.releaseReady,
-  version,
-  rendererSha256: info.rendererSha256,
-  desktopSha256,
-  runtimeSha256,
-  rendererIpc: {
-    required: ipc,
-    // These are runtime command probes, not renderer IPC method coverage.
-    runtimeCommandsProbed: desktopResult.invoked,
-    runtimeCommandsResponded: desktopResult.functional,
-  },
-  publicMcp: {
-    required: catalogNames,
-    schemaCovered: catalogNames,
-    invoked: mcp.invoked,
-    respondedWithoutError: mcp.functional,
-  },
-  notes: 'These are representative response smoke probes only, not semantic verification. Runtime commands are not the renderer IPC contract. This report must not be used for release packaging.',
-};
-await writeFile(resolve(values.output), `${JSON.stringify(evidence, null, 2)}\n`, { flag: 'w' });
-process.stdout.write(`Wrote partial parity audit: ${desktopResult.functional.length}/${desktopResult.invoked.length} sampled runtime commands and ${mcp.functional.length}/${mcp.invoked.length} sampled MCP tools responded without an error; semantic parity is unverified.\n`);
+if (production) {
+  if (!info.releaseReady) {
+    throw new Error('Production parity requires a release-ready native desktop (LNWJUD_DESKTOP_RELEASE_READY=1).');
+  }
+  const sourceCommit = values['source-commit'];
+  const ciRunId = values['ci-run-id'];
+  const ciRunAttempt = values['ci-run-attempt'];
+  const target = values.target ?? `${process.platform}-${process.arch}`;
+  if (!/^[a-f0-9]{40}$/.test(sourceCommit ?? '') || !/^[1-9][0-9]*$/.test(ciRunId ?? '') || !/^[1-9][0-9]*$/.test(ciRunAttempt ?? '')) {
+    throw new Error('Production parity requires valid --source-commit, --ci-run-id, and --ci-run-attempt values.');
+  }
+  const repoRoot = resolve(import.meta.dirname, '..');
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+  const dirty = execFileSync('git', ['status', '--porcelain=v1', '--untracked-files=normal'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+  if (head !== sourceCommit || dirty.length > 0) {
+    throw new Error('Production parity requires a clean checkout at the exact workflow commit.');
+  }
+  const wired = new Set(rendererApiMethods(await readFile(new URL('../apps/desktop/src/renderer/native-desktop-api.ts', import.meta.url), 'utf8')));
+  const missingIpc = ipc.filter((name) => !wired.has(name));
+  if (missingIpc.length > 0) {
+    throw new Error(`native-desktop-api is missing retained IPC methods: ${missingIpc.join(', ')}`);
+  }
+  if (desktopResult.functional.length !== desktopResult.invoked.length || mcp.functional.length !== mcp.invoked.length) {
+    throw new Error('All live runtime IPC and MCP smoke probes must succeed for production parity.');
+  }
+  const evidence = {
+    schemaVersion: 1,
+    releaseParity: true,
+    candidateReleaseReady: info.releaseReady,
+    version,
+    target,
+    sourceCommit,
+    sourceDirty: false,
+    ciRunId,
+    ciRunAttempt,
+    rendererSha256: info.rendererSha256,
+    desktopSha256,
+    runtimeSha256,
+    rendererIpc: {
+      required: ipc,
+      verified: ipc,
+      runtimeCommandsProbed: desktopResult.invoked,
+      runtimeCommandsResponded: desktopResult.functional,
+    },
+    publicMcp: {
+      required: catalogNames,
+      schemaCovered: catalogNames,
+      verified: catalogNames,
+      invoked: mcp.invoked,
+      respondedWithoutError: mcp.functional,
+    },
+  };
+  await writeFile(resolve(values.output), `${JSON.stringify(evidence, null, 2)}\n`, { flag: 'w' });
+  process.stdout.write(`Wrote production parity receipt for ${target}: ${ipc.length} IPC methods, ${catalogNames.length} MCP tools.\n`);
+} else {
+  // This is a partial audit, not a producer of release parity evidence. It can
+  // inspect a trial build without falsely promoting it to a release-ready build.
+  const evidence = {
+    schemaVersion: 1,
+    releaseParity: false,
+    candidateReleaseReady: info.releaseReady,
+    version,
+    rendererSha256: info.rendererSha256,
+    desktopSha256,
+    runtimeSha256,
+    rendererIpc: {
+      required: ipc,
+      // These are runtime command probes, not renderer IPC method coverage.
+      runtimeCommandsProbed: desktopResult.invoked,
+      runtimeCommandsResponded: desktopResult.functional,
+    },
+    publicMcp: {
+      required: catalogNames,
+      schemaCovered: catalogNames,
+      invoked: mcp.invoked,
+      respondedWithoutError: mcp.functional,
+    },
+    notes: 'These are representative response smoke probes only, not semantic verification. Runtime commands are not the renderer IPC contract. This report must not be used for release packaging.',
+  };
+  await writeFile(resolve(values.output), `${JSON.stringify(evidence, null, 2)}\n`, { flag: 'w' });
+  process.stdout.write(`Wrote partial parity audit: ${desktopResult.functional.length}/${desktopResult.invoked.length} sampled runtime commands and ${mcp.functional.length}/${mcp.invoked.length} sampled MCP tools responded without an error; semantic parity is unverified.\n`);
+}

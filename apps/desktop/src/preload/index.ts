@@ -50,6 +50,7 @@ import {
   type ExportWorkLogRequest,
   type IncidentExportResult,
   type InFlightWorkItem,
+  type ImportExistingProfileIntoPortableRequest,
   type InstallActivitySnapshot,
   type LnwjudApi,
   type LoadLogSessionHistoryRequest,
@@ -63,6 +64,9 @@ import {
   type PdfProviderInstallResult,
   type McpConnectionStatus,
   type PermissionProfileName,
+  type PortableMigrationCandidate,
+  type PortableMigrationStatus,
+  type PortableProfileImportResult,
   type ProcessSummary,
   type PurgeRecoveryDataRequest,
   type RestoreCheckpointRequest,
@@ -1735,6 +1739,46 @@ const api: LnwjudApi = {
     if (!isRecord(value)) throw new Error('Invalid IPC response');
     return { accepted: booleanField(value, 'accepted'), status: updateStatus(value.status) };
   }),
+  getPortableMigrationStatus: (): Promise<PortableMigrationStatus> => invoke(ipcChannels.getPortableMigrationStatus).then((value: unknown) => {
+    if (!isRecord(value) || !Array.isArray(value.candidates)) throw new Error('Invalid IPC response');
+    const candidates: PortableMigrationCandidate[] = value.candidates.map((candidate) => {
+      if (!isRecord(candidate)) throw new Error('Invalid IPC response');
+      const flavor = candidate.flavor;
+      if (flavor !== 'legacy-5x' && flavor !== 'native-setup') throw new Error('Invalid IPC response');
+      const modifiedAtMs = candidate.modifiedAtMs === null ? null : numberField(candidate, 'modifiedAtMs');
+      return {
+        dataPath: stringField(candidate, 'dataPath'),
+        flavor,
+        recognized: booleanField(candidate, 'recognized'),
+        latestMigration: nullableString(candidate.latestMigration),
+        workspaceCount: numberField(candidate, 'workspaceCount'),
+        settingsCount: numberField(candidate, 'settingsCount'),
+        modifiedAtMs,
+      };
+    });
+    return {
+      isPortable: booleanField(value, 'isPortable'),
+      promptDismissed: booleanField(value, 'promptDismissed'),
+      alreadyImported: booleanField(value, 'alreadyImported'),
+      currentWorkspaceCount: numberField(value, 'currentWorkspaceCount'),
+      currentSettingsCount: numberField(value, 'currentSettingsCount'),
+      candidates,
+    };
+  }),
+  dismissPortableMigrationPrompt: () => invoke(ipcChannels.dismissPortableMigrationPrompt).then((value: unknown) => {
+    if (!isRecord(value)) throw new Error('Invalid IPC response');
+    return { dismissed: booleanField(value, 'dismissed') };
+  }),
+  importExistingProfileIntoPortable: (request: ImportExistingProfileIntoPortableRequest): Promise<PortableProfileImportResult> =>
+    invoke(ipcChannels.importExistingProfileIntoPortable, request).then((value: unknown) => {
+      if (!isRecord(value)) throw new Error('Invalid IPC response');
+      return {
+        imported: booleanField(value, 'imported'),
+        sourcePath: stringField(value, 'sourcePath'),
+        workspaceCount: numberField(value, 'workspaceCount'),
+        settingsCount: numberField(value, 'settingsCount'),
+      };
+    }),
   getGitDiff: (request: GetGitDiffRequest): Promise<GetGitDiffResponse> =>
     invoke(ipcChannels.getGitDiff, request).then((value: unknown) => {
       if (!isRecord(value)) throw new Error('Invalid IPC response');
