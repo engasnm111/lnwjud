@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -72,5 +73,19 @@ describe('macOS trust evidence contract', () => {
       access(path.join(build, 'entitlements.mac.adhoc.plist')),
       access(path.join(build, 'entitlements.mac.adhoc.inherit.plist')),
     ]);
+  });
+
+  it('retries transient hdiutil Resource busy errors cleanly with LF line endings', async (): Promise<void> => {
+    const scriptPath = path.join(repositoryRoot, 'scripts', 'build-native-unix-package.sh');
+    const script = await readFile(scriptPath, 'utf8');
+    expect(script).not.toContain('\r');
+    expect(script).toContain('create_macos_dmg()');
+    expect(script).toContain('rm -f "$target_dmg" "$log_file"');
+    expect(script).toContain("grep -qi 'Resource busy' \"$log_file\"");
+    expect(script).toContain('while [ "$attempt" -le 5 ]');
+    expect(script).toContain('create_macos_dmg "$work/dmg-root" lnwjud "$dmg_path"');
+    if (process.platform !== 'win32') {
+      execFileSync('bash', ['-n', scriptPath]);
+    }
   });
 });
