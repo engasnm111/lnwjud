@@ -560,7 +560,7 @@ impl ProfileHost {
             &selection.workspace_id,
             selection.config,
         );
-        let error = match tokio::time::timeout(Duration::from_secs(4), start).await {
+        let error = match tokio::time::timeout(Duration::from_secs(15), start).await {
             Ok(Ok(_)) => return Ok(()),
             Ok(Err(error)) => error.code(),
             Err(_) => "START_TIMEOUT",
@@ -1508,6 +1508,8 @@ impl ProfileHost {
         if !self.desktop_initialized {
             #[cfg(windows)]
             self.remote_mcp.initialize_legacy(&self.state);
+            #[cfg(windows)]
+            settings::sync_installed_launch_at_startup(&self.state);
             self.resume_dependency_checks();
             self.watcher.resume(&self.state)?;
             self.desktop_initialized = true;
@@ -1626,8 +1628,14 @@ impl ProfileHost {
     async fn restore_tunnel_startup(&mut self, attempt: u32) {
         self.tunnel_startup_failure = None;
         if let Err(error) = self.resume_configured_tunnel().await {
-            self.tunnel_startup_failure =
-                Some(TunnelStatus::failure(Provider::TunnelClient, error.code()));
+            let provider = self
+                .state
+                .setting(TUNNEL_SELECTION)
+                .ok()
+                .flatten()
+                .and_then(|stored| serde_json::from_str::<TunnelSelection>(&stored).ok())
+                .map_or(Provider::TunnelClient, |selection| selection.provider);
+            self.tunnel_startup_failure = Some(TunnelStatus::failure(provider, error.code()));
         }
         // Failures before the provider supervisor is created (such as a
         // temporarily unavailable config file) need the profile owner's retry.
@@ -3089,7 +3097,7 @@ fn startup_leaves_a_pending_factory_reset_alone_when_another_process_owns_the_pr
     let owner = crate::desktop_profile::lock_profile_host(&path)?;
     assert!(matches!(
         ProfileHost::open(&path),
-        Err(RuntimeError::Conflict(_))
+        Err(RuntimeError::ProfileLocked)
     ));
     assert_eq!(fs::read(&retained)?, b"unchanged while owned");
     drop(owner);

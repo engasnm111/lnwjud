@@ -3,8 +3,12 @@
 #![allow(clippy::items_after_test_module)]
 
 mod desktop;
+mod single_instance;
 
 pub(crate) use desktop::DesktopBridge;
+pub use single_instance::{
+    DesktopInstanceGuard, DesktopInstanceOutcome, acquire_or_activate_desktop,
+};
 
 use std::{
     collections::BTreeMap,
@@ -158,16 +162,19 @@ impl Broker {
             .route("/close", post(close_session))
             .route("/update-status", get(update_status))
             .layer(middleware::from_fn_with_state(digest, authorize));
-        if accept_desktop {
-            app = app.merge(
-                Router::new()
-                    .route("/desktop", get(desktop::upgrade))
-                    .layer(middleware::from_fn_with_state(
-                        digest,
-                        desktop::authorize_peer,
-                    )),
-            );
-        }
+        let desktop_handler = if accept_desktop {
+            get(desktop::upgrade)
+        } else {
+            get(desktop::owner_occupied)
+        };
+        app = app.merge(
+            Router::new()
+                .route("/desktop", desktop_handler)
+                .layer(middleware::from_fn_with_state(
+                    digest,
+                    desktop::authorize_peer,
+                )),
+        );
         let app = app
             .layer(DefaultBodyLimit::max(MAX_REQUEST))
             .with_state(Arc::new(state));
@@ -528,7 +535,7 @@ impl Adapter {
             .connect_timeout(Duration::from_millis(500))
             .timeout(Duration::from_secs(15))
             .build()?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let marker = read_marker(&profile.join(RUNTIME_MARKER));
             if let Ok(Marker { port, credential }) = marker {
@@ -904,7 +911,7 @@ pub async fn serve_stdio(
             result?;
             closed?;
         }
-        Err(RuntimeError::Conflict(_)) => {
+        Err(RuntimeError::ProfileLocked) => {
             let adapter = Adapter::open(profile, requested).await?;
             let result: std::result::Result<(), Box<dyn std::error::Error>> =
                 match adapter.clone().serve(stdio()).await {

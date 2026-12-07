@@ -1,0 +1,35 @@
+{
+  "version": "6.0.3",
+  "entries": {
+    "singleInstanceActivation": {
+      "th": {
+        "title": "เปิดซ้ำหรือรีบูตแล้วสลับไปหน้าต่างเดิมทันที",
+        "description": "การเปิด lnwjud ซ้ำหลังรีบูต Windows, การเปิดอัตโนมัติ (Restart Apps), โหมด Tray หรือทางลัดแบบ Portable จะเรียกและโฟกัสหน้าต่าง Desktop เดิมแทนการขึ้น error CONFLICT"
+      },
+      "en": {
+        "title": "Single-window activation across reboots & relaunches",
+        "description": "Relaunching lnwjud after a Windows reboot, Restart Apps auto-launch, Tray mode, or a Portable shortcut now activates and focuses the existing Desktop window instead of failing with CONFLICT."
+      }
+    },
+    "startupProfileResilience": {
+      "th": {
+        "title": "แสดงสาเหตุเปิดไม่สำเร็จตรงจุด พร้อม keepalive และซิงก์คำสั่งเปิดพร้อม Windows",
+        "description": "แยก conflict จริงของฐานข้อมูลออกจาก lock ของหน้าต่างอื่น, ขยายเวลารอบูต/IPC/Tunnel พร้อม WebSocket keepalive, อ่านค่า start-minimized แบบ read-only ก่อนล็อกโปรไฟล์, รีสปอว์น worker อัตโนมัติเมื่อกด Retry และซิงก์ registry เปิดพร้อม Windows ให้รองรับทั้งตัวติดตั้ง, โหมด Portable (--portable-root) และการถอนการติดตั้ง"
+      },
+      "en": {
+        "title": "Unmasked startup diagnostics, keepalive & Run key sync",
+        "description": "Preserves real database or lock conflicts instead of masking them, extends cold-boot IPC/tunnel timeouts with WebSocket keepalive, reads start-minimized safely in read-only SQLite, auto-respawns the desktop worker on Retry, and keeps Windows startup commands synced (including Portable --portable-root and uninstall cleanup)."
+      }
+    },
+    "bootRecoveryExperience": {
+      "th": {
+        "title": "หน้าจอกู้คืนตอนบูตใช้งานง่ายขึ้น พร้อมปุ่มหน้าต่าง Windows",
+        "description": "ตัดข้อความ error ที่ซ้ำกันออก, เพิ่มแถบลากและปุ่มย่อ/ขยาย/ปิดหน้าต่าง Windows บนหน้าจอบูต, ชะลอการดึง log/activity เบื้องหลังจนกว่าหน้าหลักจะโหลดเสร็จ และปิดโปรแกรมออกจริงเมื่อผู้ใช้ปิดหน้าต่างที่บูตไม่สำเร็จแทนการซ่อนลง Tray"
+      },
+      "en": {
+        "title": "Usable boot error recovery & native Windows controls",
+        "description": "Deduplicates repeated boot errors, adds native drag and minimize/maximize/close window controls to the frameless Windows boot screen, defers background log/activity IPC polling until the dashboard loads, and exits cleanly rather than hiding a failed boot window to the tray."
+      }
+    }
+  }
+}

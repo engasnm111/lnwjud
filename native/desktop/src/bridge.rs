@@ -133,6 +133,7 @@ pub struct RuntimeSession {
     next_id: AtomicU64,
     active: Mutex<Option<ActiveBridge>>,
     reconfigure: tokio::sync::Mutex<()>,
+    shutting_down: AtomicBool,
     preferences: Arc<Preferences>,
 }
 
@@ -145,17 +146,15 @@ impl RuntimeSession {
             next_id: AtomicU64::new(1),
             active: Mutex::new(Some(active)),
             reconfigure: tokio::sync::Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
             preferences,
         }
     }
 
-    pub async fn request(&self, request: Map<String, Value>) -> IpcResult<Value> {
-        let id = self
-            .next_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| IpcError::new("RESOURCE_LIMIT", "Desktop request IDs exhausted"))?;
-        let kind = RequestKind::from_request(&request);
-        let frame = encode_request(id, request)?;
+    fn try_send_pending(
+        &self,
+        pending: Pending,
+    ) -> IpcResult<std::result::Result<(), Pending>> {
         let commands = {
             let guard = self
                 .active
@@ -170,21 +169,62 @@ impl RuntimeSession {
                 IpcError::disconnected()
             });
         };
+        match commands.try_send(pending) {
+            Ok(()) => Ok(Ok(())),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(IpcError::new("RESOURCE_LIMIT", "The desktop runtime is busy"))
+            }
+            Err(mpsc::error::TrySendError::Closed(pending)) => Ok(Err(pending)),
+        }
+    }
+
+    fn respawn_if_closed(&self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needs_respawn = guard
+            .as_ref()
+            .is_none_or(|bridge| bridge.commands.is_closed());
+        if needs_respawn {
+            if let Some(previous) = guard.take() {
+                previous.worker.task.abort();
+            }
+            *guard = Some(spawn_worker(self.profile.clone(), self.preferences.clone()));
+        }
+    }
+
+    pub async fn request(&self, request: Map<String, Value>) -> IpcResult<Value> {
+        let id = self
+            .next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| IpcError::new("RESOURCE_LIMIT", "Desktop request IDs exhausted"))?;
+        let kind = RequestKind::from_request(&request);
+        let frame = encode_request(id, request)?;
         let (reply, response) = oneshot::channel();
-        commands
-            .try_send(Pending {
-                id,
-                frame,
-                kind,
-                reply,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    IpcError::new("RESOURCE_LIMIT", "The desktop runtime is busy")
+        let pending = Pending {
+            id,
+            frame,
+            kind,
+            reply,
+        };
+        let pending = match self.try_send_pending(pending)? {
+            Ok(()) => return response.await.map_err(|_| IpcError::disconnected())?,
+            Err(pending) => pending,
+        };
+        if !self.shutting_down.load(Ordering::Acquire) {
+            let _reconfigure = self
+                .reconfigure
+                .try_lock()
+                .map_err(|_| IpcError::new("CONFLICT", "The desktop profile is reloading"))?;
+            if !self.shutting_down.load(Ordering::Acquire) {
+                self.respawn_if_closed();
+                if self.try_send_pending(pending)?.is_ok() {
+                    return response.await.map_err(|_| IpcError::disconnected())?;
                 }
-                mpsc::error::TrySendError::Closed(_) => IpcError::disconnected(),
-            })?;
-        response.await.map_err(|_| IpcError::disconnected())?
+            }
+        }
+        Err(IpcError::disconnected())
     }
 
     pub async fn rebind_after_profile_change<T, F>(&self, commit: F) -> IpcResult<T>
@@ -193,6 +233,9 @@ impl RuntimeSession {
         F: FnOnce() -> lnwjud_runtime::Result<T> + Send + 'static,
     {
         let _reconfigure = self.reconfigure.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(IpcError::disconnected());
+        }
         let previous = self
             .active
             .lock()
@@ -224,6 +267,7 @@ impl RuntimeSession {
     }
 
     pub fn begin_shutdown(&self) -> Option<JoinHandle<IpcResult<()>>> {
+        self.shutting_down.store(true, Ordering::Release);
         let ActiveBridge { commands, worker } = self
             .active
             .lock()
@@ -560,5 +604,43 @@ mod tests {
         assert!(added2["id"].as_str().is_some());
         runtime.begin_shutdown().unwrap().await.unwrap().unwrap();
         assert!(ProfileHost::open(&first_profile).is_ok());
+    }
+
+    #[tokio::test]
+    async fn closed_worker_respawns_automatically_until_shutdown() {
+        let root = tempfile::tempdir().unwrap();
+        let args = crate::cli::Args::parse_from([
+            "lnwjud".as_ref(),
+            "--data-root".as_ref(),
+            root.path().as_os_str(),
+        ]);
+        let runtime = RuntimeSession::start(args.profile);
+        runtime
+            .request(object(json!({"command":"snapshot"})))
+            .await
+            .unwrap();
+
+        {
+            let guard = runtime.active.lock().unwrap();
+            let active = guard.as_ref().unwrap();
+            active.worker.task.abort();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let recovered = runtime
+            .request(object(json!({"command":"snapshot"})))
+            .await
+            .unwrap();
+        assert!(recovered["version"].as_str().is_some());
+
+        runtime.begin_shutdown().unwrap().await.unwrap().unwrap();
+        assert_eq!(
+            runtime
+                .request(object(json!({"command":"snapshot"})))
+                .await
+                .unwrap_err()
+                .code,
+            "UNAVAILABLE"
+        );
     }
 }

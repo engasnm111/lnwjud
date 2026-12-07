@@ -38,6 +38,7 @@ const APP_ORIGIN: (&str, &str) = ("tauri", "localhost");
 struct Desktop {
     profile: cli::Profile,
     runtime: RuntimeSession,
+    instance_guard: std::sync::Mutex<Option<lnwjud_runtime::profile_ipc::DesktopInstanceGuard>>,
     tray: Option<SystemTray>,
     tray_english: AtomicBool,
     ready_file: Option<PathBuf>,
@@ -52,7 +53,7 @@ struct Desktop {
     #[cfg(any(windows, target_os = "linux"))]
     staged_update_profile: Option<PathBuf>,
     #[cfg(any(windows, target_os = "linux"))]
-    show_after_update: bool,
+    show_after_update: AtomicBool,
     picking_file: Semaphore,
     log_window: Mutex<()>,
     maximized: AtomicBool,
@@ -295,7 +296,7 @@ impl ShellCommand {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
                     loop {
                         if lnwjud_runtime::desktop_profile::app_update_profile_is_active(path)? {
-                            if desktop.show_after_update {
+                            if desktop.show_after_update.load(Ordering::Acquire) {
                                 window.show().map_err(|_| {
                                     IpcError::new(
                                         "INTERNAL_ERROR",
@@ -752,6 +753,11 @@ fn quit_with_marker(app: &AppHandle, code: i32, marker: Option<PathBuf>) {
         app.state::<Desktop>()
             .cleaned_up
             .store(true, Ordering::Release);
+        app.state::<Desktop>()
+            .instance_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         app.exit(code);
     });
 }
@@ -876,6 +882,16 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
     }
 
+    let lock_dir = args.profile.instance_lock_dir()?;
+    let mut instance_guard = match executor.block_on(
+        lnwjud_runtime::profile_ipc::acquire_or_activate_desktop(&lock_dir),
+    )? {
+        lnwjud_runtime::profile_ipc::DesktopInstanceOutcome::ActivatedExisting => {
+            return Ok(ExitCode::SUCCESS);
+        }
+        lnwjud_runtime::profile_ipc::DesktopInstanceOutcome::Primary(guard) => guard,
+    };
+
     let app = tauri::Builder::default()
         .setup(move |app| {
             let start_minimized =
@@ -887,10 +903,15 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     None
                 }
             };
-            let hide_on_start = start_minimized && tray.is_some();
+            let early_activate = instance_guard.take_pending_activation();
+            let activation_rx = instance_guard.take_receiver();
+            let hide_on_start = start_minimized && tray.is_some() && !early_activate;
+            #[cfg(any(windows, target_os = "linux"))]
+            let staged_for_activation = staged_update_profile.clone();
             app.manage(Desktop {
                 profile: args.profile.clone(),
                 runtime: RuntimeSession::start(args.profile),
+                instance_guard: std::sync::Mutex::new(Some(instance_guard)),
                 tray,
                 tray_english: AtomicBool::new(false),
                 ready_file: args.ready_file,
@@ -905,7 +926,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 #[cfg(any(windows, target_os = "linux"))]
                 staged_update_profile,
                 #[cfg(any(windows, target_os = "linux"))]
-                show_after_update: !hide_on_start,
+                show_after_update: AtomicBool::new(!hide_on_start),
                 picking_file: Semaphore::new(1),
                 log_window: Mutex::new(()),
                 maximized: AtomicBool::new(false),
@@ -924,6 +945,25 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 .traffic_light_position(tauri::LogicalPosition::new(12.0, 12.0))
                 .incognito(app.config().app.app_directories_override.is_some());
             window.build()?;
+            if let Some(mut rx) = activation_rx {
+                let app_handle = app.handle().clone();
+                async_runtime::spawn(async move {
+                    while rx.recv().await.is_some() {
+                        #[cfg(any(windows, target_os = "linux"))]
+                        if let Some(path) = &staged_for_activation
+                            && !lnwjud_runtime::desktop_profile::app_update_profile_is_active(path)
+                                .unwrap_or(false)
+                        {
+                            app_handle
+                                .state::<Desktop>()
+                                .show_after_update
+                                .store(true, Ordering::Release);
+                            continue;
+                        }
+                        shell::show_main_window(&app_handle);
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -934,7 +974,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let desktop = window.state::<Desktop>();
-                    if desktop.tray.is_some()
+                    if desktop.snapshot_succeeded.load(Ordering::Acquire)
+                        && desktop.tray.is_some()
                         && desktop.runtime.close_to_tray()
                         && window.hide().is_ok()
                     {

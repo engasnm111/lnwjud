@@ -28,6 +28,7 @@ import type {
   WorkLogEntry,
 } from '@lnwjud/ipc-contracts';
 import { AppShell, type Screen } from './features/shell/AppShell.js';
+import { BootScreen, formatBootFailureMessages } from './features/shell/BootScreen.js';
 import { WorkflowsPage } from './features/workflows/WorkflowsPage.js';
 import { GlobalInstallProgressModal } from './features/shell/GlobalInstallProgressModal.js';
 import { ControlCenterPage } from './features/home/ControlCenterPage.js';
@@ -156,7 +157,10 @@ export function App(): ReactElement {
     };
   }, []);
 
+  const hasDashboard = dashboard !== null;
+
   useEffect(() => {
+    if (!hasDashboard) return;
     let disposed = false;
     let eventSeen = false;
     void window.lnwjud.getInstallActivity().then((snapshot) => {
@@ -170,9 +174,10 @@ export function App(): ReactElement {
       disposed = true;
       unsubscribe();
     };
-  }, []);
+  }, [hasDashboard]);
 
   useEffect(() => {
+    if (!hasDashboard) return;
     let disposed = false;
     void window.lnwjud.getLogSnapshot().then((snapshot) => {
       if (disposed) return;
@@ -198,7 +203,7 @@ export function App(): ReactElement {
       }
       pendingLogLines.current = [];
     };
-  }, [appendLogLine]);
+  }, [appendLogLine, hasDashboard]);
 
   async function clearLogSource(source: LogSource, scope: LogScopeSelection): Promise<void> {
     try {
@@ -303,7 +308,7 @@ export function App(): ReactElement {
       } else {
         failures.push(errorMessage(workspacesResult.reason, createTranslator(locale)('error.desktopService')));
       }
-      setBootError(updateInstallTransitionRef.current || failures.length === 0 ? null : failures.join(' · '));
+      setBootError(updateInstallTransitionRef.current ? null : formatBootFailureMessages(failures));
     } finally {
       refreshBusyRef.current = false;
     }
@@ -1032,18 +1037,12 @@ export function App(): ReactElement {
     return (
       <>
         <div className="app-interaction-root" inert={installBusy ? true : undefined} aria-hidden={installBusy ? true : undefined}>
-          <div className="boot-screen">
-            {bootError === null ? t('app.loading') : (
-              <div className="boot-recovery" role="alert">
-                <strong>{t('app.bootFailed')}</strong>
-                <p>{bootError}</p>
-                <div className="inline-actions">
-                  <ActionButton type="button" onClick={() => { void refresh(); }}>{t('action.retry')}</ActionButton>
-                  <ActionButton type="button" onClick={() => { void popOutLogViewer(); }}>{t('app.openLogs')}</ActionButton>
-                </div>
-              </div>
-            )}
-          </div>
+          <BootScreen
+            locale={locale}
+            bootError={bootError}
+            onRetry={() => { void refresh(); }}
+            onOpenLogs={() => { void popOutLogViewer(); }}
+          />
         </div>
         <GlobalInstallProgressModal locale={locale} activity={blockingInstallActivity} />
       </>

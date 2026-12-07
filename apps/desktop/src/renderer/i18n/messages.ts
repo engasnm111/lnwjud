@@ -1,5 +1,6 @@
 import nativeRelease from '../features/release-notes/v6.0.0.json' with { type: 'json' };
 import patch602Release from '../features/release-notes/v6.0.2.json' with { type: 'json' };
+import patch603Release from '../features/release-notes/v6.0.3.json' with { type: 'json' };
 
 export type MessageKey = keyof typeof th;
 
@@ -942,6 +943,12 @@ export const th = {
   'whatsNew.category.office': 'Office และ Microsoft 365',
   'whatsNew.category.safety': 'ความปลอดภัยและความพร้อมใช้งาน',
   'whatsNew.category.experience': 'ประสบการณ์ใช้งาน',
+  'whatsNew.603.singleInstanceActivation.title': patch603Release.entries.singleInstanceActivation.th.title,
+  'whatsNew.603.singleInstanceActivation.description': patch603Release.entries.singleInstanceActivation.th.description,
+  'whatsNew.603.startupProfileResilience.title': patch603Release.entries.startupProfileResilience.th.title,
+  'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.th.description,
+  'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.th.title,
+  'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.th.description,
   'whatsNew.602.portableMigration.title': patch602Release.entries.portableMigration.th.title,
   'whatsNew.602.portableMigration.description': patch602Release.entries.portableMigration.th.description,
   'whatsNew.602.updaterFixes.title': patch602Release.entries.updaterFixes.th.title,
@@ -2219,6 +2226,12 @@ export const en = {
   'whatsNew.category.office': 'Office & Microsoft 365',
   'whatsNew.category.safety': 'Safety & readiness',
   'whatsNew.category.experience': 'Experience',
+  'whatsNew.603.singleInstanceActivation.title': patch603Release.entries.singleInstanceActivation.en.title,
+  'whatsNew.603.singleInstanceActivation.description': patch603Release.entries.singleInstanceActivation.en.description,
+  'whatsNew.603.startupProfileResilience.title': patch603Release.entries.startupProfileResilience.en.title,
+  'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.en.description,
+  'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.en.title,
+  'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.en.description,
   'whatsNew.602.portableMigration.title': patch602Release.entries.portableMigration.en.title,
   'whatsNew.602.portableMigration.description': patch602Release.entries.portableMigration.en.description,
   'whatsNew.602.updaterFixes.title': patch602Release.entries.updaterFixes.en.title,

@@ -136,6 +136,31 @@ EOF
     chmod 0755 "$1"
 }
 
+create_macos_dmg() {
+    local source_dir="$1"
+    local volume_name="$2"
+    local target_dmg="$3"
+    local log_file="$work/hdiutil-create.log"
+    local attempt=1
+    while [ "$attempt" -le 5 ]; do
+        rm -f "$target_dmg" "$log_file"
+        if hdiutil create -srcfolder "$source_dir" -volname "$volume_name" -format UDZO "$target_dmg" >"$log_file" 2>&1; then
+            cat "$log_file"
+            rm -f "$log_file"
+            return 0
+        fi
+        cat "$log_file" >&2
+        if ! grep -qi 'Resource busy' "$log_file" || [ "$attempt" -eq 5 ]; then
+            rm -f "$log_file"
+            return 1
+        fi
+        printf 'hdiutil create hit transient Resource busy (attempt %s/5); retrying...\n' "$attempt" >&2
+        sleep $((attempt * 2))
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
 case "$platform" in
     Linux)
         glibc_version=$(LC_ALL=C readelf --version-info -- "$runtime" "$desktop" | \
@@ -293,7 +318,7 @@ EOF
         codesign --verify --deep --strict "$app"
         dmg_path="$output/lnwjud-$version-$architecture$suffix.dmg"
         zip_path="$output/lnwjud-$version-$architecture$suffix.zip"
-        hdiutil create -srcfolder "$work/dmg-root" -volname lnwjud -format UDZO "$dmg_path"
+        create_macos_dmg "$work/dmg-root" lnwjud "$dmg_path"
         if [ "$signing_mode" = developer-id ]; then
             codesign --force --timestamp --keychain "$macos_keychain" --sign "$signing_identity" "$dmg_path"
             notary_args=()
