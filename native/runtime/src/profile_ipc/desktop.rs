@@ -523,22 +523,42 @@ mod tests {
         );
         let credential = crate::profile_ipc::seal_token(&token)?;
         let digest = token_digest(&token)?;
-        std::fs::write(
-            dir.path().join(RUNTIME_MARKER),
-            serde_json::to_vec(&serde_json::json!({
+        let marker_path = dir.path().join(RUNTIME_MARKER);
+        let mut staged = tempfile::NamedTempFile::new_in(dir.path())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        serde_json::to_writer(
+            staged.as_file_mut(),
+            &serde_json::json!({
                 "port": port,
                 "credential": credential,
-            }))
-            .map_err(|_| RuntimeError::Unavailable)?,
-        )?;
+            }),
+        )
+        .map_err(|_| RuntimeError::Unavailable)?;
+        staged.persist(&marker_path).map_err(|error| error.error)?;
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_counter = Arc::clone(&hits);
         let hit = Arc::new(tokio::sync::Notify::new());
         let hit_signal = Arc::clone(&hit);
+        let shutdown_signal = Arc::clone(&hit);
+        let marker_for_handler = marker_path.clone();
         let app = axum::Router::new()
             .route(
                 "/desktop",
                 axum::routing::get(move || {
+                    let hits_counter = Arc::clone(&hits_counter);
                     let hit_signal = Arc::clone(&hit_signal);
+                    let marker_for_handler = marker_for_handler.clone();
                     async move {
+                        hits_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // Remove the marker so subsequent retries deterministically become Unreachable.
+                        let _ = std::fs::remove_file(&marker_for_handler);
                         hit_signal.notify_one();
                         owner_occupied().await
                     }
@@ -546,11 +566,11 @@ mod tests {
             )
             .layer(axum::middleware::from_fn_with_state(digest, authorize_peer));
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let shutdown = tokio::spawn(async move {
-            hit.notified().await;
-            server.abort();
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = timeout(Duration::from_secs(2), shutdown_signal.notified()).await;
+                })
+                .await;
         });
 
         let bridge = DesktopBridge::new(dir.path());
@@ -558,7 +578,13 @@ mod tests {
             Ok(_) => panic!("expected desktop-owner conflict"),
             Err(error) => error,
         };
-        let _ = shutdown.await;
+        hit.notify_one();
+        let _ = timeout(Duration::from_secs(2), server).await;
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "owner endpoint must be hit once before later retries become unreachable"
+        );
         assert_eq!(
             error.to_string(),
             "Another lnwjud Desktop window already owns this profile"
