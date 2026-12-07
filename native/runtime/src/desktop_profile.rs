@@ -87,9 +87,24 @@ pub fn default_root() -> Result<PathBuf> {
 }
 
 pub fn start_minimized(data_path: &Path) -> bool {
-    Store::open(data_path)
+    let database = data_path.join(DATABASE_NAME);
+    if !fs::symlink_metadata(&database)
+        .as_ref()
+        .is_ok_and(is_regular)
+    {
+        return false;
+    }
+    let Ok(connection) = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let _ = connection.busy_timeout(std::time::Duration::from_millis(250));
+    let _ = connection.pragma_update(None, "trusted_schema", "OFF");
+    crate::store::setting_from(&connection, "start_minimized")
         .ok()
-        .and_then(|store| store.setting("start_minimized").ok().flatten())
+        .flatten()
         .as_deref()
         == Some("true")
 }
@@ -248,10 +263,21 @@ fn lock_profile_preparation(root: &Path) -> Result<File> {
         .write(true)
         .read(true)
         .open(root.join("prepare-profile.lock"))?;
-    lock.try_lock().map_err(|_| {
-        RuntimeError::Conflict("Another process is preparing this profile".to_owned())
-    })?;
-    Ok(lock)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(RuntimeError::Conflict(
+                    "Another process is preparing this profile".to_owned(),
+                ));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
 }
 
 pub(crate) fn lock_profile_host(data: &Path) -> Result<File> {
@@ -261,10 +287,11 @@ pub(crate) fn lock_profile_host(data: &Path) -> Result<File> {
         .write(true)
         .read(true)
         .open(data.join(PROFILE_HOST_LOCK))?;
-    lock.try_lock().map_err(|_| {
-        RuntimeError::Conflict("A native runtime already owns this profile".to_owned())
-    })?;
-    Ok(lock)
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(RuntimeError::ProfileLocked),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 fn choose_source(root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -419,6 +446,34 @@ mod tests {
         let fresh = initialize_fresh(&fresh_root)?;
         assert_eq!(fresh.source, None);
         assert_eq!(Store::open(&fresh.data_path)?.list_workspaces()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn start_minimized_reads_without_creating_database_and_prep_lock_retries() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let empty = sandbox.path().join("empty");
+        fs::create_dir_all(&empty)?;
+        assert!(!start_minimized(&empty));
+        assert!(!empty.join(DATABASE_NAME).exists());
+
+        let store = Store::open(&empty)?;
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "start_minimized", "true")?;
+        }
+        assert!(start_minimized(&empty));
+
+        let prep_root = sandbox.path().join("prep");
+        fs::create_dir_all(&prep_root)?;
+        let held = lock_profile_preparation(&prep_root)?;
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let reacquired = lock_profile_preparation(&prep_root)?;
+        drop(reacquired);
+        releaser.join().unwrap();
         Ok(())
     }
 }

@@ -153,6 +153,41 @@ impl Profile {
         self.data_root.as_deref().or(self.data_path.as_deref())
     }
 
+    pub fn instance_lock_dir(&self) -> lnwjud_runtime::Result<PathBuf> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(data) = &self.staged_app_profile {
+            let resolved = desktop_profile::resolve_app_update_profile(data)?;
+            #[cfg(windows)]
+            if let Some(root) = &self.portable_root {
+                desktop_profile::initialize_windows_portable(root)?;
+                return Ok(std::fs::canonicalize(root.join("profiles"))?);
+            }
+            let lock_root = resolved.parent().and_then(Path::parent).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "staged app profile has no lock root",
+                )
+            })?;
+            return Ok(std::fs::canonicalize(lock_root)?);
+        }
+        #[cfg(windows)]
+        if let Some(root) = &self.portable_root {
+            desktop_profile::initialize_windows_portable(root)?;
+            return Ok(std::fs::canonicalize(root.join("profiles"))?);
+        }
+        if let Some(data) = &self.data_path {
+            std::fs::create_dir_all(data)?;
+            return Ok(std::fs::canonicalize(data)?);
+        }
+        if let Some(root) = &self.data_root {
+            std::fs::create_dir_all(root)?;
+            return Ok(std::fs::canonicalize(root)?);
+        }
+        let root = desktop_profile::default_root()?;
+        std::fs::create_dir_all(&root)?;
+        Ok(std::fs::canonicalize(root)?)
+    }
+
     pub fn can_prompt_legacy_choice(&self) -> bool {
         let non_default_target = {
             #[cfg(windows)]
@@ -246,4 +281,57 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .persist_noclobber(path)
         .map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_lock_dir_isolates_explicit_profile_targets() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let data_root = sandbox.path().join("root");
+        let args = Args::parse_from([
+            "lnwjud".as_ref(),
+            "--data-root".as_ref(),
+            data_root.as_os_str(),
+        ]);
+        assert_eq!(
+            args.profile.instance_lock_dir().unwrap(),
+            std::fs::canonicalize(&data_root).unwrap()
+        );
+
+        let data_path = sandbox.path().join("direct");
+        let args = Args::parse_from([
+            "lnwjud".as_ref(),
+            "--data-path".as_ref(),
+            data_path.as_os_str(),
+        ]);
+        assert_eq!(
+            args.profile.instance_lock_dir().unwrap(),
+            std::fs::canonicalize(&data_path).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn instance_lock_dir_uses_portable_profiles_directory() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let portable_root = sandbox.path().join("lnwjud-portable");
+        std::fs::create_dir_all(&portable_root).unwrap();
+        std::fs::write(
+            portable_root.join("portable-layout.txt"),
+            b"lnwjud-portable-v1",
+        )
+        .unwrap();
+        let args = Args::parse_from([
+            "lnwjud".as_ref(),
+            "--portable-root".as_ref(),
+            portable_root.as_os_str(),
+        ]);
+        assert_eq!(
+            args.profile.instance_lock_dir().unwrap(),
+            std::fs::canonicalize(portable_root.join("profiles")).unwrap()
+        );
+    }
 }

@@ -756,6 +756,16 @@ Section "Uninstall"
     IfFileExists "$INSTDIR\native\rollback\desktop\lnwjud.lnk" +2
     Goto rollback_failed
   ${EndIf}
+  ClearErrors
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "lnwjud"
+  ${IfNot} ${Errors}
+    StrLen $1 '$\"$INSTDIR\'
+    StrCpy $2 $0 $1
+    ${If} $2 == '$\"$INSTDIR\'
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "lnwjud"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
   nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --restore-windows-stdio "$INSTDIR"'
   Pop $0
   StrCmp $0 "0" 0 rollback_failed

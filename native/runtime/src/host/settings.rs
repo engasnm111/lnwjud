@@ -669,11 +669,51 @@ fn apply_launch_at_startup(enabled: bool) -> Result<()> {
         .0;
     if enabled {
         let desktop = desktop_executable()?;
-        current.set_value("lnwjud", &format!("\"{}\"", desktop.display()))?;
+        let command = desktop_startup_command_for(&desktop)?;
+        current.set_value("lnwjud", &command)?;
     } else if current.get_value::<String, _>("lnwjud").is_ok() {
         current.delete_value("lnwjud")?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn sync_installed_launch_at_startup(store: &Store) {
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE},
+    };
+
+    if store.setting("launch_at_startup").ok().flatten().as_deref() != Some("true") {
+        return;
+    }
+    let Ok(desktop) = desktop_executable() else {
+        return;
+    };
+    let Some(install_root) = installation_root_from_desktop(&desktop) else {
+        return;
+    };
+    let Ok(expected) = desktop_startup_command_for(&desktop) else {
+        return;
+    };
+    let Ok(run_key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        KEY_QUERY_VALUE | KEY_SET_VALUE,
+    ) else {
+        return;
+    };
+    let Ok(existing) = run_key.get_value::<String, _>("lnwjud") else {
+        return;
+    };
+    let Some(existing_exe) = extract_run_executable(&existing) else {
+        return;
+    };
+    let existing_exe = dunce::canonicalize(existing_exe).unwrap_or_else(|_| existing_exe.to_path_buf());
+    if existing != expected
+        && crate::windows_processes::contained_image(&existing_exe, &install_root)
+    {
+        let _ = run_key.set_value("lnwjud", &expected);
+    }
 }
 
 #[cfg(not(windows))]
@@ -692,12 +732,70 @@ fn desktop_executable() -> Result<std::path::PathBuf> {
         directory.join("desktop").join("lnwjud.exe"),
     ] {
         if candidate.is_file() {
-            return Ok(candidate);
+            return Ok(dunce::canonicalize(&candidate).unwrap_or(candidate));
         }
     }
     Err(RuntimeError::Input(
         "The desktop executable could not be located for Start with the host".to_owned(),
     ))
+}
+
+#[cfg(windows)]
+fn desktop_startup_command_for(desktop: &Path) -> Result<String> {
+    let desktop = dunce::canonicalize(desktop).unwrap_or_else(|_| desktop.to_path_buf());
+    let portable_root = installation_root_from_desktop(&desktop)
+        .filter(|root| crate::windows_deploy::portable_layout(root).unwrap_or(false));
+    Ok(format_windows_startup_command(
+        &desktop,
+        portable_root.as_deref(),
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn installation_root_from_desktop(desktop: &Path) -> Option<std::path::PathBuf> {
+    let dir = desktop.parent()?;
+    let slot = dir.parent()?;
+    let releases = slot.parent()?;
+    let native = releases.parent()?;
+    if !dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("desktop"))
+        || !releases
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("releases"))
+        || !native
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("native"))
+    {
+        return None;
+    }
+    native.parent().map(Path::to_path_buf)
+}
+
+#[cfg(any(windows, test))]
+fn format_windows_startup_command(desktop: &Path, portable_root: Option<&Path>) -> String {
+    match portable_root {
+        Some(root) => format!(
+            "\"{}\" --portable-root \"{}\"",
+            desktop.display(),
+            root.display()
+        ),
+        None => format!("\"{}\"", desktop.display()),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn extract_run_executable(command: &str) -> Option<&Path> {
+    let trimmed = command.trim_start();
+    let executable = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"')?.0
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    (!executable.is_empty()).then(|| Path::new(executable))
 }
 
 #[cfg(test)]
@@ -822,6 +920,44 @@ mod policy_tests {
         set_stdio_policy(&store, ProfileName::Safe, false, vec![])?;
         require_stdio_workspace_allowed(&store, &other)?;
         Ok(())
+    }
+
+    #[test]
+    fn windows_startup_command_formats_installed_and_portable_modes() {
+        let installed_root = Path::new("installed-root");
+        let installed_exe = installed_root
+            .join("native")
+            .join("releases")
+            .join("6.0.3-aaa-bbb")
+            .join("desktop")
+            .join("lnwjud.exe");
+        assert_eq!(
+            installation_root_from_desktop(&installed_exe).as_deref(),
+            Some(installed_root)
+        );
+        assert_eq!(
+            format_windows_startup_command(&installed_exe, None),
+            format!("\"{}\"", installed_exe.display())
+        );
+
+        let portable_root = Path::new("portable-root");
+        let portable_exe = portable_root
+            .join("native")
+            .join("releases")
+            .join("6.0.3-aaa-bbb")
+            .join("desktop")
+            .join("lnwjud.exe");
+        let formatted = format_windows_startup_command(&portable_exe, Some(portable_root));
+        assert_eq!(
+            formatted,
+            format!(
+                "\"{}\" --portable-root \"{}\"",
+                portable_exe.display(),
+                portable_root.display()
+            )
+        );
+        assert_eq!(extract_run_executable(&formatted), Some(portable_exe.as_path()));
+        assert_eq!(extract_run_executable("\"\""), None);
     }
 }
 

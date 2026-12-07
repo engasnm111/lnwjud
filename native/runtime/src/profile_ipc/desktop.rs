@@ -75,10 +75,17 @@ pub(super) async fn authorize_peer(
     }
     let proof = make_proof(&key, b"owner", nonce);
     let mut response = next.run(request).await;
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+    if matches!(
+        response.status(),
+        StatusCode::SWITCHING_PROTOCOLS | StatusCode::NOT_FOUND | StatusCode::CONFLICT
+    ) {
         response.headers_mut().insert(PEER_PROOF, proof);
     }
     response
+}
+
+pub(super) async fn owner_occupied() -> Response {
+    StatusCode::NOT_FOUND.into_response()
 }
 
 fn peer_nonce(headers: &HeaderMap) -> Option<&[u8; 24]> {
@@ -129,7 +136,25 @@ pub(super) async fn upgrade(
 }
 
 async fn serve_attached(control: &DesktopControl, mut socket: WebSocket) -> bool {
-    while let Some(Ok(message)) = socket.recv().await {
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive.tick().await;
+    loop {
+        let message = tokio::select! {
+            incoming = socket.recv() => match incoming {
+                Some(Ok(message)) => message,
+                _ => break,
+            },
+            _ = keepalive.tick() => {
+                if !matches!(
+                    timeout(Duration::from_secs(5), socket.send(Message::Ping(Vec::new().into()))).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+                continue;
+            }
+        };
         let bytes = match message {
             Message::Binary(bytes) => bytes,
             Message::Close(_) => break,
@@ -173,6 +198,12 @@ async fn serve_attached(control: &DesktopControl, mut socket: WebSocket) -> bool
     false
 }
 
+enum AttachFailure {
+    DesktopOwner,
+    DesktopAlreadyAttached,
+    Unreachable,
+}
+
 enum Backend {
     Owner(Broker),
     Attached(Box<WebSocketStream<TcpStream>>),
@@ -194,25 +225,44 @@ impl<'a> DesktopBridge<'a> {
     }
 
     async fn connect(&self) -> Result<Backend> {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        self.connect_with_deadline(Duration::from_secs(10)).await
+    }
+
+    async fn connect_with_deadline(&self, wait: Duration) -> Result<Backend> {
+        let deadline = Instant::now() + wait;
+        let mut last_failure = AttachFailure::Unreachable;
         loop {
-            match ProfileHost::open(self.data_path) {
+            let backoff = match ProfileHost::open(self.data_path) {
                 Ok(profile) => {
                     return Ok(Backend::Owner(Broker::start(profile, None, false).await?));
                 }
-                Err(RuntimeError::Conflict(_)) => {
-                    if let Ok(socket) = attached_socket(self.data_path).await {
-                        return Ok(Backend::Attached(Box::new(socket)));
+                Err(RuntimeError::ProfileLocked) => match attached_socket(self.data_path).await {
+                    Ok(socket) => return Ok(Backend::Attached(Box::new(socket))),
+                    Err(failure) => {
+                        if !matches!(failure, AttachFailure::Unreachable) {
+                            // Never let a later transient timeout overwrite a verified owner conflict.
+                            last_failure = failure;
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_millis(100)
+                        }
                     }
-                }
+                },
                 Err(error) => return Err(error),
-            }
+            };
             if Instant::now() >= deadline {
-                return Err(RuntimeError::Conflict(
-                    "Could not attach to the owner of this profile".to_owned(),
-                ));
+                let message = match last_failure {
+                    AttachFailure::DesktopOwner => {
+                        "Another lnwjud Desktop window already owns this profile"
+                    }
+                    AttachFailure::DesktopAlreadyAttached => {
+                        "Another lnwjud Desktop window is already attached to this profile"
+                    }
+                    AttachFailure::Unreachable => "Could not attach to the owner of this profile",
+                };
+                return Err(RuntimeError::Conflict(message.to_owned()));
             }
-            sleep(Duration::from_millis(100)).await;
+            sleep(backoff).await;
         }
     }
 
@@ -231,6 +281,7 @@ impl<'a> DesktopBridge<'a> {
         }
         let prepares_update = matches!(&frame, DesktopRequest::PrepareAppUpdate { .. });
         let cancels_update = matches!(&frame, DesktopRequest::CancelAppUpdate { .. });
+        let request_timeout = forward_timeout(&frame);
         let result = match self.backend.as_mut().expect("backend established") {
             Backend::Owner(broker) => {
                 return Ok(broker
@@ -241,7 +292,9 @@ impl<'a> DesktopBridge<'a> {
                     .desktop_request(frame)
                     .await);
             }
-            Backend::Attached(socket) => forward(socket, frame.id(), bytes).await,
+            Backend::Attached(socket) => {
+                forward(socket, frame.id(), bytes, request_timeout).await
+            }
         };
         if result.as_ref().is_ok_and(|reply| reply["value"] == true) {
             if prepares_update {
@@ -308,37 +361,81 @@ impl<'a> DesktopBridge<'a> {
     }
 }
 
-async fn attached_socket(profile: &Path) -> Result<WebSocketStream<TcpStream>> {
-    let marker = read_marker(&profile.join(RUNTIME_MARKER))?;
-    let token = unseal_token(&marker.credential)?;
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &token_digest(&token)?);
-    let mut request = format!("ws://127.0.0.1:{}/desktop", marker.port)
-        .into_client_request()
-        .map_err(|_| RuntimeError::Unavailable)?;
+fn forward_timeout(frame: &DesktopRequest) -> Duration {
+    match frame {
+        DesktopRequest::InstallRemoteMcpProvider { .. } => Duration::from_secs(210),
+        DesktopRequest::StartTunnel { .. }
+        | DesktopRequest::StopTunnel { .. }
+        | DesktopRequest::StartRemoteMcp { .. }
+        | DesktopRequest::StopRemoteMcp { .. }
+        | DesktopRequest::StopMcp { .. }
+        | DesktopRequest::PrepareAppUpdate { .. }
+        | DesktopRequest::InstallPdfProvider { .. } => Duration::from_secs(90),
+        _ => Duration::from_secs(45),
+    }
+}
+
+async fn attached_socket(
+    profile: &Path,
+) -> std::result::Result<WebSocketStream<TcpStream>, AttachFailure> {
+    let Ok(marker) = read_marker(&profile.join(RUNTIME_MARKER)) else {
+        return Err(AttachFailure::Unreachable);
+    };
+    let Ok(token) = unseal_token(&marker.credential) else {
+        return Err(AttachFailure::Unreachable);
+    };
+    let Ok(digest) = token_digest(&token) else {
+        return Err(AttachFailure::Unreachable);
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &digest);
+    let Ok(mut request) = format!("ws://127.0.0.1:{}/desktop", marker.port).into_client_request()
+    else {
+        return Err(AttachFailure::Unreachable);
+    };
     // Authenticate both peers before sending any desktop command data.
-    let nonce = *peer_nonce(request.headers()).ok_or(RuntimeError::Unavailable)?;
+    let Some(nonce) = peer_nonce(request.headers()).copied() else {
+        return Err(AttachFailure::Unreachable);
+    };
     request
         .headers_mut()
         .insert(PEER_PROOF, make_proof(&key, b"desktop", &nonce));
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_DESKTOP_REPLY_BYTES))
         .max_frame_size(Some(MAX_DESKTOP_REPLY_BYTES));
-    timeout(Duration::from_millis(500), async {
-        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, marker.port)).await?;
+    timeout(Duration::from_millis(1500), async {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, marker.port))
+            .await
+            .map_err(|_| AttachFailure::Unreachable)?;
         let (socket, response) = client_async_with_config(request, stream, Some(config))
             .await
-            .map_err(|_| RuntimeError::Unavailable)?;
+            .map_err(|error| match error {
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if matches_proof(&key, b"owner", &nonce, response.headers()) =>
+                {
+                    match response.status() {
+                        StatusCode::NOT_FOUND => AttachFailure::DesktopOwner,
+                        StatusCode::CONFLICT => AttachFailure::DesktopAlreadyAttached,
+                        _ => AttachFailure::Unreachable,
+                    }
+                }
+                _ => AttachFailure::Unreachable,
+            })?;
         if !matches_proof(&key, b"owner", &nonce, response.headers()) {
-            return Err(RuntimeError::Unavailable);
+            return Err(AttachFailure::Unreachable);
         }
         Ok(socket)
     })
     .await
-    .map_err(|_| RuntimeError::Unavailable)?
+    .unwrap_or(Err(AttachFailure::Unreachable))
 }
 
-async fn forward(socket: &mut WebSocketStream<TcpStream>, id: u64, bytes: &[u8]) -> Result<Value> {
-    let response = timeout(Duration::from_secs(30), async {
+async fn forward(
+    socket: &mut WebSocketStream<TcpStream>,
+    id: u64,
+    bytes: &[u8],
+    deadline: Duration,
+) -> Result<Value> {
+    let response = timeout(deadline, async {
         socket
             .send(ClientMessage::Binary(bytes.to_vec().into()))
             .await
@@ -348,6 +445,9 @@ async fn forward(socket: &mut WebSocketStream<TcpStream>, id: u64, bytes: &[u8])
                 ClientMessage::Binary(bytes) => {
                     let reply: Value = serde_json::from_slice(&bytes).ok()?;
                     return (reply.get("requestId")?.as_u64()? == id).then_some(reply);
+                }
+                ClientMessage::Ping(payload) => {
+                    let _ = socket.send(ClientMessage::Pong(payload)).await;
                 }
                 ClientMessage::Close(_) => return None,
                 _ => {}
@@ -361,4 +461,128 @@ async fn forward(socket: &mut WebSocketStream<TcpStream>, id: u64, bytes: &[u8])
             "Lost the shared profile connection. Refresh before retrying this command.".to_owned(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[tokio::test]
+    async fn non_lock_conflicts_surface_immediately_without_attach_mask() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Connection::open(dir.path().join(crate::store::DATABASE_NAME))?;
+        db.execute_batch("CREATE TABLE legacy_only (id INTEGER);")?;
+        drop(db);
+
+        let mut bridge = DesktopBridge::new(dir.path());
+        let bytes = br#"{"command":"snapshot","requestId":1}"#;
+        let result = timeout(
+            Duration::from_secs(1),
+            bridge.request(DesktopRequest::decode(bytes)?, bytes),
+        )
+        .await
+        .expect("legacy DB conflict must fail immediately without waiting 10s");
+        match result {
+            Err(RuntimeError::Conflict(message)) => {
+                assert!(message.contains("legacy database"), "{message}");
+            }
+            other => panic!("expected legacy database Conflict, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_owner_conflict_reports_desktop_owner_instead_of_generic_attach() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let owner = Broker::start(ProfileHost::open(dir.path())?, None, false).await?;
+        let bridge = DesktopBridge::new(dir.path());
+        let error = match bridge.connect_with_deadline(Duration::from_millis(350)).await {
+            Ok(_) => panic!("expected desktop-owner conflict"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "Another lnwjud Desktop window already owns this profile"
+        );
+        owner.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_owner_conflict_survives_a_later_unreachable_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _lock = crate::desktop_profile::lock_profile_host(dir.path())?;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let credential = crate::profile_ipc::seal_token(&token)?;
+        let digest = token_digest(&token)?;
+        std::fs::write(
+            dir.path().join(RUNTIME_MARKER),
+            serde_json::to_vec(&serde_json::json!({
+                "port": port,
+                "credential": credential,
+            }))
+            .map_err(|_| RuntimeError::Unavailable)?,
+        )?;
+        let hit = Arc::new(tokio::sync::Notify::new());
+        let hit_signal = Arc::clone(&hit);
+        let app = axum::Router::new()
+            .route(
+                "/desktop",
+                axum::routing::get(move || {
+                    let hit_signal = Arc::clone(&hit_signal);
+                    async move {
+                        hit_signal.notify_one();
+                        owner_occupied().await
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(digest, authorize_peer));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let shutdown = tokio::spawn(async move {
+            hit.notified().await;
+            server.abort();
+        });
+
+        let bridge = DesktopBridge::new(dir.path());
+        let error = match bridge.connect_with_deadline(Duration::from_millis(450)).await {
+            Ok(_) => panic!("expected desktop-owner conflict"),
+            Err(error) => error,
+        };
+        let _ = shutdown.await;
+        assert_eq!(
+            error.to_string(),
+            "Another lnwjud Desktop window already owns this profile"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_bridge_attaches_when_stdio_owner_publishes_marker_asynchronously()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = ProfileHost::open(dir.path())?;
+        let data_path = dir.path().to_path_buf();
+        let owner_task = tokio::spawn(async move {
+            sleep(Duration::from_millis(300)).await;
+            Broker::start(profile, None, true).await
+        });
+        let mut bridge = DesktopBridge::new(&data_path);
+        let bytes = br#"{"command":"snapshot","requestId":1}"#;
+        let (reply, _) = bridge.request(DesktopRequest::decode(bytes)?, bytes).await?;
+        assert!(reply.get("value").is_some(), "{reply:?}");
+        bridge.close().await?;
+        let owner = owner_task.await.map_err(|_| RuntimeError::Unavailable)??;
+        owner.stop().await?;
+        Ok(())
+    }
 }

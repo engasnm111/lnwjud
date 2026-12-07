@@ -905,6 +905,12 @@ button.titlebar-whats-new {
   letter-spacing: 0.05em;
 }
 
+.window-container > .boot-screen {
+  flex: 1;
+  min-height: 0;
+  padding: 24px;
+}
+
 /* Work Log & Terminal Stream */
 .worklog-panel {
   display: flex;
