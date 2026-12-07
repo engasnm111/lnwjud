@@ -5,17 +5,18 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use directories::BaseDirs;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     Result, RuntimeError,
     migration::{StagedProfile, open_legacy, snapshot, stage_legacy_database, verify_backup},
-    store::DATABASE_NAME,
+    store::{APPLICATION_ID, DATABASE_NAME, SCHEMA_VERSION},
 };
 
 pub(crate) const CHECKPOINT_KEY: &str = "checkpoint-master.key";
@@ -30,6 +31,25 @@ pub(crate) fn default_legacy_tunnel_dir() -> Option<PathBuf> {
     Some(path)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProfileFlavor {
+    Legacy5x,
+    NativeSetup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyProfileSummary {
+    pub data_path: PathBuf,
+    pub flavor: ProfileFlavor,
+    pub recognized: bool,
+    pub latest_migration: Option<String>,
+    pub workspace_count: usize,
+    pub settings_count: usize,
+    pub modified_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyCandidate {
@@ -38,27 +58,48 @@ pub struct LegacyCandidate {
     pub latest_migration: Option<String>,
 }
 
-pub fn discover_legacy_profiles(custom_paths: &[PathBuf]) -> Result<Vec<LegacyCandidate>> {
-    let mut paths = custom_paths.to_vec();
-    if paths.is_empty() {
-        if let Some(path) = std::env::var_os("LNWJUD_DATA_PATH")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-        {
-            paths.push(path);
-        }
-
-        if let Some(dirs) = BaseDirs::new() {
-            paths.extend(
-                [dirs.data_dir(), dirs.data_local_dir(), dirs.config_dir()]
-                    .into_iter()
-                    .map(|base| base.join("lnwjud")),
-            );
-        }
+pub(crate) fn standard_legacy_search_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = std::env::var_os("LNWJUD_DATA_PATH")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        paths.push(path);
     }
 
+    if let Some(dirs) = BaseDirs::new() {
+        paths.extend(
+            [dirs.data_dir(), dirs.data_local_dir(), dirs.config_dir()]
+                .into_iter()
+                .map(|base| base.join("lnwjud")),
+        );
+    }
+    paths
+}
+
+pub fn discover_legacy_profiles(custom_paths: &[PathBuf]) -> Result<Vec<LegacyCandidate>> {
+    let summaries = discover_legacy_profile_summaries(custom_paths)?;
+    Ok(summaries
+        .into_iter()
+        .map(|summary| LegacyCandidate {
+            data_path: summary.data_path,
+            recognized: summary.recognized,
+            latest_migration: summary.latest_migration,
+        })
+        .collect())
+}
+
+pub fn discover_legacy_profile_summaries(
+    custom_paths: &[PathBuf],
+) -> Result<Vec<LegacyProfileSummary>> {
+    let paths = if custom_paths.is_empty() {
+        standard_legacy_search_paths()
+    } else {
+        custom_paths.to_vec()
+    };
+
     let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
+    let mut summaries = Vec::new();
     for data_path in paths {
         if !data_path.is_absolute() {
             return Err(RuntimeError::Input(
@@ -71,10 +112,14 @@ pub fn discover_legacy_profiles(custom_paths: &[PathBuf]) -> Result<Vec<LegacyCa
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
             Ok(metadata) if !is_regular(&metadata) => {
-                candidates.push(LegacyCandidate {
+                summaries.push(LegacyProfileSummary {
                     data_path,
+                    flavor: ProfileFlavor::Legacy5x,
                     recognized: false,
                     latest_migration: None,
+                    workspace_count: 0,
+                    settings_count: 0,
+                    modified_at_ms: None,
                 });
                 continue;
             }
@@ -84,22 +129,250 @@ pub fn discover_legacy_profiles(custom_paths: &[PathBuf]) -> Result<Vec<LegacyCa
         if !seen.insert(path.clone()) {
             continue;
         }
-        let latest_migration = open_legacy(&path.join(DATABASE_NAME))
-            .and_then(|db| {
-                Ok(
-                    db.query_row("SELECT max(id) FROM schema_migrations", [], |row| {
-                        row.get(0)
-                    })?,
-                )
-            })
-            .ok();
-        candidates.push(LegacyCandidate {
-            data_path: path,
-            recognized: latest_migration.is_some(),
-            latest_migration,
-        });
+        if let Some(summary) = inspect_profile_summary(&path, ProfileFlavor::Legacy5x, false)? {
+            summaries.push(summary);
+        }
     }
-    Ok(candidates)
+    Ok(summaries)
+}
+
+/// Inspect an existing installation profile database in strict read-only mode
+/// without creating sidecar files or mutating timestamps on the source directory.
+pub fn inspect_profile_summary(
+    data_path: &Path,
+    flavor_hint: ProfileFlavor,
+    allow_native: bool,
+) -> Result<Option<LegacyProfileSummary>> {
+    let database = data_path.join(DATABASE_NAME);
+    let metadata = match fs::symlink_metadata(&database) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if !is_regular(&metadata) => {
+            return Ok(Some(LegacyProfileSummary {
+                data_path: data_path.to_path_buf(),
+                flavor: flavor_hint,
+                recognized: false,
+                latest_migration: None,
+                workspace_count: 0,
+                settings_count: 0,
+                modified_at_ms: None,
+            }));
+        }
+        Ok(metadata) => metadata,
+    };
+
+    let modified_at_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok());
+
+    if let Ok(db) = open_readonly_sqlite(database.as_path()) {
+        let app_id: i64 = db
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .unwrap_or(-1);
+        if app_id == 0 {
+            let known_schema: bool = db
+                .query_row(
+                    "SELECT count(*) = 3 FROM sqlite_schema
+                     WHERE type = 'table' AND name IN ('schema_migrations', 'workspaces', 'settings')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            let has_initial: bool = known_schema
+                && db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE id = '001_initial')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+            if has_initial {
+                let latest_migration: Option<String> = db
+                    .query_row("SELECT max(id) FROM schema_migrations", [], |row| row.get(0))
+                    .ok();
+                let (workspace_count, settings_count) = count_profile_rows(&db);
+                return Ok(Some(LegacyProfileSummary {
+                    data_path: data_path.to_path_buf(),
+                    flavor: ProfileFlavor::Legacy5x,
+                    recognized: latest_migration.is_some(),
+                    latest_migration,
+                    workspace_count,
+                    settings_count,
+                    modified_at_ms,
+                }));
+            }
+        }
+
+        if allow_native && app_id == APPLICATION_ID {
+            let user_version: i64 = db
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap_or(0);
+            let known_tables: bool = db
+                .query_row(
+                    "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'table' AND name IN ('workspaces', 'settings')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if known_tables && (1..=SCHEMA_VERSION).contains(&user_version) {
+                let (workspace_count, settings_count) = count_profile_rows(&db);
+                return Ok(Some(LegacyProfileSummary {
+                    data_path: data_path.to_path_buf(),
+                    flavor: ProfileFlavor::NativeSetup,
+                    recognized: true,
+                    latest_migration: None,
+                    workspace_count,
+                    settings_count,
+                    modified_at_ms,
+                }));
+            }
+        }
+    }
+
+    Ok(Some(LegacyProfileSummary {
+        data_path: data_path.to_path_buf(),
+        flavor: flavor_hint,
+        recognized: false,
+        latest_migration: None,
+        workspace_count: 0,
+        settings_count: 0,
+        modified_at_ms,
+    }))
+}
+
+pub(crate) fn open_readonly_sqlite(
+    database: &Path,
+) -> std::result::Result<Connection, rusqlite::Error> {
+    let wal_exists = database.with_extension("sqlite-wal").exists();
+    let conn = if !wal_exists {
+        // Escape percent-encoding first so `?immutable=1` works cleanly on Windows & Unix paths
+        // without creating temporary `-shm` sidecars in cleanly closed source directories.
+        let mut raw = database.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            raw = raw.replace('\\', "/");
+        }
+        let escaped = raw
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        let uri = if cfg!(windows) {
+            format!("file:///{}?immutable=1", escaped.trim_start_matches('/'))
+        } else {
+            format!("file:{escaped}?immutable=1")
+        };
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .or_else(|_| {
+            Connection::open_with_flags(
+                database,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        })?
+    } else {
+        Connection::open_with_flags(
+            database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let _ = conn.pragma_update(None, "trusted_schema", "OFF");
+    let _ = crate::goals::configure_connection(&conn);
+    Ok(conn)
+}
+
+fn count_profile_rows(db: &Connection) -> (usize, usize) {
+    let has_archived: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name = 'archived_at')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    let workspaces: i64 = if has_archived {
+        db.query_row(
+            "SELECT count(*) FROM workspaces WHERE archived_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        db.query_row("SELECT count(*) FROM workspaces", [], |row| row.get(0))
+            .unwrap_or(0)
+    };
+    let settings: i64 = db
+        .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))
+        .unwrap_or(0);
+    (
+        usize::try_from(workspaces).unwrap_or(0),
+        usize::try_from(settings).unwrap_or(0),
+    )
+}
+
+pub fn discover_existing_installed_profiles(exclude_root: &Path) -> Result<Vec<LegacyProfileSummary>> {
+    let native_root = crate::desktop_profile::default_root().ok();
+    let search_paths = standard_legacy_search_paths();
+    discover_existing_installed_profiles_with(exclude_root, native_root.as_deref(), &search_paths)
+}
+
+pub(crate) fn discover_existing_installed_profiles_with(
+    exclude_root: &Path,
+    native_setup_root: Option<&Path>,
+    search_paths: &[PathBuf],
+) -> Result<Vec<LegacyProfileSummary>> {
+    let excluded = dunce::canonicalize(exclude_root).unwrap_or_else(|_| exclude_root.to_path_buf());
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+
+    if let Some(root) = native_setup_root
+        && let Ok(canonical_root) = dunce::canonicalize(root)
+        && !canonical_root.starts_with(&excluded)
+        && let Ok(Some(active)) = crate::desktop_profile::read_active(&canonical_root)
+        && let Ok(canonical_data) = dunce::canonicalize(&active.data_path)
+        && !canonical_data.starts_with(&excluded)
+        && seen.insert(canonical_data.clone())
+        && let Ok(Some(summary)) =
+            inspect_profile_summary(&canonical_data, ProfileFlavor::NativeSetup, true)
+        && summary.recognized
+        && (summary.workspace_count > 0 || summary.settings_count > 1)
+    {
+        results.push(summary);
+    }
+
+    for candidate_path in search_paths {
+        if !candidate_path.is_absolute() {
+            continue;
+        }
+        let Ok(canonical) = dunce::canonicalize(candidate_path) else {
+            continue;
+        };
+        if canonical.starts_with(&excluded) || !seen.insert(canonical.clone()) {
+            continue;
+        }
+        if let Ok(Some(summary)) =
+            inspect_profile_summary(&canonical, ProfileFlavor::Legacy5x, true)
+            && summary.recognized
+            && (summary.workspace_count > 0 || summary.settings_count > 0)
+        {
+            results.push(summary);
+        }
+    }
+
+    results.sort_by(|left, right| {
+        let left_native = matches!(left.flavor, ProfileFlavor::NativeSetup);
+        let right_native = matches!(right.flavor, ProfileFlavor::NativeSetup);
+        right_native
+            .cmp(&left_native)
+            .then_with(|| right.workspace_count.cmp(&left.workspace_count))
+            .then_with(|| right.modified_at_ms.cmp(&left.modified_at_ms))
+            .then_with(|| right.settings_count.cmp(&left.settings_count))
+    });
+    Ok(results)
 }
 
 #[derive(Debug, Serialize)]
@@ -472,7 +745,7 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn hash_backup(path: &Path) -> Result<String> {
+pub(crate) fn hash_backup(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];

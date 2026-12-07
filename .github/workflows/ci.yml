@@ -717,6 +717,391 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  native-production-release:
+    name: Native Production Release (${{ matrix.platform }}-${{ matrix.arch }})
+    if: ${{ !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-2025
+            platform: win32
+            arch: x64
+            rust_target: x86_64-pc-windows-msvc
+          - name: macOS arm64
+            os: macos-15
+            platform: darwin
+            arch: arm64
+            rust_target: aarch64-apple-darwin
+          - name: macOS x64
+            os: macos-15-intel
+            platform: darwin
+            arch: x64
+            rust_target: x86_64-apple-darwin
+          - name: Linux x64
+            os: ubuntu-24.04
+            platform: linux
+            arch: x64
+            rust_target: x86_64-unknown-linux-gnu
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            rust_target: aarch64-unknown-linux-gnu
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.local-artifacts/native-prod-target
+      CARGO_BUILD_JOBS: '2'
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      LNWJUD_DESKTOP_RELEASE_READY: '1'
+      LNWJUD_RUST_TARGET: ${{ matrix.rust_target }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Initialize native production root
+        shell: pwsh
+        run: |
+          $prodRoot = Join-Path $env:RUNNER_TEMP 'lnwjud-prod'
+          New-Item -ItemType Directory -Path $prodRoot -Force | Out-Null
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "LNWJUD_PROD_ROOT=$prodRoot"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Setup pnpm 10.15.0
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: '10.15.0'
+          run_install: false
+
+      - name: Install Linux Tauri and packaging prerequisites
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 ripgrep
+          printf '%s\n' 'CFLAGS=-DSHA1DC_FORCE_ALIGNED_ACCESS' >> "$GITHUB_ENV"
+
+      - name: Setup .NET 8 containment compiler
+        if: runner.os == 'Windows'
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $channel = [regex]::Match((Get-Content -LiteralPath native/runtime/rust-toolchain.toml -Raw), '(?m)^channel = "([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+          if (-not $channel) { throw 'The Rust toolchain version is missing.' }
+          rustup toolchain install $channel --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $compiler = rustc "+$channel" -vV
+          if ($compiler -notcontains "host: $env:LNWJUD_RUST_TARGET") { throw 'This runner does not match the native target.' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel"
+
+      - name: Build native renderer and workspace prerequisites
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter '@lnwjud/ipc-contracts...' --filter '@lnwjud/shared...' --filter '@lnwjud/storage...' build
+          pnpm --filter @lnwjud/desktop build:renderer:native
+
+      - name: Build and pin Windows containment payload
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $containment = Join-Path $env:LNWJUD_PROD_ROOT 'containment'
+          New-Item -ItemType Directory -Path $containment -Force | Out-Null
+          & scripts/build-windows-containment-helper.ps1 -OutputDirectory $containment
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $helper = Get-Item -LiteralPath (Join-Path $containment 'lnwjud-containment.exe')
+          $helperSha = (Get-FileHash -LiteralPath $helper.FullName).Hash.ToLowerInvariant()
+          $pinSha = (Get-FileHash -LiteralPath (Join-Path $containment 'lnwjud-containment-pin.node')).Hash.ToLowerInvariant()
+          $manifestSha = (Get-FileHash -LiteralPath (Join-Path $containment 'manifest.json')).Hash.ToLowerInvariant()
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @(
+            "LNWJUD_CONTAINMENT_HELPER_SHA256=$helperSha",
+            "LNWJUD_CONTAINMENT_HELPER_BYTES=$($helper.Length)",
+            "LNWJUD_CONTAINMENT_PIN_SHA256=$pinSha",
+            "LNWJUD_CONTAINMENT_MANIFEST_SHA256=$manifestSha",
+            "LNWJUD_PROD_CONTAINMENT=$containment"
+          )
+
+      - name: Verify Windows containment helper suite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet build native/windows-containment-helper/tests/ContainmentNativeTests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fixture = 'native/windows-containment-helper/tests/bin/Release/net8.0/win-x64/ContainmentNativeTests.exe'
+          & $fixture upgrade-idle-missing-store-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $fixture attempt-history-capacity-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $fixture attempt-history-rpc-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and test release-ready Rust binaries
+        shell: bash
+        run: |
+          cargo test --locked --release --manifest-path native/runtime/Cargo.toml
+          cargo test --locked --release --manifest-path native/desktop/Cargo.toml
+          cargo build --locked --release --manifest-path native/runtime/Cargo.toml --bin lnwjud-runtime
+          cargo build --locked --release --manifest-path native/desktop/Cargo.toml --bin lnwjud
+
+      - name: Verify installed protected Windows containment service
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'The installed-service fixture requires a disposable GitHub-hosted Windows runner.'
+          }
+          if (Get-Service -Name LnwjudContainment -ErrorAction SilentlyContinue) {
+            throw 'A containment service already exists; refusing to replace it.'
+          }
+          $root = Join-Path $env:ProgramFiles ("lnwjud-prod-ci-" + [Guid]::NewGuid().ToString('N'))
+          $runtime = Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud-runtime.exe'
+          & $runtime --verify-windows-containment $env:LNWJUD_PROD_CONTAINMENT
+          if ($LASTEXITCODE -ne 0) { throw 'Windows containment binding check failed.' }
+          $evidence = Join-Path $env:LNWJUD_PROD_ROOT 'evidence'
+          New-Item -ItemType Directory -Path $root, $evidence -Force | Out-Null
+          $installed = $false
+          try {
+            & $runtime --install-windows-containment $root --containment-source $env:LNWJUD_PROD_CONTAINMENT
+            if ($LASTEXITCODE -ne 0) { throw 'The pinned Windows service installation failed.' }
+            $installed = $true
+            if ((Get-Service -Name LnwjudContainment).Status -ne 'Running') {
+              throw 'The installed containment service is not running.'
+            }
+            $env:LNWJUD_VERIFY_WINDOWS_ENGINEERING = '1'
+            node scripts/verify-native-mcp.mjs $runtime (Join-Path $evidence 'windows-engineering-contract.json')
+            if ($LASTEXITCODE -ne 0) { throw 'The installed-service MCP regression failed.' }
+          } finally {
+            Remove-Item Env:LNWJUD_VERIFY_WINDOWS_ENGINEERING -ErrorAction SilentlyContinue
+            if ($installed) {
+              & $runtime --uninstall-windows-containment $root
+              if ($LASTEXITCODE -ne 0) { throw 'The pinned test service could not be uninstalled safely.' }
+            }
+          }
+          @{ passed = $true } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'windows-service-acceptance.json') -Encoding utf8
+
+      - name: Verify native contracts, parity, and renderer smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$LNWJUD_PROD_ROOT/evidence"
+          mkdir -p "$evidence"
+          desktop="$CARGO_TARGET_DIR/release/lnwjud"
+          runtime="$CARGO_TARGET_DIR/release/lnwjud-runtime"
+          if [[ "$RUNNER_OS" == Windows ]]; then desktop="$desktop.exe"; runtime="$runtime.exe"; fi
+          LNWJUD_VERIFY_NATIVE_SCHEDULED_PREPARE=1 node scripts/verify-native-mcp.mjs "$runtime" "$evidence/mcp-contract.json"
+          node scripts/verify-native-dev-tools.mjs "$runtime" "$evidence/dev-tools.json"
+          node scripts/verify-native-read-contract.mjs --runtime "$runtime" --output "$evidence/read-contract.json"
+          node scripts/verify-native-evidence.mjs "$evidence" "$runtime"
+          LNWJUD_NATIVE_RUNTIME_TEST_EXE="$runtime" pnpm exec vitest run apps/desktop/tests/native-desktop-runtime.test.ts
+          node scripts/verify-native-legacy-profiles.mjs "$runtime" v5.0.0 v5.9.0 v5.9.7
+          pnpm exec vitest run tests/packaging/native-desktop-package.test.ts
+          parity_cmd=(node scripts/verify-native-desktop-parity.mjs --production
+            --desktop "$desktop" --runtime "$runtime"
+            --target "${{ matrix.platform }}-${{ matrix.arch }}"
+            --source-commit "${{ github.sha }}"
+            --ci-run-id "${{ github.run_id }}"
+            --ci-run-attempt "${{ github.run_attempt }}"
+            --output "$evidence/native-parity.json")
+          candidate_cmd=(node scripts/verify-native-desktop-candidate.mjs
+            --desktop "$desktop" --runtime "$runtime"
+            --evidence "$evidence/native-parity.json"
+            --output "$evidence/candidate.json")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            dbus-run-session -- xvfb-run -a "${parity_cmd[@]}"
+            dbus-run-session -- xvfb-run -a "${candidate_cmd[@]}"
+          else
+            "${parity_cmd[@]}"
+            "${candidate_cmd[@]}"
+          fi
+
+      - name: Build, verify, and accept production Windows packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nsis = Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue
+          if (-not $nsis) {
+            $nsisDir = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+            if (-not (Test-Path (Join-Path $nsisDir 'makensis.exe'))) {
+              choco install nsis --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            $env:PATH = "$nsisDir;$env:PATH"
+          }
+          $evidence = Join-Path $env:LNWJUD_PROD_ROOT 'evidence'
+          $packages = Join-Path $env:LNWJUD_PROD_ROOT 'packages'
+          $payload = Join-Path $env:LNWJUD_PROD_ROOT 'desktop-payload'
+          $resources = Join-Path $payload 'resources'
+          New-Item -ItemType Directory -Path $resources, $packages -Force | Out-Null
+          Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud.exe') $payload
+          Copy-Item $env:LNWJUD_PROD_CONTAINMENT (Join-Path $resources 'native-containment') -Recurse
+          $runtime = Join-Path $env:CARGO_TARGET_DIR 'release/lnwjud-runtime.exe'
+          $parity = Join-Path $evidence 'native-parity.json'
+
+          & scripts/verify-native-windows-staged-profile.ps1 -DesktopDirectory $payload
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @{ passed = $true } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'windows-staged-profile.json') -Encoding utf8
+
+          & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -CleanInstall -ExerciseDesktop -ReceiptFile (Join-Path $evidence 'clean-setup-verified.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ExerciseDesktop -ExerciseRunningGuard -ReceiptFile (Join-Path $evidence 'setup-verified.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & scripts/verify-native-windows-setup-standard.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ReceiptFile (Join-Path $evidence 'standard-setup-verified.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & scripts/verify-native-windows-portable.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -EvidenceDirectory $evidence -ParityEvidence $parity -ProductionPackageDirectory $packages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & scripts/build-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ParityEvidence $parity -OutputDirectory $packages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          node scripts/write-native-production-acceptance.mjs `
+            --target win32-x64 `
+            --source-commit $env:GITHUB_SHA `
+            --ci-run-id $env:GITHUB_RUN_ID `
+            --ci-run-attempt $env:GITHUB_RUN_ATTEMPT `
+            --packages $packages `
+            --desktop (Join-Path $payload 'lnwjud.exe') `
+            --runtime $runtime `
+            --parity $parity `
+            --setup-receipt (Join-Path $packages 'native-windows-setup.json') `
+            --portable-receipt (Join-Path $evidence 'native-windows-portable.json') `
+            --clean-setup-verified (Join-Path $evidence 'clean-setup-verified.json') `
+            --setup-verified (Join-Path $evidence 'setup-verified.json') `
+            --portable-verified (Join-Path $evidence 'windows-portable.json') `
+            --service-verified (Join-Path $evidence 'windows-service-acceptance.json') `
+            --staged-profile-verified (Join-Path $evidence 'windows-staged-profile.json') `
+            --standard-setup-verified (Join-Path $evidence 'standard-setup-verified.json') `
+            --output (Join-Path $evidence 'native-acceptance.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build, verify, and accept production Unix packages
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_CSC_LINK: ${{ secrets.MACOS_CSC_LINK }}
+          MACOS_CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          evidence="$LNWJUD_PROD_ROOT/evidence"
+          desktop="$CARGO_TARGET_DIR/release/lnwjud"
+          runtime="$CARGO_TARGET_DIR/release/lnwjud-runtime"
+          parity="$evidence/native-parity.json"
+          bash scripts/verify-native-unix-package.sh --production "$runtime" "$desktop" "$parity" "$evidence"
+          packages="$evidence/package-assets"
+          version="$(node -p "require('./package.json').version")"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            image="$(realpath "$packages/lnwjud-$version-${{ matrix.arch }}.AppImage")"
+            test -x "$image"
+            APPIMAGE_EXTRACT_AND_RUN=1 LNWJUD_STAGED_PROFILE_TEST_DESKTOP="$image" dbus-run-session -- xvfb-run -a \
+              cargo test --locked --release --manifest-path native/runtime/Cargo.toml --lib \
+                desktop_profile::update::tests::packaged_desktop_reaches_readiness_without_selecting_its_candidate -- --ignored --exact
+            printf '{"passed":true}\n' > "$evidence/linux-staged-profile.json"
+            fixture="$(mktemp -d "$RUNNER_TEMP/lnwjud-prod-appimage-recovery-XXXXXX")"
+            APPIMAGE_EXTRACT_AND_RUN=1 XDG_DATA_HOME="$fixture" LNWJUD_APPIMAGE_ROLLBACK_FIXTURE="$fixture" \
+              LNWJUD_STAGED_PROFILE_TEST_DESKTOP="$image" dbus-run-session -- xvfb-run -a \
+              cargo test --locked --release --manifest-path native/runtime/Cargo.toml --lib \
+                app_updates::appimage::tests::unlaunchable_update_restores_previous_appimage_and_profile -- --ignored --exact
+            printf '{"passed":true}\n' > "$evidence/linux-appimage-rollback.json"
+            node scripts/write-native-production-acceptance.mjs \
+              --target "linux-${{ matrix.arch }}" \
+              --source-commit "$GITHUB_SHA" \
+              --ci-run-id "$GITHUB_RUN_ID" \
+              --ci-run-attempt "$GITHUB_RUN_ATTEMPT" \
+              --packages "$packages" \
+              --desktop "$desktop" \
+              --runtime "$runtime" \
+              --parity "$parity" \
+              --unix-package "$evidence/unix-package.json" \
+              --staged-profile-verified "$evidence/linux-staged-profile.json" \
+              --appimage-rollback-verified "$evidence/linux-appimage-rollback.json" \
+              --output "$evidence/native-acceptance.json"
+          else
+            node scripts/write-native-production-acceptance.mjs \
+              --target "darwin-${{ matrix.arch }}" \
+              --source-commit "$GITHUB_SHA" \
+              --ci-run-id "$GITHUB_RUN_ID" \
+              --ci-run-attempt "$GITHUB_RUN_ATTEMPT" \
+              --packages "$packages" \
+              --desktop "$desktop" \
+              --runtime "$runtime" \
+              --parity "$parity" \
+              --unix-package "$evidence/unix-package.json" \
+              --macos-signing "$evidence/macos-signing.json" \
+              --output "$evidence/native-acceptance.json"
+          fi
+
+      - name: Stage verified native release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$LNWJUD_PROD_ROOT/evidence"
+          bundle="$LNWJUD_PROD_ROOT/bundle"
+          runtime="$CARGO_TARGET_DIR/release/lnwjud-runtime"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            packages="$LNWJUD_PROD_ROOT/packages"
+            desktop="$LNWJUD_PROD_ROOT/desktop-payload/lnwjud.exe"
+            runtime="$runtime.exe"
+          else
+            packages="$evidence/package-assets"
+            desktop="$CARGO_TARGET_DIR/release/lnwjud"
+          fi
+          mode=--stage-preview
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            mode=--stage-target
+          fi
+          node scripts/collect-native-release-assets.mjs "$mode" \
+            --packages "$packages" \
+            --desktop "$desktop" \
+            --runtime "$runtime" \
+            --parity "$evidence/native-parity.json" \
+            --acceptance "$evidence/native-acceptance.json" \
+            --output "$bundle"
+
+      - name: Upload native production bundle (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-production-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/lnwjud-prod/bundle/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload native production preview bundle
+        if: github.ref != 'refs/heads/main' || github.event_name != 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-production-preview-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/lnwjud-prod/bundle/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   windows-release-tests:
     name: Windows Workspace Release Tests
     if: "!inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"

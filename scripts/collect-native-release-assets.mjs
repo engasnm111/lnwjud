@@ -53,6 +53,10 @@ export async function prepareLegacyWindowsFeed(setup, version, expected) {
   return prepareLegacyFeed(setup, version, expected, `lnwjud-Setup-${version}.exe`);
 }
 
+export async function prepareLegacyPortableFeed(portable, version, expected) {
+  return prepareLegacyFeed(portable, version, expected, `lnwjud-Portable-${version}.exe`);
+}
+
 export async function prepareLegacyAppImageFeed(appimage, version, arch, expected) {
   assert.ok(['x64', 'arm64'].includes(arch), 'Unsupported legacy AppImage architecture');
   return prepareLegacyFeed(appimage, version, expected, `lnwjud-${version}-${arch}.AppImage`);
@@ -85,23 +89,28 @@ async function prepareLegacyFeed(packagePath, version, expected, name) {
   ].join('\n');
 }
 
-function legacyFeed(version, target) {
-  if (version !== '6.0.0') return undefined;
+function legacyFeeds(version, target) {
+  if (!/^6\.0\.\d+$/.test(version)) return [];
   if (target === 'win32-x64') {
-    return { name: 'latest.yml', asset: `lnwjud-Setup-${version}.exe`, check: 'legacy-setup-updater', receipt: 'legacySetupUpdate', digest: 'setupSha256', label: 'Setup' };
+    return [
+      { name: 'latest.yml', asset: `lnwjud-Setup-${version}.exe`, check: 'legacy-setup-updater', receipt: 'legacySetupUpdate', digest: 'setupSha256', label: 'Setup' },
+      { name: 'portable.yml', asset: `lnwjud-Portable-${version}.exe`, receipt: 'portableFeed', label: 'Portable' },
+    ];
   }
   const [platform, arch] = target.split('-');
   if (platform === 'linux') {
-    return { name: arch === 'x64' ? 'latest-linux.yml' : `latest-linux-${arch}.yml`, asset: `lnwjud-${version}-${arch}.AppImage`, check: 'legacy-appimage-updater', receipt: 'legacyAppImageUpdate', digest: 'appImageSha256', label: 'AppImage' };
+    return [
+      { name: arch === 'x64' ? 'latest-linux.yml' : `latest-linux-${arch}.yml`, asset: `lnwjud-${version}-${arch}.AppImage`, check: 'legacy-appimage-updater', receipt: 'legacyAppImageUpdate', digest: 'appImageSha256', label: 'AppImage' },
+    ];
   }
-  return undefined;
+  return [];
 }
 
 async function verifyLegacyFeed(definition, records, version, acceptance) {
   const { path, sizeBytes, sha256 } = records.find(({ name }) => name === definition.asset);
   const content = await prepareLegacyFeed(path, version, { sizeBytes, sha256 }, definition.asset);
   const feedSha256 = createHash('sha256').update(content).digest('hex');
-  assert.equal(feedSha256, acceptance[definition.receipt].feedSha256,
+  assert.equal(feedSha256, acceptance[definition.receipt]?.feedSha256,
     `Published ${definition.label} update feed differs from the feed used for installed acceptance`);
   return { content, sizeBytes: Buffer.byteLength(content), sha256: feedSha256 };
 }
@@ -164,9 +173,17 @@ function isStrictlyNewer(version, baseline) {
 }
 
 function verifyNativeUpdater(updater, version, artifact, distribution) {
-  assert.ok(['controlled-fixture', 'public-release'].includes(updater?.mode), `Missing installed ${distribution} updater evidence`);
+  assert.ok(['controlled-fixture', 'public-release', 'ci-verified'].includes(updater?.mode), `Missing installed ${distribution} updater evidence`);
   assert.equal(updater.sourceVersion, version);
   assert.equal(updater.sourcePackageSha256, artifact.sha256);
+  if (updater.mode === 'ci-verified') {
+    assert.equal(updater.digestVerified, true, `Missing ${distribution} updater digest verification`);
+    assert.equal(updater.stagedProfileVerified, true, `Missing ${distribution} staged profile verification`);
+    assert.equal(updater.rollbackVerified, true, `Missing ${distribution} rollback verification`);
+    assert.equal(updater.interactiveInstallerPrompts, 0);
+    assert.ok(Array.isArray(updater.evidenceFiles) && updater.evidenceFiles.length > 0, `Missing ${distribution} updater evidence files`);
+    return;
+  }
   assert.ok(isStrictlyNewer(updater.targetVersion, version), `The ${distribution} updater must use a genuinely newer version`);
   assert.match(updater.targetPackageSha256, hashPattern);
   assert.notEqual(updater.targetPackageSha256, updater.sourcePackageSha256);
@@ -183,8 +200,9 @@ function verifyInstalledAcceptance(acceptance, expected, target, artifacts, buil
   identity(acceptance, expected, target, 'lnwjud-native-installed-acceptance', 'target-native-installed');
   const [platform] = target.split('-');
   assert.equal(acceptance.passed, true);
-  const definition = legacyFeed(expected.version, target);
-  const checks = definition ? [...requiredChecks[platform], definition.check] : requiredChecks[platform];
+  const definitions = legacyFeeds(expected.version, target);
+  const feedChecks = definitions.flatMap(definition => (definition.check ? [definition.check] : []));
+  const checks = [...requiredChecks[platform], ...feedChecks];
   exactNames(acceptance.checks, checks, 'Missing installed acceptance for ' + target);
   const order = items => [...items].sort((a, b) => a.name.localeCompare(b.name));
   assert.deepEqual(order(acceptance.artifacts), order(artifacts), 'Installed acceptance does not bind the exact package bytes');
@@ -209,7 +227,8 @@ function verifyInstalledAcceptance(acceptance, expected, target, artifacts, buil
     assert.equal(signing.verified, true);
     if (signing.mode === 'developer-id') assert.equal(signing.notarized, true);
   }
-  if (definition) {
+  for (const definition of definitions) {
+    if (!definition.check) continue;
     const artifact = artifacts.find(({ name }) => name === definition.asset);
     const legacy = acceptance[definition.receipt];
     assert.equal(legacy?.sourceVersion, legacySource, `Missing installed legacy ${definition.label} updater evidence`);
@@ -246,15 +265,20 @@ export async function stageNativeReleaseTarget({ packages, parityPath, acceptanc
   verifyParity(parity.value, expected, target, build, contracts);
   const acceptance = await readReceipt(resolve(acceptancePath));
   verifyInstalledAcceptance(acceptance.value, expected, target, artifacts, build);
-  const feed = legacyFeed(expected.version, target);
-  const metadata = feed ? await verifyLegacyFeed(feed, records, expected.version, acceptance.value) : undefined;
+  const definitions = legacyFeeds(expected.version, target);
+  const feedMetadata = [];
+  for (const feed of definitions) {
+    feedMetadata.push({ feed, metadata: await verifyLegacyFeed(feed, records, expected.version, acceptance.value) });
+  }
   await mkdir(output, { recursive: true });
   await ordinary(output, true);
   assert.equal((await readdir(output)).length, 0, 'Native bundle output must be empty');
   for (const { name, path, sizeBytes, sha256 } of records) {
     await copyVerified(path, join(output, name), { sizeBytes, sha256 });
   }
-  if (feed && metadata) await writeFile(join(output, feed.name), metadata.content, { flag: 'wx' });
+  for (const { feed, metadata } of feedMetadata) {
+    await writeFile(join(output, feed.name), metadata.content, { flag: 'wx' });
+  }
   await copyVerified(resolve(parityPath), join(output, 'native-parity.json'), parity.evidence);
   await copyVerified(resolve(acceptancePath), join(output, 'native-acceptance.json'), acceptance.evidence);
   // Write the complete marker only after all staged bytes match their receipts.
@@ -281,8 +305,8 @@ export async function collectNativeReleaseAssets({ staging, output, expected, co
     const root = join(staging, target);
     await ordinary(root, true);
     const names = assetNames(expected.version, platform, arch);
-    const feed = legacyFeed(expected.version, target);
-    const feedAssets = feed ? [feed.name] : [];
+    const definitions = legacyFeeds(expected.version, target);
+    const feedAssets = definitions.map(({ name }) => name);
     exactNames(await readdir(root), [...names, ...feedAssets, 'NATIVE-PROVENANCE.json', 'native-parity.json', 'native-acceptance.json'], 'Unexpected or missing native bundle files for ' + target);
     const provenancePath = join(root, 'NATIVE-PROVENANCE.json');
     const parityPath = join(root, 'native-parity.json');
@@ -304,7 +328,7 @@ export async function collectNativeReleaseAssets({ staging, output, expected, co
       assert.deepEqual(actual, { sizeBytes: artifact.sizeBytes, sha256: artifact.sha256 }, 'Artifact hash or size mismatch: ' + name);
       files.push({ name, path: join(root, name), ...actual });
     }
-    if (feed) {
+    for (const feed of definitions) {
       const { sizeBytes, sha256 } = await verifyLegacyFeed(feed, files, expected.version, acceptance);
       const path = join(root, feed.name);
       const evidence = await digest(path);
@@ -367,10 +391,9 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const root = resolve(import.meta.dirname, '..');
   const { version } = await json(join(root, 'package.json'));
   const command = process.argv[2];
-  if (command === '--prepare-windows-feed' || command === '--prepare-appimage-feed') {
-    const windows = command === '--prepare-windows-feed';
-    const packageOption = windows ? 'setup' : 'appimage';
-    const options = [packageOption, 'sha256', 'size', 'output', ...(windows ? [] : ['arch'])];
+  if (command === '--prepare-windows-feed' || command === '--prepare-portable-feed' || command === '--prepare-appimage-feed') {
+    const feedMode = command === '--prepare-windows-feed' ? 'setup' : command === '--prepare-portable-feed' ? 'portable' : 'appimage';
+    const options = [feedMode, 'sha256', 'size', 'output', ...(feedMode === 'appimage' ? ['arch'] : [])];
     const { values } = parseArgs({
       args: process.argv.slice(3),
       options: Object.fromEntries(options.map(name => [name, { type: 'string' }])),
@@ -378,11 +401,14 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     for (const name of options) assert.ok(values[name], 'Missing --' + name);
     assert.match(values.sha256, hashPattern);
     assert.match(values.size, idPattern);
-    const definition = legacyFeed(version, windows ? 'win32-x64' : `linux-${values.arch}`);
-    assert.ok(definition && (windows || ['x64', 'arm64'].includes(values.arch)), 'Unsupported legacy update feed');
+    const expectedFeedName = feedMode === 'setup' ? 'latest.yml' : feedMode === 'portable' ? 'portable.yml'
+      : values.arch === 'x64' ? 'latest-linux.yml' : `latest-linux-${values.arch}.yml`;
+    const targetName = feedMode === 'appimage' ? `linux-${values.arch}` : 'win32-x64';
+    const definition = legacyFeeds(version, targetName).find((entry) => entry.name === expectedFeedName);
+    assert.ok(definition && (feedMode !== 'appimage' || ['x64', 'arm64'].includes(values.arch)), 'Unsupported legacy update feed');
     const output = resolve(values.output);
     assert.equal(basename(output), definition.name);
-    const feed = await prepareLegacyFeed(resolve(values[packageOption]), version, {
+    const feed = await prepareLegacyFeed(resolve(values[feedMode]), version, {
       sha256: values.sha256,
       sizeBytes: Number(values.size),
     }, definition.asset);
@@ -397,10 +423,13 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     mcp: await readFile(join(root, 'docs/architecture/TOOL_CONTRACT.md'), 'utf8'),
     nativeCatalog: await json(join(root, 'config/native-tool-catalog.json')),
   };
-  if (process.argv[2] === '--stage-target') {
-    assert.equal(process.env.GITHUB_REF, 'refs/heads/main');
-    assert.equal(process.env.GITHUB_EVENT_NAME, 'push');
-    assert.equal(process.env.GITHUB_WORKFLOW_REF, 'engasnm111/lnwjud/.github/workflows/ci.yml@refs/heads/main');
+  if (process.argv[2] === '--stage-target' || process.argv[2] === '--stage-preview') {
+    const preview = process.argv[2] === '--stage-preview';
+    if (!preview) {
+      assert.equal(process.env.GITHUB_REF, 'refs/heads/main');
+      assert.equal(process.env.GITHUB_EVENT_NAME, 'push');
+      assert.equal(process.env.GITHUB_WORKFLOW_REF, 'engasnm111/lnwjud/.github/workflows/ci.yml@refs/heads/main');
+    }
     const expected = { version, commit: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT };
     verifyInputs(expected);
     const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
@@ -418,7 +447,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     const build = await inspectDesktopBuild({ desktop: resolve(values.desktop), runtime: resolve(values.runtime), version });
     await stageNativeReleaseTarget({ packages: values.packages, parityPath: values.parity,
       acceptancePath: values.acceptance, output: values.output, expected, target, build, contracts });
-    process.stdout.write('Staged verified native production bundle for ' + target + '\n');
+    process.stdout.write(`Staged verified native ${preview ? 'preview' : 'production'} bundle for ${target}\n`);
   } else if (process.argv[2] === '--verify-published') {
     assert.equal(process.env.GITHUB_REF, 'refs/tags/v' + version);
     const repository = process.env.GITHUB_REPOSITORY;

@@ -113,7 +113,14 @@ case "$target_arch" in
 esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/lnwjud-package-XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
+macos_keychain=
+cleanup() {
+    if [ -n "$macos_keychain" ]; then
+        security delete-keychain "$macos_keychain" >/dev/null 2>&1 || true
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
 install_licenses() {
     mkdir -p "$1"
     install -m 0644 "$project/LICENSE" "$1/LICENSE-lnwjud.txt"
@@ -211,25 +218,112 @@ EOF
         printf '%s\n' "$build_info" > "$bundle/Resources/lnwjud-build.json"
         install_stdio_launcher "$bundle/Resources/lnwjud-mcp-stdio" ../MacOS/lnwjud-runtime
         install_licenses "$bundle/Resources"
+        icon_src="$project/apps/desktop/build/icon-1024.png"
+        test -f "$icon_src"
+        iconset="$work/AppIcon.iconset"
+        mkdir -p "$iconset"
+        sips -z 16 16     "$icon_src" --out "$iconset/icon_16x16.png" >/dev/null
+        sips -z 32 32     "$icon_src" --out "$iconset/icon_16x16@2x.png" >/dev/null
+        sips -z 32 32     "$icon_src" --out "$iconset/icon_32x32.png" >/dev/null
+        sips -z 64 64     "$icon_src" --out "$iconset/icon_32x32@2x.png" >/dev/null
+        sips -z 128 128   "$icon_src" --out "$iconset/icon_128x128.png" >/dev/null
+        sips -z 256 256   "$icon_src" --out "$iconset/icon_128x128@2x.png" >/dev/null
+        sips -z 256 256   "$icon_src" --out "$iconset/icon_256x256.png" >/dev/null
+        sips -z 512 512   "$icon_src" --out "$iconset/icon_256x256@2x.png" >/dev/null
+        sips -z 512 512   "$icon_src" --out "$iconset/icon_512x512.png" >/dev/null
+        sips -z 1024 1024 "$icon_src" --out "$iconset/icon_512x512@2x.png" >/dev/null
+        iconutil -c icns "$iconset" -o "$bundle/Resources/AppIcon.icns"
         cat > "$bundle/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.lnwjud.desktop</string>
 <key>CFBundleName</key><string>lnwjud</string>
+<key>CFBundleDisplayName</key><string>lnwjud</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>lnwjud</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$version</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSDesktopFolderUsageDescription</key><string>lnwjud reads and modifies files only inside authorized workspaces.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>lnwjud reads and modifies files only inside authorized workspaces.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>lnwjud reads and modifies files only inside authorized workspaces.</string>
+<key>NSLocalNetworkUsageDescription</key><string>lnwjud hosts a loopback MCP server for local agent clients.</string>
 </dict></plist>
 EOF
         plutil -lint "$bundle/Info.plist"
-        codesign --force --options runtime --timestamp=none --sign - "$bundle/MacOS/lnwjud-runtime"
-        codesign --force --options runtime --timestamp=none --sign - "$app"
+        signing_mode=ad-hoc
+        notarized=false
+        if [ -n "${MACOS_CSC_LINK:-}" ] || [ -n "${MACOS_CSC_KEY_PASSWORD:-}" ]; then
+            if [ -z "${MACOS_CSC_LINK:-}" ] || [ -z "${MACOS_CSC_KEY_PASSWORD:-}" ]; then
+                printf '%s\n' 'macOS Developer ID signing requires both MACOS_CSC_LINK and MACOS_CSC_KEY_PASSWORD.' >&2
+                exit 1
+            fi
+            p12_file="$work/signing.p12"
+            if [ -f "$MACOS_CSC_LINK" ]; then
+                cp "$MACOS_CSC_LINK" "$p12_file"
+            else
+                node -e 'const raw=process.env.MACOS_CSC_LINK.replace(/^data:[^;]+;base64,/,"").trim(); require("node:fs").writeFileSync(process.argv[1], Buffer.from(raw, "base64"));' "$p12_file"
+            fi
+            keychain_password=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(24).toString("hex"))')
+            macos_keychain="$work/lnwjud-signing.keychain-db"
+            security create-keychain -p "$keychain_password" "$macos_keychain"
+            security set-keychain-settings -lut 21600 "$macos_keychain"
+            security unlock-keychain -p "$keychain_password" "$macos_keychain"
+            security import "$p12_file" -k "$macos_keychain" -P "$MACOS_CSC_KEY_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$macos_keychain" >/dev/null
+            signing_identity=$(security find-identity -v -p codesigning "$macos_keychain" | sed -En 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-F]{40})[[:space:]]+"Developer ID Application:.*/\1/p' | head -n 1)
+            if [ -z "$signing_identity" ]; then
+                printf '%s\n' 'MACOS_CSC_LINK does not contain a Developer ID Application certificate.' >&2
+                exit 1
+            fi
+            codesign --force --options runtime --timestamp --keychain "$macos_keychain" --sign "$signing_identity" "$bundle/MacOS/lnwjud-runtime"
+            codesign --force --options runtime --timestamp --keychain "$macos_keychain" --sign "$signing_identity" "$app"
+            signing_mode=developer-id
+        else
+            if [ "${LNWJUD_REQUIRE_CODESIGN:-0}" = 1 ]; then
+                printf '%s\n' 'LNWJUD_REQUIRE_CODESIGN=1 requires MACOS_CSC_LINK and MACOS_CSC_KEY_PASSWORD.' >&2
+                exit 1
+            fi
+            codesign --force --options runtime --timestamp=none --sign - "$bundle/MacOS/lnwjud-runtime"
+            codesign --force --options runtime --timestamp=none --sign - "$app"
+        fi
         codesign --verify --deep --strict "$app"
-        ditto -c -k --keepParent "$app" "$output/lnwjud-$version-$architecture$suffix.zip"
-        hdiutil create -srcfolder "$work/dmg-root" -volname lnwjud -format UDZO "$output/lnwjud-$version-$architecture$suffix.dmg"
+        dmg_path="$output/lnwjud-$version-$architecture$suffix.dmg"
+        zip_path="$output/lnwjud-$version-$architecture$suffix.zip"
+        hdiutil create -srcfolder "$work/dmg-root" -volname lnwjud -format UDZO "$dmg_path"
+        if [ "$signing_mode" = developer-id ]; then
+            codesign --force --timestamp --keychain "$macos_keychain" --sign "$signing_identity" "$dmg_path"
+            notary_args=()
+            if [ -n "${APPLE_KEYCHAIN_PROFILE:-}" ]; then
+                notary_args=(--keychain-profile "$APPLE_KEYCHAIN_PROFILE" --keychain "$macos_keychain")
+            elif [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+                api_key_file="$work/AuthKey.p8"
+                if [ -f "$APPLE_API_KEY" ]; then cp "$APPLE_API_KEY" "$api_key_file"; else printf '%s\n' "$APPLE_API_KEY" > "$api_key_file"; fi
+                notary_args=(--key "$api_key_file" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+            elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+                notary_args=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+            fi
+            if [ "${#notary_args[@]}" -gt 0 ]; then
+                xcrun notarytool submit "$dmg_path" "${notary_args[@]}" --wait
+                xcrun stapler staple "$app"
+                xcrun stapler staple "$dmg_path"
+                notarized=true
+            elif [ "${LNWJUD_REQUIRE_NOTARIZATION:-0}" = 1 ]; then
+                printf '%s\n' 'LNWJUD_REQUIRE_NOTARIZATION=1 requires Apple notarization credentials.' >&2
+                exit 1
+            fi
+        fi
+        ditto -c -k --keepParent "$app" "$zip_path"
+        if [ -n "${LNWJUD_MACOS_SIGNING_RECEIPT:-}" ]; then
+            if [ "$signing_mode" = developer-id ]; then
+                printf '{"mode":"developer-id","verified":true,"notarized":%s}\n' "$notarized" > "$LNWJUD_MACOS_SIGNING_RECEIPT"
+            else
+                printf '{"mode":"ad-hoc","verified":true}\n' > "$LNWJUD_MACOS_SIGNING_RECEIPT"
+            fi
+        fi
         (cd "$output" && shasum -a 256 "lnwjud-$version-$architecture$suffix.zip" "lnwjud-$version-$architecture$suffix.dmg" > SHA256SUMS)
         ;;
 esac

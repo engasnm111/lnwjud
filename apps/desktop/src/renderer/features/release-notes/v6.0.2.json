@@ -1,0 +1,35 @@
+{
+  "version": "6.0.2",
+  "entries": {
+    "portableMigration": {
+      "th": {
+        "title": "Portable แยกโปรไฟล์อัตโนมัติพร้อมนำเข้าจากโปรไฟล์เดิม",
+        "description": "Windows Portable เก็บข้อมูลแยกในโฟลเดอร์ของตัวเองเป็นค่าเริ่มต้น เมื่อพบโปรไฟล์จากรุ่น 5.x หรือ v6 Setup ระบบจะถามในหน้าต่างแรกและใน Settings → General เพื่อคัดลอกข้อมูลเข้า Portable อย่างปลอดภัยโดยไม่แก้ไขโปรไฟล์ต้นฉบับ"
+      },
+      "en": {
+        "title": "Isolated Portable profiles with guided migration",
+        "description": "Windows Portable now starts with an isolated profile in its own Portable folder by default. When an existing 5.x or v6 Setup profile is found, a first-launch prompt and Settings → General card let you import a verified copy without touching the original install."
+      }
+    },
+    "updaterFixes": {
+      "th": {
+        "title": "แก้บั๊กอัปเดต Windows Setup, Linux AppImage, ยืนยันก่อนติดตั้ง และ Start Tunnel ครั้งแรก",
+        "description": "เพิ่มการรอปิด process สูงสุด 15 วินาทีและจับคู่ HKCU/HKLM ตามโฟลเดอร์ติดตั้งจริงใน Setup, ผ่อนผันสิทธิ์ private UPG 0775 บน Linux AppImage, แยกปุ่มตรวจอัปเดตกับการขอยืนยันก่อนติดตั้ง, เพิ่มปุ่มเปิดหน้า GitHub Releases เมื่อติดตั้งในแอปไม่สำเร็จ และแก้ปุ่ม Start Tunnel ในคู่มือตั้งค่าครั้งแรกให้รอสถานะเชื่อมต่อพร้อมรีเฟรชอัตโนมัติแทนการขึ้นลองอีกครั้งทั้งที่กำลังเชื่อม"
+      },
+      "en": {
+        "title": "Updater reliability across Windows Setup, Linux AppImage, confirmation UX, and first-run Start Tunnel",
+        "description": "Windows Setup now waits up to 15s for idle shutdown and matches HKCU/HKLM by exact install directory, Linux AppImage permits private user-group 0775 permissions, updating now separates checking from confirmed installation with a GitHub Releases fallback on errors, and first-run Guided Tunnel Setup Start Tunnel waits for startup settlement and fast-refreshes connecting status instead of falsely showing retry while connecting."
+      }
+    },
+    "crossOsReleases": {
+      "th": {
+        "title": "ปล่อยแพ็กเกจครบทุก OS พร้อมคู่มือดาวน์โหลดสำหรับ 5.9.5–6.0.1",
+        "description": "สร้างและตรวจสอบแพ็กเกจ Native ครบทั้ง Windows x64, macOS Apple Silicon/Intel และ Linux x64/ARM64 พร้อมไอคอน macOS ใน .app bundle และเพิ่มคำแนะนำการอัปเกรดด้วยตนเองสำหรับผู้ใช้ 5.9.5–6.0.1 ใน README"
+      },
+      "en": {
+        "title": "Full 5-OS production builds and clearer manual-upgrade guidance",
+        "description": "CI now builds and verifies native packages across Windows x64, macOS Apple Silicon/Intel, and Linux x64/ARM64 with a proper macOS .app icon bundle, and the README documents manual GitHub Releases upgrade paths for v5.9.5–v6.0.1."
+      }
+    }
+  }
+}

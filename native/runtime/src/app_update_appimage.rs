@@ -7,6 +7,7 @@ use crate::{Result, RuntimeError, desktop_profile::AppUpdateProfile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::CStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -58,16 +59,80 @@ fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+fn mode_allowed_for_owner(mode: u32, is_dir: bool, private_user_group: bool) -> bool {
+    if mode & 0o6002 != 0 {
+        return false;
+    }
+    if !is_dir && mode & 0o100 == 0 {
+        return false;
+    }
+    if mode & 0o020 != 0 && !private_user_group {
+        return false;
+    }
+    true
+}
+
+fn group_write_is_private_user_group(owner_uid: u32, file_gid: u32) -> bool {
+    if owner_uid == 0 {
+        return false;
+    }
+    let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
+    let mut pw_ptr = std::ptr::null_mut();
+    let mut pw_buf = vec![0u8; 4096];
+    let pw_rc = unsafe {
+        libc::getpwuid_r(
+            owner_uid,
+            &mut pwd,
+            pw_buf.as_mut_ptr().cast(),
+            pw_buf.len(),
+            &mut pw_ptr,
+        )
+    };
+    if pw_rc != 0 || pw_ptr.is_null() || pwd.pw_gid != file_gid || pwd.pw_name.is_null() {
+        return false;
+    }
+    let owner_name = unsafe { CStr::from_ptr(pwd.pw_name) };
+    let mut grp = unsafe { std::mem::zeroed::<libc::group>() };
+    let mut gr_ptr = std::ptr::null_mut();
+    let mut gr_buf = vec![0u8; 4096];
+    let gr_rc = unsafe {
+        libc::getgrgid_r(
+            file_gid,
+            &mut grp,
+            gr_buf.as_mut_ptr().cast(),
+            gr_buf.len(),
+            &mut gr_ptr,
+        )
+    };
+    if gr_rc != 0 || gr_ptr.is_null() {
+        return false;
+    }
+    if grp.gr_mem.is_null() {
+        return true;
+    }
+    let mut cursor = grp.gr_mem;
+    while !unsafe { *cursor }.is_null() {
+        let member = unsafe { CStr::from_ptr(*cursor) };
+        if member != owner_name {
+            return false;
+        }
+        cursor = unsafe { cursor.add(1) };
+    }
+    true
+}
+
 fn open_image(path: &Path) -> Result<File> {
     let image = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = image.metadata()?;
+    let current_uid = uid();
+    let private_upg = (metadata.mode() & 0o020 == 0)
+        || group_write_is_private_user_group(current_uid, metadata.gid());
     if !metadata.is_file()
-        || metadata.uid() != uid()
-        || metadata.mode() & 0o6022 != 0
-        || metadata.mode() & 0o100 == 0
+        || metadata.uid() != current_uid
+        || !mode_allowed_for_owner(metadata.mode(), false, private_upg)
     {
         return Err(invalid_asset(
             "The AppImage must be an executable regular file owned by the desktop user",
@@ -105,7 +170,10 @@ fn validate_launcher(image: &Path) -> Result<PathBuf> {
         .parent()
         .ok_or(RuntimeError::Unavailable)?
         .metadata()?;
-    if dir.uid() != uid() || dir.mode() & 0o022 != 0 {
+    let current_uid = uid();
+    let private_upg =
+        (dir.mode() & 0o020 == 0) || group_write_is_private_user_group(current_uid, dir.gid());
+    if dir.uid() != current_uid || !mode_allowed_for_owner(dir.mode(), true, private_upg) {
         return Err(invalid_asset(
             "The AppImage directory must be owned by the desktop user",
         ));
@@ -630,5 +698,18 @@ mod tests {
         replace_appimage(&launcher, &next, &backup, &previous)?;
         assert_eq!(fs::read(&launcher)?, old);
         Ok(())
+    }
+
+    #[test]
+    fn appimage_mode_allows_private_user_group_write_and_rejects_shared_or_world_write() {
+        assert!(mode_allowed_for_owner(0o100755, false, false));
+        assert!(mode_allowed_for_owner(0o100775, false, true));
+        assert!(mode_allowed_for_owner(0o040775, true, true));
+        assert!(!mode_allowed_for_owner(0o100775, false, false));
+        assert!(!mode_allowed_for_owner(0o040775, true, false));
+        assert!(!mode_allowed_for_owner(0o100777, false, true));
+        assert!(!mode_allowed_for_owner(0o104755, false, true));
+        assert!(!mode_allowed_for_owner(0o102755, false, true));
+        assert!(!mode_allowed_for_owner(0o100644, false, true));
     }
 }

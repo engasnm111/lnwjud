@@ -37,10 +37,13 @@ if (native) {
   // install updates; only an explicit operator action enters the install path.
   const backgroundCheck = renderer.split('function scheduleAppChecks(startup: boolean): void {')[1]
     ?.split('const logListeners =')[0];
+  const checkForUpdatesBody = renderer.split('checkForUpdates: async () => {')[1]
+    ?.split('getInstallActivity:')[0];
   if (!backgroundCheck?.includes('void checkAppRelease(current).finally(')
     || /installNativeUpdate|installAppUpdate|checkForUpdates/.test(backgroundCheck)
+    || !checkForUpdatesBody
+    || /installNativeUpdate|installAppUpdate/.test(checkForUpdatesBody)
     || !renderer.includes("if (previous?.mode !== 'platform' || previous.phase !== 'available' || previous.availableVersion === null)")
-    || !renderer.includes("if (status.canInstall && status.mode === 'platform') return (await installNativeUpdate()).status;")
     || !renderer.includes("('installAppUpdate', { version })")
     || !desktop.includes('args.profile.isolated_root().is_none() && app_updates::windows::supported()')
     || !desktop.includes('args.profile.isolated_root().is_none() && app_updates::appimage::supported()')

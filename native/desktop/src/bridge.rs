@@ -121,25 +121,30 @@ struct Worker {
     task: JoinHandle<IpcResult<()>>,
 }
 
+struct ActiveBridge {
+    commands: mpsc::Sender<Pending>,
+    worker: Worker,
+}
+
 /// Owns one profile session for the window lifetime. Keeping the request and
 /// response in the worker preserves framing when a JavaScript caller leaves.
 pub struct RuntimeSession {
+    profile: Profile,
     next_id: AtomicU64,
-    commands: mpsc::Sender<Pending>,
-    worker: Mutex<Option<Worker>>,
+    active: Mutex<Option<ActiveBridge>>,
+    reconfigure: tokio::sync::Mutex<()>,
     preferences: Arc<Preferences>,
 }
 
 impl RuntimeSession {
     pub fn start(profile: Profile) -> Self {
-        let (commands, requests) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
-        let (stop, shutdown) = oneshot::channel();
         let preferences = Arc::new(Preferences::default());
-        let task = async_runtime::spawn(serve(profile, requests, shutdown, preferences.clone()));
+        let active = spawn_worker(profile.clone(), preferences.clone());
         Self {
+            profile,
             next_id: AtomicU64::new(1),
-            commands,
-            worker: Mutex::new(Some(Worker { stop, task })),
+            active: Mutex::new(Some(active)),
+            reconfigure: tokio::sync::Mutex::new(()),
             preferences,
         }
     }
@@ -151,8 +156,22 @@ impl RuntimeSession {
             .map_err(|_| IpcError::new("RESOURCE_LIMIT", "Desktop request IDs exhausted"))?;
         let kind = RequestKind::from_request(&request);
         let frame = encode_request(id, request)?;
+        let commands = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().map(|bridge| bridge.commands.clone())
+        };
+        let Some(commands) = commands else {
+            return Err(if self.reconfigure.try_lock().is_err() {
+                IpcError::new("CONFLICT", "The desktop profile is reloading")
+            } else {
+                IpcError::disconnected()
+            });
+        };
         let (reply, response) = oneshot::channel();
-        self.commands
+        commands
             .try_send(Pending {
                 id,
                 frame,
@@ -168,6 +187,34 @@ impl RuntimeSession {
         response.await.map_err(|_| IpcError::disconnected())?
     }
 
+    pub async fn rebind_after_profile_change<T, F>(&self, commit: F) -> IpcResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> lnwjud_runtime::Result<T> + Send + 'static,
+    {
+        let _reconfigure = self.reconfigure.lock().await;
+        let previous = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(ActiveBridge { commands, worker }) = previous {
+            drop(commands);
+            let _ = worker.stop.send(());
+            let _ = worker.task.await;
+        }
+        let outcome = async_runtime::spawn_blocking(commit)
+            .await
+            .map_err(|_| IpcError::new("INTERNAL_ERROR", "Could not switch the active profile"))?
+            .map_err(IpcError::from);
+        let next = spawn_worker(self.profile.clone(), self.preferences.clone());
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+        outcome
+    }
+
     pub fn close_to_tray(&self) -> bool {
         self.preferences.close_to_tray.load(Ordering::Acquire)
     }
@@ -177,13 +224,24 @@ impl RuntimeSession {
     }
 
     pub fn begin_shutdown(&self) -> Option<JoinHandle<IpcResult<()>>> {
-        let worker = self
-            .worker
+        let ActiveBridge { commands, worker } = self
+            .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()?;
+        drop(commands);
         let _ = worker.stop.send(());
         Some(worker.task)
+    }
+}
+
+fn spawn_worker(profile: Profile, preferences: Arc<Preferences>) -> ActiveBridge {
+    let (commands, requests) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
+    let (stop, shutdown) = oneshot::channel();
+    let task = async_runtime::spawn(serve(profile, requests, shutdown, preferences));
+    ActiveBridge {
+        commands,
+        worker: Worker { stop, task },
     }
 }
 
@@ -466,5 +524,41 @@ mod tests {
         assert!(next["mcpUrl"].as_str().is_some());
         runtime.begin_shutdown().unwrap().await.unwrap().unwrap();
         assert!(ProfileHost::open(&profile).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rebinding_after_profile_change_releases_the_old_profile_and_activates_the_new_one() {
+        let root = tempfile::tempdir().unwrap();
+        let ws1 = tempfile::tempdir().unwrap();
+        let ws2 = tempfile::tempdir().unwrap();
+        let args = crate::cli::Args::parse_from([
+            "lnwjud".as_ref(),
+            "--data-root".as_ref(),
+            root.path().as_os_str(),
+        ]);
+        let runtime = RuntimeSession::start(args.profile);
+        let added = runtime
+            .request(object(json!({"command":"addProject","path":ws1.path()})))
+            .await
+            .unwrap();
+        assert!(added["id"].as_str().is_some());
+        let first_profile =
+            lnwjud_runtime::desktop_profile::initialize_isolated(root.path(), None, None)
+                .unwrap()
+                .data_path;
+        assert!(ProfileHost::open(&first_profile).is_err());
+
+        let switched = runtime
+            .rebind_after_profile_change(|| Ok(42usize))
+            .await
+            .unwrap();
+        assert_eq!(switched, 42);
+        let added2 = runtime
+            .request(object(json!({"command":"addProject","path":ws2.path()})))
+            .await
+            .unwrap();
+        assert!(added2["id"].as_str().is_some());
+        runtime.begin_shutdown().unwrap().await.unwrap().unwrap();
+        assert!(ProfileHost::open(&first_profile).is_ok());
     }
 }

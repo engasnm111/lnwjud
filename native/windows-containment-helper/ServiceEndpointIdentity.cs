@@ -355,10 +355,29 @@ internal static class ServiceEndpointIdentity
 
     internal static SafeFileHandle OpenProtected(string path, bool directory) => OpenObject(path, directory, verifySecurity: true);
 
+    internal static SafeFileHandle? TryOpenProtectedIfExists(string path, bool directory)
+    {
+        var access = directory ? 0x20080u : 0x80000000u;
+        var handle = CreateFile(path, access, directory ? 3u : 1u, 0, 3, 0x00200000 | (directory ? 0x02000000u : 0u), 0);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            if (error is 2 or 3) return null;
+            throw new IOException("SERVICE_ENDPOINT_IMAGE_UNAVAILABLE");
+        }
+        return ValidateOpenedObject(handle, path, directory, verifySecurity: true);
+    }
+
     private static SafeFileHandle OpenObject(string path, bool directory, bool verifySecurity)
     {
         var access = verifySecurity ? (directory ? 0x20080u : 0x80000000u) : 0u;
         var handle = CreateFile(path, access, directory ? 3u : 1u, 0, 3, 0x00200000 | (directory ? 0x02000000u : 0u), 0);
+        return ValidateOpenedObject(handle, path, directory, verifySecurity);
+    }
+
+    private static SafeFileHandle ValidateOpenedObject(SafeFileHandle handle, string path, bool directory, bool verifySecurity)
+    {
         try
         {
             if (handle.IsInvalid || !GetFileInformationByHandleEx(handle, 9, out var attributes, (uint)Marshal.SizeOf<AttributeTag>()))

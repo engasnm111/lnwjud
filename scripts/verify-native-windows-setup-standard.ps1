@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string] $RuntimeExe,
     [Parameter(Mandatory)][string] $DesktopDirectory,
-    [int] $TimeoutSeconds = 1800
+    [int] $TimeoutSeconds = 1800,
+    [string] $ReceiptFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 $child = Join-Path $work 'verify.ps1'
 $log = Join-Path $work 'output.log'
 $receipt = Join-Path $work 'exit.json'
+$verifiedReceipt = Join-Path $work 'verified.json'
 $pathFile = Join-Path $work 'path.txt'
 Set-Content -LiteralPath $pathFile -Value $env:PATH -Encoding utf8
 
@@ -34,6 +36,7 @@ param(
     [string] $Desktop,
     [string] $Log,
     [string] $Receipt,
+    [string] $VerifiedReceipt,
     [string] $PathFile
 )
 $ErrorActionPreference = 'Stop'
@@ -49,7 +52,7 @@ $env:PSModulePath = @(
 $code = 0
 try {
     & (Join-Path $Repository 'scripts/verify-native-windows-setup.ps1') -RuntimeExe $Runtime `
-        -DesktopDirectory $Desktop -FlatLegacy -ExerciseDesktop -ExerciseLegacyUpdater *>> $Log
+        -DesktopDirectory $Desktop -FlatLegacy -ExerciseDesktop -ExerciseLegacyUpdater -ReceiptFile $VerifiedReceipt *>> $Log
 } catch {
     ($_ | Out-String) | Add-Content -LiteralPath $Log
     $code = 1
@@ -67,7 +70,7 @@ if ($secondaryLogon -and $secondaryLogon.Status -ne 'Running') {
     Start-Service -Name seclogon
 }
 $command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
-    '"' + $child + '" "' + $repository + '" "' + $runtime + '" "' + $desktop + '" "' + $log + '" "' + $receipt + '" "' + $pathFile + '"'
+    '"' + $child + '" "' + $repository + '" "' + $runtime + '" "' + $desktop + '" "' + $log + '" "' + $receipt + '" "' + $verifiedReceipt + '" "' + $pathFile + '"'
 & (Join-Path $env:SystemRoot 'System32\runas.exe') /trustlevel:0x20000 $command
 $launch = $LASTEXITCODE
 if ($launch -ne 0) { throw "Could not start the standard-user setup fixture (runas exit $launch)." }
@@ -83,4 +86,12 @@ if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
 $result = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
 if ($result.exitCode -ne 0) {
     throw "The standard-user setup fixture failed (exit $($result.exitCode))."
+}
+if ($ReceiptFile) {
+    if (-not (Test-Path -LiteralPath $verifiedReceipt -PathType Leaf)) {
+        throw 'The standard-user setup fixture did not produce a verification receipt.'
+    }
+    $receiptParent = Split-Path -Parent $ReceiptFile
+    if ($receiptParent) { New-Item -ItemType Directory -Path $receiptParent -Force | Out-Null }
+    Copy-Item -LiteralPath $verifiedReceipt -Destination $ReceiptFile -Force
 }

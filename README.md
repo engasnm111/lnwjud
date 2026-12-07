@@ -53,7 +53,7 @@
 
 ## Current published version: v6.0.0
 
-## Current source version: v6.0.1
+## Current source version: v6.0.2
 
 The source includes a Rust runtime and a Tauri desktop that embeds the original React Agent Control Center. The native runtime advertises **80 core MCP tools**; the 289-tool TypeScript compatibility inventory reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows fixtures launched the desktop after clean installation and upgrades using the flat and slotted 5.x layouts. Migration keeps the original profile and stages a separate working profile with a verified backup. The Windows installer restores the previous registration, shortcuts, and MCP launcher on rollback. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 
@@ -66,6 +66,15 @@ The Windows application updater requires a clean runtime shutdown and an authent
 Production packaging requires verified coverage of the retained desktop and MCP behavior. Publication also requires the user's installed acceptance test. The installation and connection instructions below describe the published release. [Release process](docs/development/RELEASE_PROCESS.md) · [Local Goal Event API](docs/development/GOAL_EVENT_API.md)
 
 ## Install
+
+### Manual-download upgrades & Portable migration
+
+| Current version / edition | How to upgrade to v6.0.2+ | Data & profile behavior |
+| --- | --- | --- |
+| `v5.9.5` – `v5.9.7` (Windows Setup / macOS / Linux) | Download the matching installer/package manually from [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/latest) if the older 5.x updater stalls or lacks your OS asset | Setup and Unix installs preserve your existing workspaces, settings, and Goals via a staged copy and rollback backup |
+| `v6.0.0` / `v6.0.1` (macOS & Linux) | Download `v6.0.2` directly from [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/latest) (`v6.0.1` published Windows assets only) | Existing native profiles stay intact; user-owned Linux AppImage `v6.0.2+` also supports private `0775` group permissions for future in-app updates |
+| `v6.0.0` / `v6.0.1` (Windows Setup & Portable) | Click the top-left version badge once to check, then click again and confirm to install (`v6.0.2+`), or download manually from [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/latest) if in-app update fails | Starting in `v6.0.2`, failed in-app updates show a direct **GitHub Releases** fallback button and keep the prior install intact |
+| Windows Portable (`Issue #284`) | Download `lnwjud-Portable-<version>.exe` from [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/latest) | Starts with an isolated profile under `lnwjud-portable\profiles\` beside the EXE; prompts on first launch and in **Settings → General** to import a verified copy from an existing `v5.x` or `v6.x Setup` profile without altering the source |
 
 ### Windows 10 / 11
 

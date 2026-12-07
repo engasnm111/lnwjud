@@ -1,6 +1,7 @@
 import { ActionButton } from './features/ui/UiPrimitives.js';
+import { confirmAction } from './confirm-action.js';
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
-import { EMPTY_INSTALL_ACTIVITY, workspaceScopeMatches } from '@lnwjud/ipc-contracts';
+import { APP_VERSION, EMPTY_INSTALL_ACTIVITY, workspaceScopeMatches } from '@lnwjud/ipc-contracts';
 import type {
   DashboardSnapshot,
   DestructiveDeletePolicy,
@@ -13,6 +14,8 @@ import type {
   LogSource,
   InstallActivitySnapshot,
   PermissionProfileName,
+  PortableMigrationStatus,
+  PortableProfileImportResult,
   PdfProviderInstallResult,
   UiLocale,
   UpdateStatus,
@@ -40,6 +43,7 @@ import { DiagnosticsPage } from './features/doctor/DiagnosticsPage.js';
 import { ToolsPage } from './features/tools/ToolsPage.js';
 import { remediationNavigationForTarget } from './features/tools/remediation-navigation.js';
 import { FirstRunTunnelTip } from './features/onboarding/FirstRunTunnelTip.js';
+import { PortableProfileMigrationModal } from './features/onboarding/PortableProfileMigrationModal.js';
 import {
   guidedTunnelLaunchDecision,
   guidedTunnelPrerequisiteSignature,
@@ -90,6 +94,11 @@ export function App(): ReactElement {
   const operatorUpdateIntentRef = useRef(new OperatorUpdateIntent());
   const [firstRunTunnelTipOpen, setFirstRunTunnelTipOpen] = useState(false);
   const [guidedTunnelSetupOpen, setGuidedTunnelSetupOpen] = useState(false);
+  const [portableMigration, setPortableMigration] = useState<PortableMigrationStatus | null>(null);
+  const [portableModalDismissed, setPortableModalDismissed] = useState(false);
+  const [portableImportBusy, setPortableImportBusy] = useState(false);
+  const [portableImportError, setPortableImportError] = useState<string | null>(null);
+  const [portableNotice, setPortableNotice] = useState<string | null>(null);
   const [startupDoctorReady, setStartupDoctorReady] = useState(false);
   const [requestedSettingsSection, setRequestedSettingsSection] = useState<{ readonly section: SettingsSection; readonly focus?: SettingsFocusTarget; readonly requestId: number } | undefined>(undefined);
   const incidentBusyRef = useRef(false);
@@ -332,8 +341,27 @@ export function App(): ReactElement {
     };
   }, [refresh, updateStatus?.phase]);
 
+  const tunnelTransitioning = dashboard?.tunnel.state === 'starting' || dashboard?.remoteMcp?.state === 'starting';
+
   useEffect(() => {
-    if (dashboard === null || !startupDoctorReady) return;
+    if (updateStatus?.phase === 'installing' || !tunnelTransitioning) return;
+    const fastInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refresh();
+    }, 1_000);
+    return (): void => {
+      window.clearInterval(fastInterval);
+    };
+  }, [refresh, tunnelTransitioning, updateStatus?.phase]);
+
+  useEffect(() => {
+    const portablePromptPending = portableMigration !== null
+      && portableMigration.isPortable
+      && !portableMigration.promptDismissed
+      && !portableMigration.alreadyImported
+      && portableMigration.currentWorkspaceCount === 0
+      && portableMigration.candidates.length > 0
+      && !portableModalDismissed;
+    if (dashboard === null || !startupDoctorReady || portablePromptPending) return;
     const tunnel = dashboard.tunnel;
     const signature = guidedTunnelPrerequisiteSignature(tunnel);
     if (guidedTunnelLaunchSignature.current === signature) return;
@@ -352,7 +380,51 @@ export function App(): ReactElement {
       return;
     }
     if (decision === 'resume_settings') openGuidedTunnelSettings(true);
-  }, [dashboard, startupDoctorReady]);
+  }, [dashboard, startupDoctorReady, portableMigration, portableModalDismissed]);
+
+  const refreshPortableMigration = useCallback(async (): Promise<void> => {
+    try {
+      const status = await window.lnwjud.getPortableMigrationStatus?.();
+      if (status !== undefined) setPortableMigration(status);
+    } catch {
+      /* Ignore when running against partial test harnesses without portable discovery. */
+    }
+  }, []);
+
+  useEffect(() => {
+    if (dashboard === null) return;
+    void refreshPortableMigration();
+  }, [dashboard?.appVersion, refreshPortableMigration]);
+
+  async function importPortableProfile(sourcePath: string): Promise<PortableProfileImportResult> {
+    setPortableImportBusy(true);
+    setPortableImportError(null);
+    setPortableNotice(null);
+    try {
+      const result = await window.lnwjud.importExistingProfileIntoPortable({ sourcePath });
+      setPortableModalDismissed(true);
+      await refresh();
+      await refreshPortableMigration();
+      setPortableNotice(t('portableMigration.importSuccess', { workspaces: result.workspaceCount }));
+      return result;
+    } catch (cause: unknown) {
+      const detail = errorMessage(cause, t('portableMigration.importFailed'));
+      setPortableImportError(detail);
+      throw cause instanceof Error ? cause : new Error(detail);
+    } finally {
+      setPortableImportBusy(false);
+    }
+  }
+
+  async function dismissPortablePrompt(): Promise<void> {
+    try {
+      await window.lnwjud.dismissPortableMigrationPrompt?.();
+    } catch {
+      /* Keep dismissed for this session even if persistence fails. */
+    }
+    setPortableModalDismissed(true);
+    await refreshPortableMigration();
+  }
 
   useEffect(() => {
     if (appVersion === null || startupDoctorVersion.current === appVersion) return;
@@ -456,10 +528,30 @@ export function App(): ReactElement {
     let requestAttempt: number | null = null;
     try {
       if (updateStatus?.canInstall === true) {
+        if (updateStatus.mode === 'platform' && updateStatus.availableVersion !== null) {
+          const confirmed = await confirmAction(
+            t('shell.confirmInstallUpdate', { version: updateStatus.availableVersion }),
+            locale,
+          );
+          if (!confirmed) return;
+        }
         updateInstallTransitionRef.current = true;
-        const result = await window.lnwjud.installUpdate();
-        updateInstallTransitionRef.current = result.status.phase === 'installing';
-        setUpdateStatus(result.status);
+        try {
+          const result = await window.lnwjud.installUpdate();
+          updateInstallTransitionRef.current = result.status.phase === 'installing';
+          setUpdateStatus(result.status);
+        } catch (installCause: unknown) {
+          updateInstallTransitionRef.current = false;
+          const version = updateStatus.availableVersion ?? dashboard?.appVersion ?? APP_VERSION;
+          const detail = errorMessage(installCause, t('app.updateCheckError'));
+          setUpdateStatus({
+            ...updateStatus,
+            phase: 'error',
+            canInstall: false,
+            message: detail,
+          });
+          setError(t('shell.updateInstallFailedBanner', { version, detail }));
+        }
         return;
       }
       if (!operatorUpdateIntentRef.current.start()) return;
@@ -987,7 +1079,17 @@ export function App(): ReactElement {
           <ActionButton type="button" onClick={() => { void refresh(); }}>{t('action.retry')}</ActionButton>
         </div>
       )}
-      {error === null ? null : <div className="error-banner" role="alert">{error}</div>}
+      {error === null ? null : (
+        <div className="error-banner" role="alert">
+          <span>{error}</span>
+          {updateStatus?.phase === 'error' ? (
+            <ActionButton type="button" onClick={() => { void openExternalSetupPage('lnwjud_releases'); }}>
+              {t('shell.openReleasesFallback')}
+            </ActionButton>
+          ) : null}
+        </div>
+      )}
+      {portableNotice === null ? null : <div className="status-banner ok" role="status">{portableNotice}</div>}
       {screen === 'home' ? (
         <ControlCenterPage
           dashboard={dashboard}
@@ -1112,6 +1214,8 @@ export function App(): ReactElement {
           onGuidedTunnelSetupOpenChange={changeGuidedTunnelSetupOpen}
           onGuidedTunnelLocalComplete={completeGuidedTunnelSetup}
           requestedSection={requestedSettingsSection}
+          portableMigration={portableMigration}
+          onImportPortableProfile={importPortableProfile}
         />
       ) : null}
       {screen === 'workflows' ? (
@@ -1129,6 +1233,22 @@ export function App(): ReactElement {
             onOpenProjects={() => setScreen('projects')}
           />
         } />
+      ) : null}
+      {portableMigration !== null
+        && portableMigration.isPortable
+        && !portableMigration.promptDismissed
+        && !portableMigration.alreadyImported
+        && portableMigration.currentWorkspaceCount === 0
+        && portableMigration.candidates.length > 0
+        && !portableModalDismissed ? (
+        <PortableProfileMigrationModal
+          locale={locale}
+          candidates={portableMigration.candidates}
+          busy={portableImportBusy}
+          error={portableImportError}
+          onImport={async (sourcePath) => { await importPortableProfile(sourcePath); }}
+          onKeepSeparate={dismissPortablePrompt}
+        />
       ) : null}
       {firstRunTunnelTipOpen ? (
         <FirstRunTunnelTip

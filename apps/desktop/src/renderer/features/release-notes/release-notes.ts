@@ -1,6 +1,7 @@
 import type { MessageKey } from '../../i18n/messages.js';
 import nativeRelease from './v6.0.0.json' with { type: 'json' };
 import patchRelease from './v6.0.1.json' with { type: 'json' };
+import patch602Release from './v6.0.2.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
   readonly id: string;
@@ -41,7 +42,26 @@ const nativeCategories: readonly ReleaseNoteCategory[] = [
   },
 ];
 
+const patch602Categories: readonly ReleaseNoteCategory[] = [
+  {
+    id: 'experience',
+    titleKey: 'whatsNew.category.experience',
+    items: [
+      { id: 'portable-profile-migration', titleKey: 'whatsNew.602.portableMigration.title', descriptionKey: 'whatsNew.602.portableMigration.description', badge: 'new' },
+      { id: 'cross-os-releases', titleKey: 'whatsNew.602.crossOsReleases.title', descriptionKey: 'whatsNew.602.crossOsReleases.description', badge: 'improved' },
+    ],
+  },
+  {
+    id: 'safety',
+    titleKey: 'whatsNew.category.safety',
+    items: [
+      { id: 'updater-and-setup-fixes', titleKey: 'whatsNew.602.updaterFixes.title', descriptionKey: 'whatsNew.602.updaterFixes.description', badge: 'fixed' },
+    ],
+  },
+];
+
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch602Release.version, categories: patch602Categories },
   { version: patchRelease.version, categories: nativeCategories },
   { version: nativeRelease.version, categories: nativeCategories },
   {

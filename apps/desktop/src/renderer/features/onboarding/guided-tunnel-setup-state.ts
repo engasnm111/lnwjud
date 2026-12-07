@@ -4,6 +4,13 @@ import { tunnelRuntimeCredentialAvailable } from '../../tunnel-auth-readiness.js
 export type GuidedTunnelSetupState = 'not_started' | 'in_progress' | 'dismissed' | 'completed';
 export type GuidedTunnelLaunchDecision = 'none' | 'show_tip' | 'resume_settings';
 export type GuidedTunnelStep = 'create_tunnel' | 'save_key' | 'configure' | 'start' | 'connect_chatgpt';
+export type GuidedTunnelStartOutcome = 'running' | 'starting' | 'error';
+
+export function classifyGuidedTunnelStartOutcome(status: TunnelStatus): GuidedTunnelStartOutcome {
+  if (isTunnelRunning(status)) return 'running';
+  if (isTunnelConfigured(status) && status.state === 'starting') return 'starting';
+  return 'error';
+}
 
 export const GUIDED_TUNNEL_SETUP_STORAGE_KEY = 'lnwjud.guided-tunnel-setup.v1';
 

@@ -2,7 +2,9 @@
 param(
     [Parameter(Mandatory)][string] $RuntimeExe,
     [Parameter(Mandatory)][string] $DesktopDirectory,
-    [Parameter(Mandatory)][string] $EvidenceDirectory
+    [Parameter(Mandatory)][string] $EvidenceDirectory,
+    [string] $ParityEvidence,
+    [string] $ProductionPackageDirectory
 )
 $ErrorActionPreference = 'Stop'
 $repository = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -25,7 +27,12 @@ function Invoke-Portable([string] $Exe, [switch] $ExtractOnly, [bool] $ExpectSuc
 }
 
 try {
-    & (Join-Path $PSScriptRoot 'build-native-windows-setup.ps1') -RuntimeExe $RuntimeExe -DesktopDirectory $DesktopDirectory -OutputDirectory $fixture -LocalDevelopment -PortableOnly
+    if ($ParityEvidence) {
+        & (Join-Path $PSScriptRoot 'build-native-windows-setup.ps1') -RuntimeExe $RuntimeExe -DesktopDirectory $DesktopDirectory -OutputDirectory $fixture -ParityEvidence $ParityEvidence -PortableOnly
+    } else {
+        & (Join-Path $PSScriptRoot 'build-native-windows-setup.ps1') -RuntimeExe $RuntimeExe -DesktopDirectory $DesktopDirectory -OutputDirectory $fixture -LocalDevelopment -PortableOnly
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build native Windows Portable package.' }
     $receipt = Get-Content (Join-Path $fixture 'native-windows-portable.json') -Raw | ConvertFrom-Json
     $exe = $receipt.portable
     if ((Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() -cne $receipt.portableSha256) { throw 'Portable digest mismatch.' }
@@ -137,6 +144,16 @@ assert.ok(!existsSync(unrelated), 'Portable STDIO tried to open a profile inheri
     if ((Get-Item -LiteralPath $runtime).Length -ne 3) { throw 'A damaged immutable release was overwritten.' }
 
     New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
+    if ($ProductionPackageDirectory) {
+        if (-not $ParityEvidence) { throw '-ProductionPackageDirectory requires -ParityEvidence.' }
+        New-Item -ItemType Directory -Path $ProductionPackageDirectory -Force | Out-Null
+        $productionPath = Join-Path $ProductionPackageDirectory ("lnwjud-Portable-$($receipt.version).exe")
+        Copy-Item -LiteralPath $exe -Destination $productionPath -Force
+        if ((Get-FileHash -LiteralPath $productionPath).Hash.ToLowerInvariant() -cne $receipt.portableSha256) {
+            throw 'The copied production Portable digest changed.'
+        }
+        Copy-Item -LiteralPath (Join-Path $fixture 'native-windows-portable.json') -Destination (Join-Path $EvidenceDirectory 'native-windows-portable.json') -Force
+    }
     # Publish only the already-exercised Portable bytes as an explicitly
     # non-production candidate. Do not overwrite an earlier QA artifact.
     $candidateDirectory = Join-Path $EvidenceDirectory 'package-assets'
@@ -150,7 +167,7 @@ assert.ok(!existsSync(unrelated), 'Portable STDIO tried to open a profile inheri
     }
     [ordered]@{
         schemaVersion = 1
-        mode = 'native-portable-fixture'
+        mode = if ($ParityEvidence) { 'native-portable-production' } else { 'native-portable-fixture' }
         sourceCommit = (git rev-parse HEAD)
         artifactSha256 = $receipt.portableSha256
         candidateArtifactName = $candidateName
@@ -163,7 +180,7 @@ assert.ok(!existsSync(unrelated), 'Portable STDIO tried to open a profile inheri
         runningGuard = $true
         unrelatedFolderRejected = $true
         tamperedReleaseRejected = $true
-        releaseParityVerified = $false
+        releaseParityVerified = [bool]$ParityEvidence
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'windows-portable.json') -Encoding utf8
     Write-Output 'Native Windows portable verified.'
 } catch {

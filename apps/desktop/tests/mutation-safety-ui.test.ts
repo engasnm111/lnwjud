@@ -122,13 +122,13 @@ describe('mutation safety UI contract', () => {
     expect(markup).toMatch(/<button(?![^>]*disabled="")[^>]*>Stop Tunnel<\/button>/);
   });
 
-  it('renders the actual 6.0.1 application version', () => {
-    expect(APP_VERSION).toBe('6.0.1');
+  it('renders the actual 6.0.2 application version', () => {
+    expect(APP_VERSION).toBe('6.0.2');
     const markup = renderToStaticMarkup(createElement(AppShell, {
       locale: 'en', appVersion: APP_VERSION, hostPlatform: 'win32', mcpRunning: false, desktopFullBypassOn: false, stdioFullBypassOn: false, updateStatus: null, screen: 'settings',
       onNavigate: () => undefined, onLocaleChange: () => undefined, onUpdateAction: () => undefined, children: createElement('div'),
     }));
-    expect(markup).toContain('v6.0.1');
+    expect(markup).toContain('v6.0.2');
     expect(markup).toContain('data-host-platform="win32"');
   });
 

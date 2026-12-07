@@ -2,8 +2,16 @@
 # Exercise the actual native candidate packages on their owning OS. Never
 # publish these files or treat the receipt as full release parity.
 set -euo pipefail
-if [ "$#" -ne 3 ]; then
-    printf '%s\n' 'Usage: verify-native-unix-package.sh <runtime> <desktop> <evidence directory>' >&2
+production=false
+parity_json=
+if [ "$#" -eq 5 ] && [ "$1" = --production ]; then
+    production=true
+    parity_json=$(cd "$(dirname "$4")" && printf '%s/%s' "$(pwd -P)" "$(basename "$4")")
+    shift
+    set -- "$1" "$2" "$4"
+elif [ "$#" -ne 3 ]; then
+    printf '%s\n' 'Usage: verify-native-unix-package.sh <runtime> <desktop> <evidence directory>' \
+        '   or: verify-native-unix-package.sh --production <runtime> <desktop> <parity json> <evidence directory>' >&2
     exit 2
 fi
 project=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -12,6 +20,11 @@ desktop=$(cd "$(dirname "$2")" && printf '%s/%s' "$(pwd -P)" "$(basename "$2")")
 mkdir -p "$3"
 evidence=$(cd "$3" && pwd -P)
 version=$(node -p 'require(process.argv[1]).version' "$project/package.json")
+candidate_evidence_args=()
+if "$production"; then
+    test -f "$parity_json"
+    candidate_evidence_args=(--evidence "$parity_json")
+fi
 case "$(uname -m)" in
     x86_64) arch=x64; debarch=amd64 ;;
     arm64|aarch64) arch=arm64; debarch=arm64 ;;
@@ -71,8 +84,16 @@ if [ "$(uname -s)" = Linux ]; then
     export LNWJUD_APPIMAGETOOL="$work/appimage-tools/appimagetool"
     export LNWJUD_APPIMAGE_RUNTIME="$work/appimage-tools/runtime"
 fi
-bash "$project/scripts/build-native-unix-package.sh" --fixture "$runtime" "$desktop" "$work/packages"
-base="lnwjud-$version-$arch-candidate"
+if "$production"; then
+    if [ "$(uname -s)" = Darwin ]; then
+        export LNWJUD_MACOS_SIGNING_RECEIPT="$evidence/macos-signing.json"
+    fi
+    bash "$project/scripts/build-native-unix-package.sh" "$runtime" "$desktop" "$parity_json" "$work/packages"
+    base="lnwjud-$version-$arch"
+else
+    bash "$project/scripts/build-native-unix-package.sh" --fixture "$runtime" "$desktop" "$work/packages"
+    base="lnwjud-$version-$arch-candidate"
+fi
 case "$(uname -s)" in
     Linux)
         (cd "$work/packages" && sha256sum -c SHA256SUMS)
@@ -91,6 +112,7 @@ case "$(uname -s)" in
         test -s "$work/extracted/usr/share/doc/lnwjud/LICENSE-lnwjud.txt"
         dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
             --desktop "$install/lnwjud" --runtime "$install/lnwjud-runtime" \
+            "${candidate_evidence_args[@]}" \
             --output "$evidence/packaged-desktop.json"
         # Only a disposable hosted runner may modify the system package database.
         if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
@@ -107,6 +129,7 @@ case "$(uname -s)" in
             test "$(/usr/bin/lnwjud-mcp-stdio --version)" = "lnwjud-runtime $version"
             dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
                 --desktop /opt/lnwjud/lnwjud --runtime /opt/lnwjud/lnwjud-runtime \
+                "${candidate_evidence_args[@]}" \
                 --output "$evidence/system-installed-desktop.json"
             node "$project/scripts/verify-native-legacy-profiles.mjs" /opt/lnwjud/lnwjud-runtime v5.9.7
             sudo dpkg --remove lnwjud
@@ -132,6 +155,7 @@ case "$(uname -s)" in
             test "$(/usr/bin/lnwjud-mcp-stdio --version)" = "lnwjud-runtime $version"
             dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
                 --desktop /opt/lnwjud/lnwjud --runtime /opt/lnwjud/lnwjud-runtime \
+                "${candidate_evidence_args[@]}" \
                 --output "$evidence/system-upgraded-desktop.json"
             sudo dpkg --install "$predecessor"
             test "$(dpkg-query -W -f='${Status} ${Version}' lnwjud)" = 'install ok installed 5.9.7'
@@ -161,8 +185,10 @@ case "$(uname -s)" in
         ditto -x -k "$work/packages/$base.zip" "$work/extracted"
         app="$work/extracted/lnwjud.app"
         test -d "$app/Contents/MacOS"
+        test -s "$app/Contents/Resources/AppIcon.icns"
         plutil -lint "$app/Contents/Info.plist"
         test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+        test "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = AppIcon
         codesign --verify --deep --strict "$app"
         codesign -dv "$app" 2>&1 | grep -Eq 'flags=[^ ]*\([^)]*runtime[^)]*\)'
         codesign -dv "$app/Contents/MacOS/lnwjud-runtime" 2>&1 | grep -Eq 'flags=[^ ]*\([^)]*runtime[^)]*\)'
@@ -226,22 +252,41 @@ case "$(uname -s)" in
 esac
 # Reuse the actual startup receipt and bind each candidate package to its hash.
 # Linux exercises the DEB and the actual pinned-runtime AppImage launcher.
-node --input-type=module - "$work/packages" "$evidence" "$installed_candidate" "$installed_legacy_predecessor" <<'EOF'
+node --input-type=module - "$work/packages" "$evidence" "$installed_candidate" "$installed_legacy_predecessor" "$production" "$parity_json" <<'EOF'
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 import {readFile,readdir,stat,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import process from 'node:process';
-const [packages,evidence,installed,legacyRestored]=process.argv.slice(2);
+const [packages,evidence,installed,legacyRestored,productionFlag,parityPath]=process.argv.slice(2);
+const production=productionFlag==='true';
+const parity=production&&parityPath?JSON.parse(await readFile(parityPath,'utf8')):undefined;
 const launch=JSON.parse(await readFile(join(evidence,'packaged-desktop.json'),'utf8'));
 assert.equal(launch.rendererStarted,true);
-assert.equal(launch.releaseParityVerified,false);
+if(process.platform==='darwin'){
+ assert.equal(launch.build.releaseReady,production);
+ if(production){
+  assert.equal(parity?.releaseParity,true);
+  assert.equal(launch.build.version,parity.version);
+  assert.equal(launch.build.rendererSha256,parity.rendererSha256);
+ }
+}else{
+ assert.equal(launch.releaseParityVerified,production);
+}
 const installedChecks=[];
 if(installed==='true'){
  const receipt=JSON.parse(await readFile(join(evidence,'system-installed-desktop.json'),'utf8'));
  assert.equal(receipt.rendererStarted,true);
- assert.equal(receipt.releaseParityVerified,false);
+ if(process.platform==='darwin'){
+  assert.equal(receipt.build.releaseReady,production);
+  if(production){
+   assert.equal(receipt.build.version,parity.version);
+   assert.equal(receipt.build.rendererSha256,parity.rendererSha256);
+  }
+ }else{
+  assert.equal(receipt.releaseParityVerified,production);
+ }
  assert.equal(receipt.sourceCommit,launch.sourceCommit);
  assert.equal(receipt.build.runtimeSha256,launch.build.runtimeSha256);
  assert.equal(receipt.build.desktopSha256,launch.build.desktopSha256);
@@ -258,12 +303,13 @@ if(legacyPackage&&process.platform==='linux'){
  assert.equal(upgraded.build.desktopSha256,launch.build.desktopSha256);
  assert.equal(upgraded.build.runtimeSha256,launch.build.runtimeSha256);
 }
-const names=(await readdir(packages)).filter(name=>/-candidate\.(deb|dmg|zip|AppImage)$/.test(name)).sort();
+const pattern=production?/^(?!.*-candidate\.).*\.(deb|dmg|zip|AppImage)$/: /-candidate\.(deb|dmg|zip|AppImage)$/;
+const names=(await readdir(packages)).filter(name=>pattern.test(name)).sort();
 assert.equal(names.length,2);
 if(process.platform==='linux'){
  const image=JSON.parse(await readFile(join(evidence,'appimage-launch.json'),'utf8'));
  assert.equal(image.rendererStarted,true);
- assert.equal(image.releaseParityVerified,false);
+ assert.equal(image.build.releaseReady,production);
  assert.equal(image.build.rendererSha256,launch.build.rendererSha256);
  assert.equal(image.build.runtimeSha256,launch.build.runtimeSha256);
 }
@@ -275,7 +321,7 @@ for(const name of names){
  artifacts.push({name,bytes:(await stat(path)).size,sha256:hash.digest('hex')});
 }
 await writeFile(join(evidence,'unix-package.json'),JSON.stringify({
- schemaVersion:1,mode:'native-package-fixture',releaseParity:false,
+ schemaVersion:1,mode:production?'native-production-package':'native-package-fixture',releaseParity:production,
  sourceCommit:launch.sourceCommit,sourceDirty:launch.sourceDirty,platform:launch.platform,architecture:launch.architecture,
  artifacts,packagedBuild:launch.build,rendererStarted:true,legacyPackage,
  checks:[...(process.platform==='darwin'?['archive-launch','dmg-bundle','ad-hoc-signature','stdio-launcher']:['deb-layout','extracted-launch','binary-digests','stdio-launcher','appimage-extract','appimage-launch','appimage-stdio']),...installedChecks],
