@@ -1,6 +1,6 @@
 {
   "name": "@lnwjud/search",
-  "version": "6.0.2",
+  "version": "6.0.3",
   "private": true,
   "type": "module",
   "exports": {

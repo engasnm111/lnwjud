@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { APP_VERSION } from '@lnwjud/ipc-contracts';
 import { releaseNotesForSeries, type ReleaseNote } from '../src/renderer/features/release-notes/release-notes.js';
 import { WhatsNewModal } from '../src/renderer/features/release-notes/WhatsNewModal.js';
 
@@ -39,5 +40,16 @@ describe('What’s New release series', () => {
     expect(markup.indexOf('>v5.8.1</h3>')).toBeLessThan(markup.indexOf('>v5.8.0</h3>'));
     expect(markup).not.toContain('>v5.7.4</h3>');
     expect(markup).toContain('Remove nonfunctional Tunnel Log filters');
+  });
+
+  it('renders non-empty Thai and English What’s New entries for the current APP_VERSION', () => {
+    for (const locale of ['th', 'en'] as const) {
+      const markup = renderToStaticMarkup(createElement(WhatsNewModal, {
+        locale, version: APP_VERSION, onClose: () => undefined,
+      }));
+      expect(markup).toContain(`>v${APP_VERSION}</h3>`);
+      expect(markup).not.toContain('No release notes for this version yet');
+      expect(markup).not.toContain('ยังไม่มีรายละเอียดสำหรับเวอร์ชันนี้');
+    }
   });
 });

@@ -2,6 +2,7 @@ import type { MessageKey } from '../../i18n/messages.js';
 import nativeRelease from './v6.0.0.json' with { type: 'json' };
 import patchRelease from './v6.0.1.json' with { type: 'json' };
 import patch602Release from './v6.0.2.json' with { type: 'json' };
+import patch603Release from './v6.0.3.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
   readonly id: string;
@@ -42,6 +43,24 @@ const nativeCategories: readonly ReleaseNoteCategory[] = [
   },
 ];
 
+const patch603Categories: readonly ReleaseNoteCategory[] = [
+  {
+    id: 'safety',
+    titleKey: 'whatsNew.category.safety',
+    items: [
+      { id: 'single-instance-activation', titleKey: 'whatsNew.603.singleInstanceActivation.title', descriptionKey: 'whatsNew.603.singleInstanceActivation.description', badge: 'fixed' },
+      { id: 'startup-profile-resilience', titleKey: 'whatsNew.603.startupProfileResilience.title', descriptionKey: 'whatsNew.603.startupProfileResilience.description', badge: 'fixed' },
+    ],
+  },
+  {
+    id: 'experience',
+    titleKey: 'whatsNew.category.experience',
+    items: [
+      { id: 'boot-recovery-experience', titleKey: 'whatsNew.603.bootRecoveryExperience.title', descriptionKey: 'whatsNew.603.bootRecoveryExperience.description', badge: 'improved' },
+    ],
+  },
+];
+
 const patch602Categories: readonly ReleaseNoteCategory[] = [
   {
     id: 'experience',
@@ -61,6 +80,7 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 ];
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch603Release.version, categories: patch603Categories },
   { version: patch602Release.version, categories: patch602Categories },
   { version: patchRelease.version, categories: nativeCategories },
   { version: nativeRelease.version, categories: nativeCategories },
