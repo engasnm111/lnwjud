@@ -341,6 +341,18 @@ export function App(): ReactElement {
     };
   }, [refresh, updateStatus?.phase]);
 
+  const tunnelTransitioning = dashboard?.tunnel.state === 'starting' || dashboard?.remoteMcp?.state === 'starting';
+
+  useEffect(() => {
+    if (updateStatus?.phase === 'installing' || !tunnelTransitioning) return;
+    const fastInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refresh();
+    }, 1_000);
+    return (): void => {
+      window.clearInterval(fastInterval);
+    };
+  }, [refresh, tunnelTransitioning, updateStatus?.phase]);
+
   useEffect(() => {
     const portablePromptPending = portableMigration !== null
       && portableMigration.isPortable

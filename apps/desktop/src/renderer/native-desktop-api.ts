@@ -100,8 +100,21 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     return selected;
   }
 
+  let tunnelActionGeneration = 0;
+
   async function currentTunnel(): Promise<TunnelStatus> {
     return nativeTunnelStatus(await snapshot());
+  }
+
+  async function waitForTunnelStart(generation: number, timeoutMs = 15_000, pollIntervalMs = 200): Promise<TunnelStatus> {
+    const deadline = Date.now() + timeoutMs;
+    let status = await currentTunnel();
+    while (status.state === 'starting' && tunnelActionGeneration === generation && Date.now() < deadline) {
+      await new Promise<void>((resolve) => { setTimeout(resolve, pollIntervalMs); });
+      if (tunnelActionGeneration !== generation) break;
+      status = await currentTunnel();
+    }
+    return status;
   }
 
   async function dashboard() {
@@ -179,7 +192,14 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
         previousOperations = fingerprint;
         for (const listener of activityListeners) listener(activity);
       }
-      if (activity.operations.length > 0 || current.tunnel?.phase.state === 'connecting') interval = 1_000;
+      const tunnelPhaseState = current.tunnel?.phase.state;
+      if (
+        activity.operations.length > 0
+        || tunnelPhaseState === 'preparing'
+        || tunnelPhaseState === 'waitingForDownload'
+        || tunnelPhaseState === 'connecting'
+        || tunnelPhaseState === 'restarting'
+      ) interval = 1_000;
       const pending = current.pendingApprovals?.[0];
       if (pending !== undefined && activityListeners.size > 0) {
         const workspace = current.workspaces.find(({ id }) => id === pending.workspaceId);
@@ -408,10 +428,12 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     chooseTunnelClientPath: () => request('chooseTunnelClientPath'),
     chooseWorkflowDataFile: () => request('chooseWorkflowDataFile'),
     startTunnel: async () => {
+      const generation = ++tunnelActionGeneration;
       await request('startTunnel', { provider: 'tunnel_client', workspaceId: await activeProject() });
-      return currentTunnel();
+      return waitForTunnelStart(generation);
     },
     stopTunnel: async () => {
+      tunnelActionGeneration += 1;
       await request('stopTunnel');
       return currentTunnel();
     },

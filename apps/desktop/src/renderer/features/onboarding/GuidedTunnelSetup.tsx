@@ -1,5 +1,5 @@
 import { ActionButton, FormInput } from '../ui/UiPrimitives.js';
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   EXTERNAL_SETUP_URLS,
   type ExternalSetupTarget,
@@ -10,6 +10,7 @@ import { copyTextToClipboard } from '../../clipboard.js';
 import { createTranslator } from '../../i18n/index.js';
 import { tunnelRuntimeCredentialAvailable } from '../../tunnel-auth-readiness.js';
 import {
+  classifyGuidedTunnelStartOutcome,
   initialGuidedTunnelStep,
   isTunnelRunning,
   type GuidedTunnelStep,
@@ -35,7 +36,7 @@ const TUNNEL_ID_PATTERN = /^tunnel_[A-Za-z0-9_-]{8,128}$/;
 const STEPS: readonly GuidedTunnelStep[] = ['create_tunnel', 'save_key', 'configure', 'start', 'connect_chatgpt'];
 
 export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement | null {
-  const t = createTranslator(props.locale);
+  const t = useMemo(() => createTranslator(props.locale), [props.locale]);
   const [step, setStep] = useState<GuidedTunnelStep>(() => initialGuidedTunnelStep(props.tunnel));
   const [tunnelId, setTunnelId] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -46,6 +47,7 @@ export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement |
   const [linkErrorTarget, setLinkErrorTarget] = useState<ExternalSetupTarget | null>(null);
   const previousOpen = useRef(false);
   const completionReported = useRef(false);
+  const waitingForStart = useRef(false);
 
   useEffect(() => {
     if (props.open && !previousOpen.current) {
@@ -56,17 +58,29 @@ export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement |
       setApiKey('');
       setShowApiKey(false);
       completionReported.current = false;
+      waitingForStart.current = false;
     }
     previousOpen.current = props.open;
   }, [props.open, props.tunnel]);
 
   useEffect(() => {
-    if (!props.open || !isTunnelRunning(props.tunnel)) return;
-    setStep('connect_chatgpt');
-    if (completionReported.current) return;
-    completionReported.current = true;
-    props.onLocalComplete();
-  }, [props.open, props.tunnel, props.onLocalComplete]);
+    if (!props.open) return;
+    if (isTunnelRunning(props.tunnel)) {
+      waitingForStart.current = false;
+      setError(null);
+      setNotice(t('guidedTunnel.running'));
+      setStep('connect_chatgpt');
+      if (completionReported.current) return;
+      completionReported.current = true;
+      props.onLocalComplete();
+      return;
+    }
+    if (waitingForStart.current && step === 'start' && busyAction === null && props.tunnel.state !== 'starting') {
+      waitingForStart.current = false;
+      setNotice(null);
+      setError(props.tunnel.message?.trim() || (props.tunnel.source === 'external' ? t('guidedTunnel.externalRuntime') : t('guidedTunnel.retry')));
+    }
+  }, [busyAction, props.onLocalComplete, props.open, props.tunnel, step, t]);
 
   if (!props.open) return null;
 
@@ -76,6 +90,7 @@ export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement |
     && busyAction === null && props.tunnelClientUpdating !== true;
 
   function close(): void {
+    waitingForStart.current = false;
     setApiKey('');
     setShowApiKey(false);
     setError(null);
@@ -148,22 +163,34 @@ export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement |
 
   async function startTunnel(): Promise<void> {
     if (!credentialAvailable || !props.tunnel.profileExists) return;
+    waitingForStart.current = false;
     setBusyAction('start');
     setError(null);
     setNotice(t('guidedTunnel.starting'));
     try {
       const status = await props.onStartTunnel();
       await props.onRefresh();
-      if (!isTunnelRunning(status)) {
-        setNotice(null);
-        setError(status.message?.trim() || (status.source === 'external' ? t('guidedTunnel.externalRuntime') : t('guidedTunnel.retry')));
+      const outcome = classifyGuidedTunnelStartOutcome(status);
+      if (outcome === 'running') {
+        setError(null);
+        setNotice(t('guidedTunnel.running'));
+        setStep('connect_chatgpt');
+        if (!completionReported.current) {
+          completionReported.current = true;
+          props.onLocalComplete();
+        }
         return;
       }
-      setNotice(t('guidedTunnel.running'));
-      setStep('connect_chatgpt');
-      completionReported.current = true;
-      props.onLocalComplete();
+      if (outcome === 'starting') {
+        waitingForStart.current = true;
+        setError(null);
+        setNotice(t('guidedTunnel.starting'));
+        return;
+      }
+      setNotice(null);
+      setError(status.message?.trim() || (status.source === 'external' ? t('guidedTunnel.externalRuntime') : t('guidedTunnel.retry')));
     } catch (cause: unknown) {
+      waitingForStart.current = false;
       setNotice(null);
       setError(safeErrorMessage(cause, t('guidedTunnel.retry')));
     } finally {
@@ -172,6 +199,7 @@ export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement |
   }
 
   function goBack(): void {
+    waitingForStart.current = false;
     setError(null);
     setNotice(null);
     if (step === 'save_key') setStep('create_tunnel');
@@ -283,7 +311,7 @@ export function GuidedTunnelSetup(props: GuidedTunnelSetupProps): ReactElement |
             <div className="inline-actions">
               <ActionButton type="button" onClick={goBack}>{t('guidedTunnel.back')}</ActionButton>
               <ActionButton type="button" className="btn-save-gold" disabled={!canStart} onClick={() => { void startTunnel(); }}>
-                {props.tunnelClientUpdating === true ? t('settingsPage.tunnelClientUpdating') : busyAction === 'start' ? t('guidedTunnel.starting') : t('guidedTunnel.startTunnel')}
+                {props.tunnelClientUpdating === true ? t('settingsPage.tunnelClientUpdating') : (busyAction === 'start' || props.tunnel.state === 'starting') ? t('guidedTunnel.starting') : t('guidedTunnel.startTunnel')}
               </ActionButton>
             </div>
           </>

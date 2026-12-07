@@ -158,4 +158,15 @@ describe('guided tunnel onboarding UI', () => {
     expect(markup).not.toContain(secret);
     expect(markup).not.toContain('sk-');
   });
+
+  it('keeps Step 4 in a connecting state without showing retry while starting', () => {
+    const enStarting = guideMarkup('en', tunnel({ state: 'starting', hasApiKey: true, profileExists: true }));
+    const thStarting = guideMarkup('th', tunnel({ state: 'starting', hasApiKey: true, profileExists: true }));
+    expect(enStarting).toContain('4. Start the Tunnel');
+    expect(enStarting).toMatch(/<button[^>]*disabled=""[^>]*>Starting Tunnel…<\/button>/);
+    expect(enStarting).not.toContain('Try again');
+    expect(thStarting).toContain('4. เริ่ม Tunnel');
+    expect(thStarting).toMatch(/<button[^>]*disabled=""[^>]*>กำลังเริ่ม Tunnel…<\/button>/);
+    expect(thStarting).not.toContain('ลองอีกครั้ง');
+  });
 });

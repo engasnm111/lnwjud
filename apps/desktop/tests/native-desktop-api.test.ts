@@ -254,4 +254,125 @@ describe('the original renderer on the Rust desktop host', () => {
     expect(connectedMethods).not.toContain('getPonytailPolicyContext');
     await expect(api.getPonytailPolicyContext({ workspaceId: workspace.id })).rejects.toThrow('getPonytailPolicyContext');
   });
+
+  it('waits for tunnel startup settlement through preparing/connecting to running', async () => {
+    vi.useFakeTimers();
+    const phases = ['preparing', 'connecting', 'connected'] as const;
+    let started = false;
+    let pollIndex = 0;
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') {
+        const phaseState = started ? phases[Math.min(pollIndex++, phases.length - 1)] : 'stopped';
+        return {
+          ...snapshot,
+          openaiTunnelId: 'tunnel_0123456789abcdef',
+          tunnel: started ? { provider: 'tunnel_client', phase: { state: phaseState }, selectedVersion: 'v0.0.20' } : null,
+        };
+      }
+      if (command === 'startTunnel') {
+        started = true;
+        return { provider: 'tunnel_client', phase: { state: 'preparing' }, selectedVersion: null };
+      }
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    try {
+      const startPromise = api.startTunnel();
+      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(startPromise).resolves.toMatchObject({ state: 'running', hasApiKey: true, profileExists: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns the terminal error when tunnel startup transitions to failed', async () => {
+    vi.useFakeTimers();
+    let started = false;
+    let pollIndex = 0;
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') {
+        if (!started) return { ...snapshot, openaiTunnelId: 'tunnel_0123456789abcdef' };
+        const phase = pollIndex++ === 0 ? { state: 'preparing' } : { state: 'failed', code: 'TUNNEL_AUTH_FAILED' };
+        return {
+          ...snapshot,
+          openaiTunnelId: 'tunnel_0123456789abcdef',
+          tunnel: { provider: 'tunnel_client', phase, selectedVersion: null },
+        };
+      }
+      if (command === 'startTunnel') {
+        started = true;
+        return { provider: 'tunnel_client', phase: { state: 'preparing' }, selectedVersion: null };
+      }
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    try {
+      const startPromise = api.startTunnel();
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(startPromise).resolves.toMatchObject({ state: 'error', message: 'TUNNEL_AUTH_FAILED' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('interrupts in-flight startTunnel polling cleanly when stopTunnel is called', async () => {
+    vi.useFakeTimers();
+    let state: 'stopped' | 'connecting' = 'stopped';
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') {
+        return {
+          ...snapshot,
+          openaiTunnelId: 'tunnel_0123456789abcdef',
+          tunnel: state === 'stopped' ? null : { provider: 'tunnel_client', phase: { state }, selectedVersion: null },
+        };
+      }
+      if (command === 'startTunnel') {
+        state = 'connecting';
+        return { provider: 'tunnel_client', phase: { state: 'preparing' }, selectedVersion: null };
+      }
+      if (command === 'stopTunnel') {
+        state = 'stopped';
+        return true;
+      }
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    try {
+      const startPromise = api.startTunnel();
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(api.stopTunnel()).resolves.toMatchObject({ state: 'stopped' });
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(startPromise).resolves.toMatchObject({ state: 'starting' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns starting after 15s if the tunnel is still downloading or connecting without rejecting', async () => {
+    vi.useFakeTimers();
+    let started = false;
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') {
+        return {
+          ...snapshot,
+          openaiTunnelId: 'tunnel_0123456789abcdef',
+          tunnel: started ? { provider: 'tunnel_client', phase: { state: 'waitingForDownload' }, selectedVersion: null } : null,
+        };
+      }
+      if (command === 'startTunnel') {
+        started = true;
+        return { provider: 'tunnel_client', phase: { state: 'preparing' }, selectedVersion: null };
+      }
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    try {
+      const startPromise = api.startTunnel();
+      await vi.advanceTimersByTimeAsync(15_200);
+      await expect(startPromise).resolves.toMatchObject({ state: 'starting', hasApiKey: true, profileExists: true, message: null });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

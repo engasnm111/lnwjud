@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TunnelStatus } from '@lnwjud/ipc-contracts';
 import {
+  classifyGuidedTunnelStartOutcome,
   guidedTunnelLaunchDecision,
   guidedTunnelPrerequisiteSignature,
   initialGuidedTunnelStep,
@@ -201,5 +202,14 @@ describe('guided tunnel setup state', () => {
 
     values.set('lnwjud.guided-tunnel-setup.v1', 'corrupt');
     expect(readGuidedTunnelSetupState(storage)).toBe('not_started');
+  });
+
+  it('classifies Start Tunnel outcomes without treating connecting states as errors', () => {
+    expect(classifyGuidedTunnelStartOutcome(pristineTunnel({ state: 'running', hasApiKey: true, profileExists: true }))).toBe('running');
+    expect(classifyGuidedTunnelStartOutcome(pristineTunnel({ state: 'starting', hasApiKey: true, profileExists: true }))).toBe('starting');
+    expect(classifyGuidedTunnelStartOutcome(pristineTunnel({ state: 'starting', hasApiKey: false, profileExists: true }))).toBe('error');
+    expect(classifyGuidedTunnelStartOutcome(pristineTunnel({ state: 'starting', hasApiKey: true, profileExists: false }))).toBe('error');
+    expect(classifyGuidedTunnelStartOutcome(pristineTunnel({ state: 'stopped', hasApiKey: true, profileExists: true }))).toBe('error');
+    expect(classifyGuidedTunnelStartOutcome(pristineTunnel({ state: 'error', hasApiKey: true, profileExists: true, message: 'TUNNEL_AUTH_FAILED' }))).toBe('error');
   });
 });
