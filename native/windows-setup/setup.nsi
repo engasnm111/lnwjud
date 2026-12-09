@@ -478,6 +478,17 @@ Section "Install lnwjud"
   IfSilent 0 prompt_stop_running
     ; Allow an exiting Desktop/updater handoff (e.g. legacy 5.x electron-updater
     ; quit race) up to 15 seconds to finish releasing installation locks.
+    ; Fixture builds can acknowledge the actual busy observation. The
+    ; standard-user test keeps its real MCP process alive until this marker
+    ; exists; production Setup has no fixture observation code.
+    !ifdef FIXTURE_INSTALL_DIR
+      ${If} ${FileExists} "$INSTDIR\fixture-idle-wait-arm"
+        ClearErrors
+        FileOpen $9 "$INSTDIR\fixture-idle-wait-ready" w
+        IfErrors setup_failed
+        FileClose $9
+      ${EndIf}
+    !endif
     StrCpy $8 60
     wait_idle_loop:
       Sleep 250

@@ -3,7 +3,7 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['**/dist/**', '**/node_modules/**', '**/coverage/**', '**/build/**', '**/.local-artifacts/**', '**/.worktrees/**', '**/.superpowers/**', '**/.tmp/**', '.audit/**'],
+    ignores: ['**/dist/**', '**/node_modules/**', '**/coverage/**', '**/build/**', '**/.local-artifacts/**', '**/.worktrees/**', '**/.superpowers/**', '**/.tmp/**', '.audit/**', 'thoughts/**'],
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
