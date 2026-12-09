@@ -131,9 +131,10 @@ struct ActiveBridge {
 pub struct RuntimeSession {
     profile: Profile,
     next_id: AtomicU64,
-    active: Mutex<Option<ActiveBridge>>,
-    reconfigure: tokio::sync::Mutex<()>,
+    active: Arc<Mutex<Option<ActiveBridge>>>,
+    reconfigure: Arc<tokio::sync::Mutex<()>>,
     shutting_down: AtomicBool,
+    shutdown_started: AtomicBool,
     preferences: Arc<Preferences>,
 }
 
@@ -144,9 +145,10 @@ impl RuntimeSession {
         Self {
             profile,
             next_id: AtomicU64::new(1),
-            active: Mutex::new(Some(active)),
-            reconfigure: tokio::sync::Mutex::new(()),
+            active: Arc::new(Mutex::new(Some(active))),
+            reconfigure: Arc::new(tokio::sync::Mutex::new(())),
             shutting_down: AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
             preferences,
         }
     }
@@ -178,18 +180,37 @@ impl RuntimeSession {
         }
     }
 
-    fn respawn_if_closed(&self) {
+    /// Respawn the worker after its profile session ended, waiting for the old
+    /// one to release the profile first.
+    ///
+    /// Aborting the previous task used to leave its `ProfileHost` open until the
+    /// runtime got around to dropping it, so the replacement worker could fail
+    /// with `ProfileLocked` while the window looked otherwise healthy.
+    async fn respawn_if_closed(&self) {
+        let previous = {
+            let mut guard = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let needs_respawn = guard
+                .as_ref()
+                .is_none_or(|bridge| bridge.commands.is_closed());
+            if !needs_respawn || self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            guard.take()
+        };
+        if let Some(bridge) = previous {
+            let _ = stop_worker(bridge).await;
+        }
         let mut guard = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let needs_respawn = guard
-            .as_ref()
-            .is_none_or(|bridge| bridge.commands.is_closed());
-        if needs_respawn {
-            if let Some(previous) = guard.take() {
-                previous.worker.task.abort();
-            }
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if guard.is_none() {
             *guard = Some(spawn_worker(self.profile.clone(), self.preferences.clone()));
         }
     }
@@ -218,7 +239,7 @@ impl RuntimeSession {
                 .try_lock()
                 .map_err(|_| IpcError::new("CONFLICT", "The desktop profile is reloading"))?;
             if !self.shutting_down.load(Ordering::Acquire) {
-                self.respawn_if_closed();
+                self.respawn_if_closed().await;
                 if self.try_send_pending(pending)?.is_ok() {
                     return response.await.map_err(|_| IpcError::disconnected())?;
                 }
@@ -241,20 +262,32 @@ impl RuntimeSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(ActiveBridge { commands, worker }) = previous {
-            drop(commands);
-            let _ = worker.stop.send(());
-            let _ = worker.task.await;
+        if let Some(bridge) = previous {
+            let _ = stop_worker(bridge).await;
         }
         let outcome = async_runtime::spawn_blocking(commit)
             .await
             .map_err(|_| IpcError::new("INTERNAL_ERROR", "Could not switch the active profile"))?
             .map_err(IpcError::from);
-        let next = spawn_worker(self.profile.clone(), self.preferences.clone());
-        *self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+        let mut next = Some(spawn_worker(self.profile.clone(), self.preferences.clone()));
+        // The slot is empty for the whole commit, so a shutdown that started in
+        // that window found nothing to stop. Re-check under the lock and stop the
+        // replacement here rather than leaving a worker running after `app.exit`.
+        let installed = {
+            let mut guard = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.shutting_down.load(Ordering::Acquire) {
+                false
+            } else {
+                *guard = next.take();
+                true
+            }
+        };
+        if !installed && let Some(next) = next {
+            let _ = stop_worker(next).await;
+        }
         outcome
     }
 
@@ -268,14 +301,30 @@ impl RuntimeSession {
 
     pub fn begin_shutdown(&self) -> Option<JoinHandle<IpcResult<()>>> {
         self.shutting_down.store(true, Ordering::Release);
-        let ActiveBridge { commands, worker } = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()?;
-        drop(commands);
-        let _ = worker.stop.send(());
-        Some(worker.task)
+        // Only the first quit request owns the shutdown task; a second one would
+        // otherwise race the first for a worker slot that is already empty and
+        // report a spurious disconnect.
+        if self.shutdown_started.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let active = Arc::clone(&self.active);
+        let reconfigure = Arc::clone(&self.reconfigure);
+        Some(async_runtime::spawn(async move {
+            // A profile switch empties the worker slot while it copies and
+            // commits the staged generation, so taking a snapshot of the slot
+            // here could miss the worker that the switch installs right after.
+            // Waiting for the reconfigure lock makes the shutdown see the final
+            // state of the switch instead of a transient one.
+            let _reconfigure = reconfigure.lock().await;
+            let bridge = active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            match bridge {
+                Some(bridge) => stop_worker(bridge).await,
+                None => Ok(()),
+            }
+        }))
     }
 }
 
@@ -287,6 +336,24 @@ fn spawn_worker(profile: Profile, preferences: Arc<Preferences>) -> ActiveBridge
         commands,
         worker: Worker { stop, task },
     }
+}
+
+/// Stop one worker and wait for its task to end.
+///
+/// Awaiting instead of aborting is what releases the profile host and the
+/// authenticated broker session: an aborted task drops them only when the
+/// runtime eventually polls the cancellation, which used to leave the profile
+/// locked against the relaunch that follows an in-app update.
+async fn stop_worker(bridge: ActiveBridge) -> IpcResult<()> {
+    let ActiveBridge { commands, worker } = bridge;
+    drop(commands);
+    let _ = worker.stop.send(());
+    worker.task.await.map_err(|error| {
+        IpcError::new(
+            "INTERNAL_ERROR",
+            format!("The desktop runtime worker did not stop: {error}"),
+        )
+    })?
 }
 
 struct FrameWriter(Zeroizing<Vec<u8>>);
@@ -641,6 +708,55 @@ mod tests {
                 .unwrap_err()
                 .code,
             "UNAVAILABLE"
+        );
+    }
+
+    /// A profile switch empties the worker slot while it copies and commits the
+    /// staged generation. A shutdown that only looked at that slot found nothing
+    /// and reported "already stopped", so the quit path returned without ever
+    /// calling `app.exit` — the window stayed open with no runtime behind it.
+    #[tokio::test]
+    async fn shutdown_during_a_profile_switch_still_stops_the_replacement_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let args = crate::cli::Args::parse_from([
+            "lnwjud".as_ref(),
+            "--data-root".as_ref(),
+            root.path().as_os_str(),
+        ]);
+        let runtime = std::sync::Arc::new(RuntimeSession::start(args.profile));
+        let profile = lnwjud_runtime::desktop_profile::initialize_isolated(root.path(), None, None)
+            .unwrap()
+            .data_path;
+        runtime
+            .request(object(json!({"command":"snapshot"})))
+            .await
+            .unwrap();
+
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let switching = {
+            let runtime = std::sync::Arc::clone(&runtime);
+            tokio::spawn(async move {
+                runtime
+                    .rebind_after_profile_change(move || {
+                        let _ = entered.send(());
+                        let _ = blocked.recv();
+                        Ok(9usize)
+                    })
+                    .await
+            })
+        };
+        waiting.await.unwrap();
+        let shutdown = runtime
+            .begin_shutdown()
+            .expect("shutdown must be owned while the worker slot is empty");
+        release.send(()).unwrap();
+        shutdown.await.unwrap().unwrap();
+        assert_eq!(switching.await.unwrap().unwrap(), 9);
+        assert!(runtime.begin_shutdown().is_none());
+        assert!(
+            ProfileHost::open(&profile).is_ok(),
+            "the replacement worker outlived the shutdown"
         );
     }
 }

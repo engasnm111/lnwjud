@@ -24,6 +24,12 @@ import { nativeDashboard, nativeInstallActivity, nativeMcpStatus, nativeTunnelSt
 type RequestFields = Readonly<Record<string, unknown>>;
 export type NativeDesktopRequest = <T>(command: string, fields?: RequestFields) => Promise<T>;
 
+/**
+ * `getLogEvents` answers with the incremental page and, when the request's
+ * cursor belongs to a replaced runtime, `reset: true` to say the IDs restarted.
+ */
+type LogEventsPage = Pick<LogSnapshot, 'lines'> & { readonly reset?: boolean };
+
 interface TauriRendererApi {
   readonly core: {
     invoke<T>(command: 'desktop_request', args: { readonly request: RequestFields }): Promise<T>;
@@ -84,6 +90,28 @@ function applicationUpdateStatus(snapshot: NativeDesktopSnapshot): UpdateStatus 
   };
 }
 
+/**
+ * Whether the renderer may start profile-dependent work.
+ *
+ * An in-app update boots the candidate build against a staged profile while
+ * the update worker is still verifying and promoting it. Requests the runtime
+ * answers in that window are read-only previews of the *old* profile, so
+ * startup work (log streaming, the startup Doctor, automatic update checks)
+ * must wait for the `rendererReady` handshake, which the host only answers
+ * once the staged profile is the active profile. A browser build has no
+ * staged-update phase, so it starts activated.
+ */
+let rendererActivated = typeof window === 'undefined' || nativeWindow() === undefined;
+
+const rendererActivationListeners = new Set<() => void>();
+
+/** Releases renderer work that was deferred until the profile was activated. */
+export function markRendererActivated(): void {
+  if (rendererActivated) return;
+  rendererActivated = true;
+  for (const listener of rendererActivationListeners) listener();
+}
+
 export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = confirmAction): { api: LnwjudApi; connectedMethods: readonly string[] } {
   let snapshotRequest: Promise<NativeDesktopSnapshot> | null = null;
   const snapshot = (): Promise<NativeDesktopSnapshot> => {
@@ -134,7 +162,11 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       ...activity,
       backups,
       recovery,
-      remoteMcp: remoteMcp ?? projected.remoteMcp,
+      // The host answers with its live Remote MCP status, which has no
+      // dependency-version projection. Replacing the projected status wholesale
+      // dropped cloudflaredVersions from every dashboard refresh, so the
+      // Cloudflare version row went blank on the native desktop.
+      remoteMcp: remoteMcp === null ? projected.remoteMcp : { ...projected.remoteMcp, ...remoteMcp },
       managedProcessCount: processes.length,
       agentState: activity.inFlight.length > 0 ? 'busy' : projected.agentState,
     };
@@ -163,8 +195,15 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
         id: row.id ?? `native-provider-${index}`,
         title: row.title,
         required: row.id !== undefined,
+        // The native Doctor rows describe each tunnel dependency with the state
+        // the dependency worker last observed. `checking`, `retryPending` and
+        // `auto` are real states: only an unreadable status is `unknown`, which
+        // the panel ranks as an unresolved problem.
         status: row.status === 'passed' || row.status === 'available' ? 'pass'
-          : row.status === 'failed' ? 'fail' : row.status === 'missing' ? 'warn' : 'unknown',
+          : row.status === 'failed' ? 'fail'
+          : row.status === 'missing' ? 'warn'
+          : row.status === 'checking' || row.status === 'retryPending' || row.status === 'auto' ? 'warn'
+          : 'unknown',
         summary: row.detail,
         affectedToolNames: [],
         checkedAt,
@@ -177,7 +216,11 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
   const activityListeners = new Set<(activity: InstallActivitySnapshot) => void>();
   let activityTimer: ReturnType<typeof setTimeout> | null = null;
   let pollingActivity = false;
-  let previousOperations = '';
+  // `null` means "no activity snapshot has been observed yet". An empty
+  // sentinel made the first poll of an idle host compare equal to its own
+  // fingerprint, so the listener that leaves its loading state on the first
+  // snapshot never received one.
+  let previousOperations: string | null = null;
   let confirmedUpdate: string | null = null;
 
   async function pollActivity(): Promise<void> {
@@ -217,9 +260,13 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       }
       const update = current.tunnel?.update;
       if (update?.state === 'restartRequired' && update.approval !== confirmedUpdate) {
-        confirmedUpdate = update.approval;
-        const restart = await confirmAction(createTranslator(current.locale)('settingsPage.confirmAutomaticTunnelRestart', { version: update.to }), current.locale);
+        const restart = await confirm(createTranslator(current.locale)('settingsPage.confirmAutomaticTunnelRestart', { version: update.to }), current.locale);
         await request('confirmTunnelUpdate', { approval: update.approval, restart });
+        // Record the approval only after the host accepted it. The previous
+        // order marked it handled before the request resolved, so a transient
+        // IPC failure permanently skipped both the prompt and the submission
+        // and left the tunnel stranded in `restartRequired`.
+        confirmedUpdate = update.approval;
       }
     } catch (error: unknown) {
       console.warn('Could not refresh managed tunnel status', error);
@@ -237,6 +284,11 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
   let installPending: Promise<{ accepted: boolean; status: UpdateStatus }> | null = null;
   let updateTimer: ReturnType<typeof setTimeout> | null = null;
   let updateScheduleGeneration = 0;
+  // An update candidate renders before its staged profile is promoted, so a
+  // startup update check would only re-check the release it is replacing.
+  rendererActivationListeners.add(() => {
+    if (updateListeners.size > 0) scheduleAppChecks(true);
+  });
 
   function publishUpdate(status: UpdateStatus): UpdateStatus {
     updateStatus = status;
@@ -312,6 +364,9 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
   }
 
   function scheduleAppChecks(startup: boolean): void {
+    // `markRendererActivated` replays the startup schedule once the staged
+    // update profile is live.
+    if (!rendererActivated) return;
     const generation = ++updateScheduleGeneration;
     if (updateTimer !== null) clearTimeout(updateTimer);
     updateTimer = null;
@@ -328,9 +383,19 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
   }
 
   const logListeners = new Set<(line: LogLine) => void>();
+  const logResetListeners = new Set<() => void>();
   let logTimer: ReturnType<typeof setTimeout> | null = null;
   let pullingLogs = false;
   let lastLogId = 0;
+
+  // Log IDs restart at 1 in each runtime process, so a replaced runtime (desktop
+  // restart, crash recovery, staged-update handover, portable import) makes the
+  // retained cursor meaningless: every new line has a lower ID and a plain
+  // `id > lastLogId` filter drops the entire stream from then on.
+  function resetLogEpoch(): void {
+    lastLogId = 0;
+    for (const callback of logResetListeners) callback();
+  }
 
   async function getLogSnapshot(): Promise<LogSnapshot> {
     const current = await request<LogSnapshot>('getLogSnapshot');
@@ -343,8 +408,10 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     logTimer = null;
     let interval = typeof document !== 'undefined' && document.hidden ? 5_000 : 1_500;
     try {
-      const { lines } = await request<Pick<LogSnapshot, 'lines'>>('getLogEvents', { afterId: lastLogId });
+      const page = await request<LogEventsPage>('getLogEvents', { afterId: lastLogId });
+      if (page.reset === true) resetLogEpoch();
       if (logListeners.size === 0) return;
+      const { lines } = page;
       for (const line of lines) {
         if (line.id <= lastLogId) continue;
         lastLogId = line.id;
@@ -409,9 +476,9 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       return nativeMcpStatus(await snapshot());
     },
     restartMcp: async () => {
-      const workspaceId = await activeProject();
-      await request('stopMcp');
-      await request('startMcp', { workspaceId });
+      // One atomic host request keeps the tunnel and Remote MCP intent intact;
+      // a stopMcp/startMcp pair cleared both and could leave MCP stopped.
+      await request('restartMcp');
       return nativeMcpStatus(await snapshot());
     },
     saveTunnelApiKey: async ({ apiKey }) => {
@@ -456,7 +523,13 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       }
       return status;
     },
-    getInstallActivity: async () => nativeInstallActivity(await snapshot(), new Date().toISOString()),
+    getInstallActivity: async () => {
+      const activity = nativeInstallActivity(await snapshot(), new Date().toISOString());
+      // A direct read is the same observation the poll would report, so it
+      // becomes the baseline instead of being replayed as a change.
+      previousOperations = activity.operations.map(({ kind }) => kind).join(',');
+      return activity;
+    },
     getToolCatalog: ({ locale }) => toolCatalog(locale),
     openToolSetupTarget: async ({ target }) => {
       if (!['git_download', 'ripgrep_releases', 'windows_optional_features'].includes(target)) throw new Error('Unknown tool setup target');
@@ -528,7 +601,13 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     installUpdate: installNativeUpdate,
     getPortableMigrationStatus: () => request('getPortableMigrationStatus'),
     dismissPortableMigrationPrompt: () => request('dismissPortableMigrationPrompt'),
-    importExistingProfileIntoPortable: (fields) => request('importExistingProfileIntoPortable', { ...fields }),
+    importExistingProfileIntoPortable: async (fields) => {
+      const result = await request<Awaited<ReturnType<LnwjudApi['importExistingProfileIntoPortable']>>>('importExistingProfileIntoPortable', { ...fields });
+      // The imported profile can bring its own runtime session with it, so the
+      // IDs this window has been reading no longer belong to the stream.
+      resetLogEpoch();
+      return result;
+    },
     getMutationApprovalPrompt: () => request('getMutationApprovalPrompt'),
     resolveMutationApprovalPrompt: ({ approved }) => request('resolveMutationApprovalPrompt', { approved }),
     launchManagedBrowser: () => request('launchManagedBrowser'),
@@ -547,9 +626,14 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       }
       return () => {
         activityListeners.delete(callback);
-        if (activityListeners.size === 0 && activityTimer !== null) {
-          clearTimeout(activityTimer);
-          activityTimer = null;
+        if (activityListeners.size === 0) {
+          // Nothing is watching, so the next subscriber starts from "unknown"
+          // and must receive its own first snapshot.
+          previousOperations = null;
+          if (activityTimer !== null) {
+            clearTimeout(activityTimer);
+            activityTimer = null;
+          }
         }
       };
     },
@@ -576,6 +660,12 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
           clearTimeout(logTimer);
           logTimer = null;
         }
+      };
+    },
+    onLogReset: (callback) => {
+      logResetListeners.add(callback);
+      return () => {
+        logResetListeners.delete(callback);
       };
     },
   } satisfies Partial<LnwjudApi>;

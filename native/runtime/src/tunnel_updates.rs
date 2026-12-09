@@ -37,6 +37,16 @@ pub trait TunnelLifecycle {
     fn start_and_wait(&mut self, executable: &Path) -> impl Future<Output = Result<()>> + Send;
 }
 
+/// What a profile runtime actually started.
+///
+/// `version` is the release that passed readiness, which differs from the
+/// selected binding when the selected release failed and the previous one was
+/// restored.
+pub(crate) struct TunnelStart {
+    pub managed: bool,
+    pub version: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(
     tag = "state",
@@ -269,7 +279,7 @@ impl TunnelUpdates {
         &self,
         binding: DependencyBinding,
         runtime: &mut impl TunnelLifecycle,
-    ) -> Result<bool> {
+    ) -> Result<TunnelStart> {
         match binding {
             DependencyBinding::Manual { path, present } => {
                 if !present {
@@ -278,19 +288,29 @@ impl TunnelUpdates {
                     ));
                 }
                 runtime.start_and_wait(&path).await?;
-                Ok(false)
+                Ok(TunnelStart {
+                    managed: false,
+                    version: None,
+                })
             }
             DependencyBinding::Auto { staged } => {
-                if let Err(error) = runtime.start_and_wait(&staged.path).await {
+                let version = if let Err(error) = runtime.start_and_wait(&staged.path).await {
                     let previous = self.recover_failed_start(&staged)?.ok_or(error)?;
                     runtime.start_and_wait(&previous.path).await?;
-                } else if let Err(error) = self.record_start_succeeded(&staged) {
+                    previous.version
+                } else {
+                    staged.version.clone()
+                };
+                if let Err(error) = self.record_start_succeeded(&staged) {
                     if let TunnelState::Owned { generation } = runtime.state()? {
                         runtime.drain_and_stop(generation).await?;
                     }
                     return Err(error);
                 }
-                Ok(true)
+                Ok(TunnelStart {
+                    managed: true,
+                    version: Some(version),
+                })
             }
         }
     }
@@ -645,6 +665,41 @@ mod tests {
         assert_eq!(fallback.version, "v0.0.20");
         assert_eq!(selection(&updates)?.version, "v0.0.20");
         assert_eq!(runtime.changes, ["start:v0.0.20", "stop"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rolled_back_start_reports_the_release_that_actually_passed_readiness() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut updates = TunnelUpdates::open(dir.path(), Provider::TunnelClient)?;
+        let mut runtime = FixtureRuntime::new();
+        start_first(&mut updates, &mut runtime).await?;
+        runtime.drain_and_stop(1).await?;
+        for version in ["v0.0.21", "v0.0.22"] {
+            let next = stage_fixture(&updates.data, updates.provider, version)?;
+            assert!(matches!(
+                updates.offer(next, &mut runtime)?,
+                UpdateState::ReadyOnNextStart { .. }
+            ));
+        }
+
+        // The selected release fails readiness and the previous one is
+        // restored, so the version the caller reports must be the previous one.
+        runtime.fail_version = Some("v0.0.22");
+        let started = updates
+            .start_selected(
+                DependencyBinding::Auto {
+                    staged: selection(&updates)?,
+                },
+                &mut runtime,
+            )
+            .await?;
+        assert!(started.managed);
+        assert_eq!(started.version.as_deref(), Some("v0.0.20"));
+        assert_eq!(
+            runtime.changes,
+            ["start:v0.0.20", "stop", "start:v0.0.22", "start:v0.0.20"]
+        );
         Ok(())
     }
 }

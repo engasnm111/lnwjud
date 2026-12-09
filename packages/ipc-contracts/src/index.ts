@@ -2,7 +2,7 @@ import type { WorkflowPrepareRequest, WorkflowTemplate, WorkflowDraft, CallHisto
 export type * from './workflow-contracts.js';
 
 export const APP_NAME = 'lnwjud';
-export const APP_VERSION = '6.0.3';
+export const APP_VERSION = '6.0.4';
 
 export interface WorkflowChoicesRequest {
   readonly workspaceId: string;
@@ -1485,6 +1485,12 @@ export interface LnwjudApi {
   importExistingProfileIntoPortable(request: ImportExistingProfileIntoPortableRequest): Promise<IpcResponseMap[typeof ipcChannels.importExistingProfileIntoPortable]>;
   getGitDiff(request: GetGitDiffRequest): Promise<IpcResponseMap[typeof ipcChannels.getGitDiff]>;
   onLogEvent(callback: (line: LogLine) => void): () => void;
+  /**
+   * Log IDs restart at 1 whenever the runtime process is replaced. When that
+   * happens the retained lines belong to a stream that no longer exists, and
+   * subscribers must drop them before appending the new epoch's lines.
+   */
+  onLogReset?(callback: () => void): () => void;
   onUpdateStatus(callback: (status: UpdateStatus) => void): () => void;
   onInstallActivity(callback: (snapshot: InstallActivitySnapshot) => void): () => void;
 }

@@ -3,22 +3,32 @@ use super::{
     lock_profile_preparation, read_active, validate_active,
 };
 #[cfg(any(windows, test))]
+use super::read_portable_active;
+#[cfg(any(windows, test))]
 use super::{PortableMigrationStatus, PortableProfileImportResult};
 use crate::{
-    Result, RuntimeError, migration,
+    Result, RuntimeError, migration, profile_ipc::RUNTIME_MARKER,
     profiles::{self, ProfileFlavor, is_regular},
     store::{DATABASE_NAME, Store},
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
 const UPDATE_PROFILE: &str = "app-update-profile.json";
+/// The STDIO broker drains live calls for a bounded time before it releases
+/// `profile-host.lock`. An updater that gives up on the first refusal turns an
+/// ordinary clean shutdown — the one that precedes every in-app update — into
+/// a hard "profile is locked" failure.
+const PROFILE_HOST_WAIT: Duration = Duration::from_secs(15);
+const PROFILE_HOST_RETRY: Duration = Duration::from_millis(100);
 const PORTABLE_MIGRATION_RECORD: &str = "portable-migration.json";
 const PREPARED_RECEIPT_LIMIT: u64 = 64 * 1024;
 const PORTABLE_MIGRATION_LIMIT: u64 = 16 * 1024;
@@ -37,7 +47,7 @@ impl AppUpdateProfile {
         let root = dunce::canonicalize(root)?;
         let _preparation = lock_profile_preparation(&root)?;
         let original = read_active(&root)?.ok_or_else(invalid_pointer)?;
-        let owner = lock_profile_host(&original.data_path)?;
+        let owner = lock_profile_host_waiting(&original.data_path)?;
         let previous_generation = original.data_path.parent().ok_or_else(invalid_pointer)?;
         let staging = tempfile::Builder::new()
             .prefix("profile-")
@@ -79,6 +89,24 @@ impl AppUpdateProfile {
         }
         validate_active(&self.root, &self.candidate)?;
         write_record(&self.root, POINTER, &self.candidate, true)
+    }
+}
+
+/// Take the outgoing profile owner's lock, giving a clean shutdown time to
+/// finish its drain first.
+///
+/// Only `ProfileLocked` is retried: an IO or permission error means the lock
+/// itself is unusable and waiting cannot fix it.
+fn lock_profile_host_waiting(data: &Path) -> Result<File> {
+    let deadline = Instant::now() + PROFILE_HOST_WAIT;
+    loop {
+        match lock_profile_host(data) {
+            Ok(owner) => return Ok(owner),
+            Err(RuntimeError::ProfileLocked) if Instant::now() < deadline => {
+                std::thread::sleep(PROFILE_HOST_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -162,7 +190,7 @@ pub fn initialize_windows_portable(root: &Path) -> Result<ActiveProfile> {
         return Err(invalid_pointer());
     }
     let _preparation = lock_profile_preparation(&profiles)?;
-    if let Some(selected) = read_active(&profiles)? {
+    if let Some(selected) = read_portable_active(&profiles)? {
         return Ok(selected);
     }
 
@@ -218,7 +246,7 @@ pub(crate) fn portable_migration_status_with(
 ) -> Result<PortableMigrationStatus> {
     let root = verify_portable_root(root)?;
     let profiles_dir = root.join("profiles");
-    let active = read_active(&profiles_dir)?.ok_or_else(invalid_pointer)?;
+    let active = read_portable_active(&profiles_dir)?.ok_or_else(invalid_pointer)?;
     let record = read_portable_migration_record(&profiles_dir)?;
     let current = profiles::inspect_profile_summary(&active.data_path, ProfileFlavor::NativeSetup, true)?
         .ok_or_else(invalid_pointer)?;
@@ -524,26 +552,47 @@ fn translate_receipt(
     Ok(path)
 }
 
+/// The managed browser's `--user-data-dir`, created inside the profile by
+/// `browser::launch`.
+const BROWSER_PROFILE: &str = "browser-profile";
+
+/// Entries a copied generation must not inherit.
+///
+/// The live database is snapshotted separately, and the rest of the list belongs
+/// to a process that keeps running while the copy is made.
+fn is_not_inherited(source: &Path, profile: &Path, name: &OsStr) -> bool {
+    let skipped: &[&str] = if source == profile {
+        &[
+            DATABASE_NAME,
+            "lnwjud.sqlite-shm",
+            "lnwjud.sqlite-wal",
+            "lnwjud.sqlite-journal",
+            PROFILE_HOST_LOCK,
+            // Chrome leaves `SingletonLock`/`SingletonCookie`/`SingletonSocket`
+            // symlinks and a Unix socket in its cache, and holds exclusive
+            // Windows locks on `LOCK`/`Cookies`/`History` while it runs, so
+            // copying this directory aborted every Linux AppImage update and
+            // every Windows Setup/Portable update and Portable import. It also
+            // names the loopback broker of the process that wrote it, which
+            // would point new clients at the previous generation.
+            BROWSER_PROFILE,
+            RUNTIME_MARKER,
+        ]
+    } else if profile.parent() == Some(source) {
+        &["prepared.json", UPDATE_PROFILE]
+    } else {
+        &[]
+    };
+    skipped
+        .iter()
+        .any(|artifact| name.eq_ignore_ascii_case(artifact))
+}
+
 fn copy_generation(source: &Path, target: &Path, profile: &Path) -> Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let name = entry.file_name();
-        let skip = if source == profile {
-            [
-                DATABASE_NAME,
-                "lnwjud.sqlite-shm",
-                "lnwjud.sqlite-wal",
-                "lnwjud.sqlite-journal",
-                PROFILE_HOST_LOCK,
-            ]
-            .iter()
-            .any(|artifact| name.eq_ignore_ascii_case(artifact))
-        } else if profile.parent() == Some(source) {
-            name == "prepared.json" || name == UPDATE_PROFILE
-        } else {
-            false
-        };
-        if skip {
+        if is_not_inherited(source, profile, &name) {
             continue;
         }
         let path = entry.path();
@@ -551,18 +600,58 @@ fn copy_generation(source: &Path, target: &Path, profile: &Path) -> Result<()> {
         let destination = target.join(&name);
         if metadata.is_dir() && dunce::canonicalize(&path)? == path {
             fs::create_dir(&destination)?;
+            copy_mode(&metadata, &destination)?;
             copy_generation(&path, &destination, profile)?;
         } else if is_regular(&metadata) {
-            let mut input = File::open(path)?;
-            let mut output = File::create_new(destination)?;
+            let mut input = File::open(&path)?;
+            let mut output = create_private_file(&destination)?;
             io::copy(&mut input, &mut output)?;
             output.sync_all()?;
-        } else {
-            return Err(RuntimeError::Conflict(
-                "The app update profile contains a linked or special file".to_owned(),
-            ));
+            copy_mode(&metadata, &destination)?;
         }
+        // Anything else is a link, socket or device that a running process
+        // owns. Recursing through it would duplicate data the new generation
+        // does not own and recreating it would leave two processes on one path,
+        // so the entry is simply absent from the copy.
     }
+    Ok(())
+}
+
+/// Creates the destination `0o600` so a private profile secret is never briefly
+/// world-readable while its bytes are copied.
+#[cfg(unix)]
+fn create_private_file(destination: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    Ok(File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)?)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(destination: &Path) -> Result<File> {
+    Ok(File::create_new(destination)?)
+}
+
+/// Copies source permission bits onto a copied entry.
+///
+/// `File::create_new` applies the process umask, so the copy turned the `0o600`
+/// file-checkpoint key into a world-readable `0o644` file that
+/// `file_checkpoints::open_key` then rejected — breaking every write, edit and
+/// checkpoint restore after a Linux AppImage update — and dropped the `0o700`
+/// execute bit from managed `tunnel-client`/`cloudflared` builds. Special bits
+/// are masked off; a profile never legitimately carries them.
+#[cfg(unix)]
+fn copy_mode(source: &fs::Metadata, destination: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = source.permissions().mode() & 0o777;
+    fs::set_permissions(destination, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn copy_mode(_source: &fs::Metadata, _destination: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -593,6 +682,131 @@ mod tests {
         let store = Store::open(data)?;
         let connection = store.connection()?;
         write_setting(&connection, "profile-update-test", value)
+    }
+
+    /// Chrome keeps its cache, its exclusive `LOCK`/`Cookies` files and the
+    /// socket files of the process that wrote it inside the profile. Copying
+    /// them aborted every Windows Setup/Portable update with a sharing
+    /// violation while the browser was still running, aborted every Linux
+    /// AppImage update with "The app update profile contains a linked or
+    /// special file", and pointed new clients at the previous generation's
+    /// loopback broker.
+    #[test]
+    fn a_generation_copy_skips_the_browser_cache_and_the_live_broker_marker() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = dunce::canonicalize(sandbox.path())?;
+        let source = root.join("data");
+        let browser = source.join(BROWSER_PROFILE);
+        fs::create_dir_all(browser.join("Default"))?;
+        fs::write(browser.join("LOCK"), b"lock")?;
+        fs::write(browser.join("Default").join("Cookies"), b"cookies")?;
+        fs::write(source.join(RUNTIME_MARKER), b"{\"port\":1}")?;
+        fs::write(source.join("user-notes.json"), b"notes")?;
+        let logs = source.join("runtime").join("logs");
+        fs::create_dir_all(&logs)?;
+        fs::write(logs.join("state.bin"), b"state")?;
+        // Windows denies every other opener on these files while Chrome runs.
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .share_mode(0)
+                .open(browser.join("LOCK"))?
+        };
+
+        let target = root.join("target");
+        fs::create_dir(&target)?;
+        copy_generation(&source, &target, &source)?;
+
+        assert!(!target.join(BROWSER_PROFILE).try_exists()?);
+        assert!(!target.join(RUNTIME_MARKER).try_exists()?);
+        assert_eq!(fs::read(target.join("user-notes.json"))?, b"notes");
+        assert_eq!(
+            fs::read(target.join("runtime").join("logs").join("state.bin"))?,
+            b"state"
+        );
+        Ok(())
+    }
+
+    /// The source generation's promotion records must not travel with the copy:
+    /// a copied `prepared.json` re-points the new generation's receipt at the
+    /// old paths, and `app-update-profile.json` marks a profile as pending.
+    #[test]
+    fn a_generation_copy_drops_the_promotion_records_of_the_source_generation() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = dunce::canonicalize(sandbox.path())?;
+        let generation = root.join("generation");
+        let data = generation.join("data");
+        fs::create_dir_all(&data)?;
+        fs::write(generation.join("prepared.json"), b"{}")?;
+        fs::write(generation.join(UPDATE_PROFILE), b"{}")?;
+        fs::write(generation.join("legacy-backup.sqlite"), b"backup")?;
+        fs::write(data.join("user-notes.json"), b"notes")?;
+
+        let target = root.join("target");
+        fs::create_dir(&target)?;
+        copy_generation(&generation, &target, &data)?;
+
+        assert!(!target.join("prepared.json").try_exists()?);
+        assert!(!target.join(UPDATE_PROFILE).try_exists()?);
+        assert_eq!(fs::read(target.join("legacy-backup.sqlite"))?, b"backup");
+        assert_eq!(
+            fs::read(target.join("data").join("user-notes.json"))?,
+            b"notes"
+        );
+        Ok(())
+    }
+
+    /// `File::create_new` applies the process umask, so the copy used to turn
+    /// the `0o600` file-checkpoint key into a world-readable `0o644` file that
+    /// `file_checkpoints::open_key` rejected, and dropped the `0o700` execute
+    /// bit from managed `tunnel-client`/`cloudflared` builds.
+    #[cfg(unix)]
+    #[test]
+    fn a_generation_copy_preserves_unix_modes_and_skips_links() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| -> Result<u32> {
+            Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+        };
+
+        let sandbox = tempfile::tempdir()?;
+        let root = dunce::canonicalize(sandbox.path())?;
+        let source = root.join("data");
+        let managed = source.join("runtime").join("bin");
+        fs::create_dir_all(&managed)?;
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o700))?;
+        let key = source.join("file-checkpoint.key");
+        fs::write(&key, b"secret")?;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        let binary = managed.join("tunnel-client");
+        fs::write(&binary, b"binary")?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        let special = source.join("setuid-helper");
+        fs::write(&special, b"helper")?;
+        fs::set_permissions(&special, fs::Permissions::from_mode(0o4755))?;
+        let browser = source.join(BROWSER_PROFILE);
+        fs::create_dir(&browser)?;
+        std::os::unix::fs::symlink("/nonexistent/Chrome", browser.join("SingletonLock"))?;
+        // A dead link outside the browser directory must be skipped, not fatal.
+        std::os::unix::fs::symlink("/nonexistent/lnwjud", source.join("stale-link"))?;
+
+        let target = root.join("target");
+        fs::create_dir(&target)?;
+        copy_generation(&source, &target, &source)?;
+
+        assert_eq!(mode(&target.join("file-checkpoint.key"))?, 0o600);
+        assert_eq!(mode(&target.join("runtime").join("bin"))?, 0o700);
+        assert_eq!(
+            mode(&target.join("runtime").join("bin").join("tunnel-client"))?,
+            0o700
+        );
+        // A profile never legitimately carries setuid/setgid bits.
+        assert_eq!(mode(&target.join("setuid-helper"))?, 0o755);
+        assert!(!target.join(BROWSER_PROFILE).try_exists()?);
+        assert!(fs::symlink_metadata(target.join("stale-link")).is_err());
+        Ok(())
     }
 
     #[test]
@@ -686,6 +900,33 @@ mod tests {
         let new_backup = new_parent.join("legacy-backup").join(DATABASE_NAME);
         assert_eq!(new_receipt["backupDatabase"].as_str(), new_backup.to_str());
         assert_eq!(fs::read(new_backup)?, b"recorded backup");
+        Ok(())
+    }
+
+    /// Every in-app update starts right after the previous Desktop process
+    /// stopped, and its STDIO broker keeps `profile-host.lock` for a bounded
+    /// drain. The updater used to treat that first refusal as a hard failure,
+    /// so Setup, Portable and AppImage all rolled back an update that had
+    /// nothing wrong with it.
+    #[test]
+    fn candidate_preparation_waits_out_the_profile_owner_drain() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = dunce::canonicalize(sandbox.path())?;
+        let active = initialize_isolated(&root, None, None)?;
+        let owner = lock_profile_host(&active.data_path)?;
+        let data = active.data_path.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(owner);
+        });
+
+        let started = Instant::now();
+        let held = lock_profile_host_waiting(&data)?;
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        // The waiter now owns the profile the drain released.
+        assert!(lock_profile_host(&data).is_err());
+        drop(held);
+        release.join().unwrap();
         Ok(())
     }
 
@@ -1020,6 +1261,81 @@ mod tests {
                 .as_deref(),
             Some("original")
         );
+        Ok(())
+    }
+
+    /// A USB stick that is mounted under a new drive letter keeps the same
+    /// verified generation; only the absolute prefix moved. Reading the plain
+    /// pointer is what used to abort every Portable launch after the change.
+    #[test]
+    fn portable_root_repairs_a_generation_that_moved_to_another_drive() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let base = dunce::canonicalize(sandbox.path())?;
+        let original = base.join("usb").join("lnwjud-portable");
+        fs::create_dir_all(&original)?;
+        fs::write(original.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
+        let first = initialize_windows_portable(&original)?;
+        set_value(&first.data_path, "kept")?;
+        let generation = first
+            .data_path
+            .parent()
+            .and_then(Path::file_name)
+            .ok_or_else(invalid_pointer)?
+            .to_os_string();
+
+        let moved = base.join("other-stick").join("lnwjud-portable");
+        fs::create_dir_all(moved.parent().ok_or_else(invalid_pointer)?)?;
+        fs::rename(&original, &moved)?;
+        let profiles = moved.join("profiles");
+        assert!(read_active(&profiles).is_err());
+
+        let repaired = initialize_windows_portable(&moved)?;
+        assert_eq!(repaired.data_path, profiles.join(&generation).join("data"));
+        assert_eq!(repaired.source, first.source);
+        assert_eq!(repaired.upgrade_receipt, first.upgrade_receipt);
+        assert_eq!(
+            Store::open(&repaired.data_path)?
+                .setting("profile-update-test")?
+                .as_deref(),
+            Some("kept")
+        );
+        // The repaired pointer is persisted, so the next launch reads it back
+        // without touching the generation again.
+        assert_eq!(read_active(&profiles)?, Some(repaired.clone()));
+        assert_eq!(initialize_windows_portable(&moved)?, repaired);
+        Ok(())
+    }
+
+    /// Only a genuine `profile-<id>/data` tail may be re-rooted, and the
+    /// generation has to exist under the current Portable root.
+    #[test]
+    fn portable_root_refuses_to_adopt_an_unrelated_profile_path() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let base = dunce::canonicalize(sandbox.path())?;
+        let root = base.join("lnwjud-portable");
+        let profiles = root.join("profiles");
+        fs::create_dir_all(&profiles)?;
+        fs::write(root.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
+
+        let elsewhere = base.join("elsewhere").join("data");
+        fs::create_dir_all(&elsewhere)?;
+        for data_path in [
+            elsewhere,
+            base.join("elsewhere").join("profile-deadbeef").join("data"),
+        ] {
+            fs::create_dir_all(&data_path)?;
+            let stray = ActiveProfile {
+                data_path,
+                source: None,
+                upgrade_receipt: None,
+            };
+            fs::write(
+                profiles.join(POINTER),
+                serde_json::to_vec(&stray).map_err(|_| invalid_pointer())?,
+            )?;
+            assert!(read_portable_active(&profiles).is_err());
+            assert!(initialize_windows_portable(&root).is_err());
+        }
         Ok(())
     }
 }

@@ -48,9 +48,12 @@ describe('Remote MCP ngrok settings UI', () => {
   });
 
   it('adds direct setup links for both ChatGPT connection methods', () => {
-    expect(settingsSource).toContain("props.onOpenExternalSetupPage('chatgpt_plugins')");
-    expect(settingsSource).toContain("props.onOpenExternalSetupPage('openai_tunnels')");
-    expect(settingsSource).toContain("props.onOpenExternalSetupPage('openai_api_keys')");
+    // Every action routes through the local wrapper so a failed browser open
+    // reports into that section's message line instead of rejecting silently.
+    expect(settingsSource).toContain("openExternalSetupPage('chatgpt_plugins', setRemoteMcpMessage)");
+    expect(settingsSource).toContain("openExternalSetupPage('openai_tunnels', setTunnelMessage)");
+    expect(settingsSource).toContain("openExternalSetupPage('openai_api_keys', setTunnelMessage)");
+    expect(settingsSource).toContain('await props.onOpenExternalSetupPage(target);');
     expect(settingsSource).toContain("t('settingsPage.openChatgptPlugins')");
   });
 

@@ -108,7 +108,10 @@ Section
     File /oname=lnwjud-build.json "${DESKTOP_BUILD_INFO}"
     IfErrors failed
 
-    StrCpy $FailureStep "verified portable release (close its existing Desktop and MCP first)"
+    ; The runtime installs an already-verified release without stopping the
+    ; running app, so a relaunch over a tray-minimized Desktop or a live MCP
+    ; adapter succeeds. Only a new release waits for a clean shutdown.
+    StrCpy $FailureStep "verified portable release (a new version needs its existing Desktop and MCP closed first)"
     nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --install-windows-payload "$PLUGINSDIR\payload" --install-root "$Root" --release-id ${RELEASE_ID} --runtime-sha ${RUNTIME_SHA} --desktop-sha ${DESKTOP_SHA}'
     Pop $0
     StrCmp $0 "0" +2

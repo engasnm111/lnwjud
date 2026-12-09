@@ -1,4 +1,4 @@
-import type { UserSettings } from '@lnwjud/ipc-contracts';
+import type { InstallActivitySnapshot, LogLine, UserSettings } from '@lnwjud/ipc-contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { createNativeDesktopApi } from '../src/renderer/native-desktop-api.js';
 import { nativeDashboard, nativeInstallActivity, type NativeDesktopSnapshot } from '../src/renderer/native-desktop-state.js';
@@ -144,6 +144,165 @@ describe('the original renderer on the Rust desktop host', () => {
     }
   });
 
+  it('asks again for a tunnel update approval when the host rejected the first submission', async () => {
+    vi.useFakeTimers();
+    const update = { state: 'restartRequired' as const, approval: 'approval-7', from: '1.0.0', to: '1.0.1' };
+    let submissions = 0;
+    const confirm = vi.fn(async () => true);
+    const invoke = vi.fn(async (command: string, fields?: Readonly<Record<string, unknown>>) => {
+      if (command === 'snapshot') {
+        return {
+          ...snapshot,
+          dependencies: {},
+          tunnel: { provider: 'tunnel_client' as const, phase: { state: 'connected' as const }, selectedVersion: null, update },
+        };
+      }
+      if (command === 'confirmTunnelUpdate') {
+        // Every submission must carry the approval id the host reported plus
+        // the operator's restart answer — including the retry.
+        expect(fields).toEqual({ approval: update.approval, restart: true });
+        submissions += 1;
+        // The first submission hits a transient IPC failure, exactly the case
+        // that used to poison the approval for the rest of the process.
+        if (submissions === 1) throw new Error('CONFLICT');
+        return true;
+      }
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) =>
+      invoke(command, fields).then(value => value as T), confirm);
+    const unsubscribe = api.onInstallActivity(() => undefined);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(invoke.mock.calls.filter(([command]) => command === 'confirmTunnelUpdate')).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(10_100);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      const accepted = invoke.mock.calls.filter(([command]) => command === 'confirmTunnelUpdate');
+      expect(accepted).toHaveLength(2);
+      expect(accepted[1]?.[1]).toEqual({ approval: update.approval, restart: true });
+
+      // Once the host accepted it, later polls stay quiet.
+      await vi.advanceTimersByTimeAsync(10_100);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(invoke.mock.calls.filter(([command]) => command === 'confirmTunnelUpdate')).toHaveLength(2);
+    } finally {
+      unsubscribe();
+      vi.useRealTimers();
+    }
+  });
+
+  it('delivers the first settled activity snapshot even when nothing is in progress', async () => {
+    vi.useFakeTimers();
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') return { ...snapshot, dependencies: {} };
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then(value => value as T));
+    const observed: (readonly string[])[] = [];
+    const record = (activity: InstallActivitySnapshot): void => {
+      observed.push(activity.operations.map(({ kind }) => kind));
+    };
+    try {
+      const first = api.onInstallActivity(record);
+      // An idle host produces no change to compare against, so the first
+      // poll itself has to be reported. With an empty-string baseline the
+      // fingerprint matched and the UI stayed on its loading state forever.
+      await vi.advanceTimersByTimeAsync(100);
+      expect(observed).toEqual([[]]);
+
+      // Dropping the last listener forgets the baseline, so the next screen
+      // that needs activity also gets an answer instead of waiting for a
+      // change that never comes.
+      first();
+      const second = api.onInstallActivity(record);
+      await vi.advanceTimersByTimeAsync(100);
+      second();
+      expect(observed).toEqual([[], []]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('restarts the log cursor when a replaced runtime reports a new ID epoch', async () => {
+    vi.useFakeTimers();
+    // The previous runtime handed out IDs up to 900; the replacement restarts
+    // at 1, exactly as the host does after a desktop restart or update handover.
+    const previousEpochLine: LogLine = {
+      id: 900, source: 'mcp', timestamp: '2026-12-01T00:00:00Z', level: 'info', text: 'before restart', workspaceId: null, sessionId: null,
+    };
+    const replay: LogLine[] = [1, 2].map((id) => ({
+      id, source: 'mcp' as const, timestamp: '2026-12-01T00:05:00Z', level: 'info' as const, text: `after restart ${id}`, workspaceId: null, sessionId: null,
+    }));
+    const afterIds: number[] = [];
+    const invoke = vi.fn(async (command: string, fields?: Readonly<Record<string, unknown>>) => {
+      if (command === 'getLogSnapshot') return { lines: [previousEpochLine], tunnelLogPath: null, tunnelLogExists: false };
+      if (command === 'getLogEvents') {
+        const afterId = fields?.afterId as number;
+        afterIds.push(afterId);
+        return afterId >= 900 ? { lines: replay, reset: true } : { lines: [], reset: false };
+      }
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) =>
+      invoke(command, fields).then((value) => value as T));
+    const order: string[] = [];
+    try {
+      await api.getLogSnapshot();
+      const unsubscribeReset = api.onLogReset?.(() => { order.push('reset'); });
+      const unsubscribe = api.onLogEvent((line) => { order.push(`line:${line.id}`); });
+      await vi.advanceTimersByTimeAsync(100);
+      // Without the reset the retained cursor (900) filtered out both lines of
+      // the replacement runtime and the stream stayed empty for good.
+      expect(order).toEqual(['reset', 'line:1', 'line:2']);
+      expect(afterIds).toEqual([900]);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(afterIds).toEqual([900, 2]);
+      unsubscribe();
+      unsubscribeReset?.();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('resets the log cursor after importing a portable profile', async () => {
+    vi.useFakeTimers();
+    const afterIds: number[] = [];
+    const invoke = vi.fn(async (command: string, fields?: Readonly<Record<string, unknown>>) => {
+      if (command === 'getLogSnapshot') {
+        return { lines: [{ id: 40, source: 'mcp', timestamp: '2026-12-01T00:00:00Z', level: 'info', text: 'imported', workspaceId: null, sessionId: null }], tunnelLogPath: null, tunnelLogExists: false };
+      }
+      if (command === 'getLogEvents') {
+        afterIds.push(fields?.afterId as number);
+        return { lines: [], reset: false };
+      }
+      if (command === 'importExistingProfileIntoPortable') return { workspaceCount: 2 };
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) =>
+      invoke(command, fields).then((value) => value as T));
+    let resets = 0;
+    try {
+      await api.getLogSnapshot();
+      const unsubscribeReset = api.onLogReset?.(() => { resets += 1; });
+      const unsubscribe = api.onLogEvent(() => undefined);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(afterIds).toEqual([40]);
+
+      expect(await api.importExistingProfileIntoPortable({ sourcePath: 'C:/previous-profile' })).toEqual({ workspaceCount: 2 });
+      expect(resets).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_500);
+      // The imported profile brings its own runtime session, so polling resumes
+      // from the start of that stream instead of the discarded cursor.
+      expect(afterIds).toEqual([40, 0]);
+      unsubscribe();
+      unsubscribeReset?.();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(['windows', 'linux', 'macos'] as const)('keeps browser download fallback for unsupported %s installations', async (platform) => {
     const invoke = vi.fn(async (command: string) => {
       if (command === 'snapshot') return { ...snapshot, platform };
@@ -224,6 +383,65 @@ describe('the original renderer on the Rust desktop host', () => {
     expect(nativeInstallActivity(snapshot, '2026-11-30T00:00:00.000Z').operations.map(({ kind }) => kind)).toEqual(['tunnel-client']);
   });
 
+  it('keeps the projected cloudflared versions when the live Remote MCP status omits them', async () => {
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') {
+        return {
+          ...snapshot,
+          dependencies: {
+            cloudflare: { state: 'available', binding: { mode: 'auto', staged: { path: '/tools/cloudflared', version: '2026.11.3' } } },
+          },
+        };
+      }
+      if (command === 'getActivitySummary') return { auditEventCount: 0, recentAuditEvents: [], workLog: [], inFlight: [], workLogSessions: [] };
+      if (command === 'listBackups') return [];
+      if (command === 'listProcesses') return [];
+      // The host status carries runtime state only; the dependency-version
+      // projection is produced by the renderer snapshot.
+      if (command === 'getRemoteMcpStatus') {
+        return {
+          state: 'running', provider: 'cloudflare', transport: 'cloudflare', installed: true,
+          automaticInstallAvailable: false, automaticInstallMethod: null, hasAuthtoken: false, ngrokPath: null,
+          localMcpUrl: 'http://127.0.0.1:4100/mcp', localGatewayUrl: 'http://127.0.0.1:4100/oauth',
+          configuredGatewayUrl: 'http://127.0.0.1:4100/oauth', publicMcpUrl: 'https://mcp.example.test/mcp',
+          configuredPublicOrigin: 'https://mcp.example.test', oauthProtected: true, oauthConnected: true,
+          autoStartEnabled: false, message: null,
+        };
+      }
+      throw new Error('Optional fixture command unavailable');
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    const current = await api.getDashboard();
+    expect(current.remoteMcp).toMatchObject({
+      state: 'running',
+      publicMcpUrl: 'https://mcp.example.test/mcp',
+      cloudflaredVersions: { selection: 'auto', selected: '2026.11.3', latest: '2026.11.3' },
+    });
+  });
+
+  it('maps every observed tunnel dependency state onto a doctor status', async () => {
+    const rows = [
+      { title: 'Cloudflare Tunnel', detail: 'Verified release 2026.11.3 is ready at /managed/cloudflared', status: 'available' },
+      { title: 'OpenAI Secure MCP Tunnel', detail: 'Verifying the managed release', status: 'checking' },
+      { title: 'Cloudflare Tunnel (retry)', detail: 'Update check failed (NETWORK_ERROR); verified release v0.0.21 at /managed/tunnel is still usable', status: 'retryPending' },
+      { title: 'Cloudflare Tunnel (preview)', detail: 'The managed release is not verified in this preview session', status: 'auto' },
+      { title: 'Manual path', detail: '/manual/tunnel', status: 'missing' },
+      { title: 'Unavailable dependency', detail: 'No verified release is available (NETWORK_ERROR)', status: 'failed' },
+      { title: 'Unreadable row', detail: '', status: 'something-else' },
+    ];
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'desktopView') return { rows, truncated: false };
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then((value) => value as T));
+    const report = await api.runDoctor();
+    // `available` is what the host now reports for a verified automatic
+    // download; before the fix it reported the selected mode ("auto"), which
+    // this mapping turned into an unknown check.
+    expect(report.checks.map(({ status }) => status)).toEqual(['pass', 'warn', 'warn', 'warn', 'warn', 'fail', 'unknown']);
+    expect(report.checks[0]?.summary).toContain('2026.11.3');
+  });
+
   it('routes allowlisted setup targets and copies only fixed remediation commands', async () => {
     const invoke = vi.fn<(command: string, fields?: Readonly<Record<string, unknown>>) => Promise<null>>().mockResolvedValue(null);
     const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) => invoke(command, fields).then(value => value as T));
@@ -253,6 +471,20 @@ describe('the original renderer on the Rust desktop host', () => {
     expect(invoke.mock.calls.map(([command]) => command)).toEqual(['snapshot', 'checkAppUpdate']);
     expect(connectedMethods).not.toContain('getPonytailPolicyContext');
     await expect(api.getPonytailPolicyContext({ workspaceId: workspace.id })).rejects.toThrow('getPonytailPolicyContext');
+  });
+
+  it('restarts MCP with one atomic request instead of a stop/start pair that clears the tunnel intent', async () => {
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'restartMcp') return true;
+      if (command === 'snapshot') return { ...snapshot, mcpUrl: 'http://127.0.0.1:49321/mcp' };
+      throw new Error('Unexpected native operation: ' + command);
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string, fields?: Readonly<Record<string, unknown>>) =>
+      invoke(command, fields).then((value) => value as T));
+    expect(await api.restartMcp()).toMatchObject({ running: true, url: 'http://127.0.0.1:49321/mcp' });
+    // `stopMcp` + `startMcp` cleared the persisted tunnel/Remote MCP intent and
+    // could leave MCP stopped when the start failed.
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(['restartMcp', 'snapshot']);
   });
 
   it('waits for tunnel startup settlement through preparing/connecting to running', async () => {

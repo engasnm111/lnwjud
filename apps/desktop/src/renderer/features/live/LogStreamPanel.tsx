@@ -9,6 +9,7 @@ import { CopyableScopeBadge } from '../CopyableScopeBadge.js';
 import { SearchableSelect } from '../../components/ui/SearchableSelect.js';
 import { ExpandableTargetDetail } from '../logs/ExpandableTargetDetail.js';
 import { activeDetailMatchIds, activeLogFeed, createDetailSearchState, normalizeDetailSearchQuery, reduceDetailSearchState, transitionLogFeedFreeze } from '../logs/detail-search-state.js';
+import { detailRefForLine, selectLogExportReferences } from './log-export-selection.js';
 import { collectSessionFilterOptions, collectWorkspaceFilterOptions } from '../../scope-filter-options.js';
 
 export type LogTab = LogSource;
@@ -172,7 +173,7 @@ export function LogStreamPanel(props: LogStreamPanelProps): ReactElement {
             <ActionButton type="button" disabled={workspaceId === null} onClick={() => { if (workspaceId !== null) void props.onClear({ workspaceId, sessionId: null }); }}>{props.clearWorkspaceLabel}</ActionButton>
           </>}
           <ActionButton type="button" onClick={() => { void props.onClear({ workspaceId: null, sessionId: null }); }}>{props.clearLabel}</ActionButton>
-          <ActionButton type="button" onClick={() => { void props.onExport(scope, filter, matchingLines.map((line) => ({ lineId: line.id, correlationRef: detailRefForLine(line) }))); }}>{props.exportLabel}</ActionButton>
+          <ActionButton type="button" disabled={matchingLines.length === 0} onClick={() => { void props.onExport(scope, filter, selectLogExportReferences(matchingLines)); }}>{props.exportLabel}</ActionButton>
         </div>
       </div>
       {props.description === undefined ? null : <p className="hint log-source-description">{props.description}</p>}
@@ -348,10 +349,6 @@ export function formatLogCopyText(line: LogLine, detail: ActivityTargetDetail | 
 
 function liveLineIdentity(line: LogLine): string {
   return `line:${line.id}`;
-}
-
-function detailRefForLine(line: LogLine): string | null {
-  return line.targetDetail?.detailRef ?? (line.correlation?.kind === 'mcp' ? line.correlation.callId : null);
 }
 
 export type { MessageKey };

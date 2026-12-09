@@ -246,6 +246,11 @@ pub(crate) fn read_staged(
     {
         return Err(integrity("The local dependency copy is damaged"));
     }
+    // A profile copy or restored backup can carry the right bytes without the
+    // mode `provision` applied, and the hash check above cannot see that. The
+    // execute bit is re-asserted here so a verified managed binary is never left
+    // unlaunchable with `EACCES`.
+    set_executable(&executable)?;
     Ok(StagedExecutable {
         version: version.to_owned(),
         path: executable,
@@ -997,6 +1002,33 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    /// A profile copy or a restored backup can keep the bytes and lose the mode
+    /// `provision` applied. The receipt hashes cannot see that, so `read_staged`
+    /// re-asserts the execute bit instead of handing back a verified binary that
+    /// fails to launch with `EACCES`.
+    #[cfg(unix)]
+    #[test]
+    fn a_verified_managed_binary_regains_its_execute_bit() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let provider = Provider::Cloudflare;
+        let DependencyBinding::Auto { staged } = stage_fixture(root.path(), provider, "2026.11.2")?
+        else {
+            panic!("expected an auto-managed fixture");
+        };
+        fs::set_permissions(&staged.path, fs::Permissions::from_mode(0o644))?;
+        let verified = read_staged(
+            root.path(),
+            provider,
+            &staged.version,
+            &staged.release_sha256,
+        )?;
+        let mode = fs::metadata(&verified.path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
         Ok(())
     }
 

@@ -342,16 +342,41 @@ fn read(database: &Connection, mcp_port: u16) -> Result<Value> {
 }
 
 pub(super) fn save(store: &Store, settings: Map<String, Value>) -> Result<SaveSettings> {
+    save_with_launch_at_startup(store, settings, apply_launch_at_startup)
+}
+
+/// Stores the preferences, then applies the Startup registration.
+///
+/// The registry write is not transactional with the database, so order is the
+/// only thing that keeps the two consistent. Writing it inside the loop leaves
+/// a host starting at login for a save that a later key rejects; committing
+/// first means the stored preference is exactly what the registry reflects.
+fn save_with_launch_at_startup(
+    store: &Store,
+    settings: Map<String, Value>,
+    apply_launch_at_startup: impl Fn(bool) -> Result<()>,
+) -> Result<SaveSettings> {
+    // A stored port that no longer parses is masked as the automatic default by
+    // `configured_mcp_port`, so a save that keeps that default compared equal
+    // and skipped the key: the unparseable row survived every save. Force the
+    // port write whenever the raw value cannot be parsed, unless the
+    // environment owns the setting anyway.
+    let force_port_repair = std::env::var_os("LNWJUD_MCP_PORT").is_none()
+        && store
+            .setting("mcp_http_port")?
+            .is_some_and(|raw| parse_integer(&raw, 0, u32::from(u16::MAX)).is_none());
     let previous_port = desktop_views::configured_mcp_port(store).unwrap_or_default();
     let mut database = store.connection()?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let initial = read(&transaction, previous_port)?;
     let mut mcp_port = previous_port;
+    let mut pending_launch_at_startup = None;
     for (key, value) in settings {
         let previous = initial
             .get(&key)
             .ok_or_else(|| RuntimeError::Input(format!("Unrecognized Desktop setting: {key}")))?;
-        if previous == &value || key == "engineeringHarnessDiagnostic" {
+        let forced = key == "mcpHttpPort" && force_port_repair;
+        if !forced && (previous == &value || key == "engineeringHarnessDiagnostic") {
             continue;
         }
         match key.as_str() {
@@ -546,7 +571,11 @@ pub(super) fn save(store: &Store, settings: Map<String, Value>) -> Result<SaveSe
             )?,
             "launchAtStartup" => {
                 let enabled = checked_boolean(&key, &value)?;
-                apply_launch_at_startup(enabled)?;
+                // Reject an unsupported host while the transaction is still
+                // open, so the preference is not committed without its
+                // registration.
+                launch_at_startup_supported()?;
+                pending_launch_at_startup = Some(enabled);
                 write_setting(
                     &transaction,
                     "launch_at_startup",
@@ -592,6 +621,9 @@ pub(super) fn save(store: &Store, settings: Map<String, Value>) -> Result<SaveSe
         restart_required: mcp_port != previous_port,
     };
     transaction.commit()?;
+    if let Some(enabled) = pending_launch_at_startup {
+        apply_launch_at_startup(enabled)?;
+    }
     Ok(result)
 }
 
@@ -660,19 +692,103 @@ fn checked_string_record(key: &str, value: &Value, maximum: usize) -> Result<Map
         .collect()
 }
 
+/// Whether this host can register the application to start at login.
+#[cfg(windows)]
+fn launch_at_startup_supported() -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn launch_at_startup_supported() -> Result<()> {
+    Err(RuntimeError::Input(
+        "Start with the host is only implemented for the Windows desktop".to_owned(),
+    ))
+}
+
+/// `HKCU` key that holds the login Startup entries.
+#[cfg(windows)]
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/// The Startup value this runtime owns.
+#[cfg(windows)]
+const RUN_VALUE: &str = "lnwjud";
+/// The value the 5.x Electron build registered through
+/// `app.setLoginItemSettings`. It survives the upgrade and keeps booting the
+/// old app beside this one.
+#[cfg(windows)]
+const LEGACY_RUN_VALUE: &str = "electron.app.lnwjud";
+
+/// Whether an existing Startup command belongs to this installation.
+///
+/// Ownership is decided by the executable the command launches, never by the
+/// value name: a profile imported from Setup into Portable still carries
+/// `launchAtStartup = true`, and deleting the Setup installation's entry would
+/// silently disable its autostart.
+#[cfg(windows)]
+fn run_entry_is_owned(existing: Option<&str>, install_root: Option<&Path>) -> bool {
+    let (Some(command), Some(root)) = (existing, install_root) else {
+        return false;
+    };
+    let Some(image) = extract_run_executable(command) else {
+        return false;
+    };
+    let image = dunce::canonicalize(image).unwrap_or_else(|_| image.to_path_buf());
+    crate::windows_processes::contained_image(&image, root)
+}
+
+/// What `sync_installed_launch_at_startup` does with the current entry.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum RunEntryAction {
+    /// Write the entry: it is missing, stale, or owned by this installation.
+    Write,
+    /// The entry already launches this installation.
+    Keep,
+    /// Another installation owns the entry; never overwrite it.
+    Foreign,
+}
+
+#[cfg(windows)]
+fn run_entry_action(
+    existing: Option<&str>,
+    expected: &str,
+    install_root: Option<&Path>,
+) -> RunEntryAction {
+    match existing {
+        // An uninstall deletes the entry while the preference survives, and
+        // `save()` skips a value that did not change, so a missing entry has
+        // to be recreated here.
+        None => RunEntryAction::Write,
+        Some(existing) if existing == expected => RunEntryAction::Keep,
+        Some(existing) if run_entry_is_owned(Some(existing), install_root) => RunEntryAction::Write,
+        Some(_) => RunEntryAction::Foreign,
+    }
+}
+
+/// Deletes one Startup value, but only when it belongs to this installation.
+#[cfg(windows)]
+fn remove_owned_run_value(key: &winreg::RegKey, value: &str, install_root: Option<&Path>) {
+    let existing = key.get_value::<String, _>(value).ok();
+    if run_entry_is_owned(existing.as_deref(), install_root) {
+        let _ = key.delete_value(value);
+    }
+}
+
 #[cfg(windows)]
 fn apply_launch_at_startup(enabled: bool) -> Result<()> {
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
-    let current = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?
-        .0;
+    let current = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?.0;
+    let desktop = desktop_executable()?;
+    let install_root = installation_root_from_desktop(&desktop);
     if enabled {
-        let desktop = desktop_executable()?;
-        let command = desktop_startup_command_for(&desktop)?;
-        current.set_value("lnwjud", &command)?;
-    } else if current.get_value::<String, _>("lnwjud").is_ok() {
-        current.delete_value("lnwjud")?;
+        let launcher = portable_executable_for(&desktop, portable_executable_arg().as_deref());
+        let command = desktop_startup_command_for(&desktop, launcher.as_deref())?;
+        current.set_value(RUN_VALUE, &command)?;
+        // The old Electron entry would start beside this one on the same login.
+        remove_owned_run_value(&current, LEGACY_RUN_VALUE, install_root.as_deref());
+    } else {
+        remove_owned_run_value(&current, RUN_VALUE, install_root.as_deref());
+        remove_owned_run_value(&current, LEGACY_RUN_VALUE, install_root.as_deref());
     }
     Ok(())
 }
@@ -684,7 +800,14 @@ pub(super) fn sync_installed_launch_at_startup(store: &Store) {
         enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE},
     };
 
-    if store.setting("launch_at_startup").ok().flatten().as_deref() != Some("true") {
+    let enabled = store
+        .setting("launch_at_startup")
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(parse_flag)
+        .unwrap_or(false);
+    if !enabled {
         return;
     }
     let Ok(desktop) = desktop_executable() else {
@@ -693,27 +816,22 @@ pub(super) fn sync_installed_launch_at_startup(store: &Store) {
     let Some(install_root) = installation_root_from_desktop(&desktop) else {
         return;
     };
-    let Ok(expected) = desktop_startup_command_for(&desktop) else {
+    let launcher = resolve_portable_executable(store, &desktop);
+    let Ok(expected) = desktop_startup_command_for(&desktop, launcher.as_deref()) else {
         return;
     };
-    let Ok(run_key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-        KEY_QUERY_VALUE | KEY_SET_VALUE,
-    ) else {
+    let Ok(run_key) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
+    else {
         return;
     };
-    let Ok(existing) = run_key.get_value::<String, _>("lnwjud") else {
-        return;
-    };
-    let Some(existing_exe) = extract_run_executable(&existing) else {
-        return;
-    };
-    let existing_exe = dunce::canonicalize(existing_exe).unwrap_or_else(|_| existing_exe.to_path_buf());
-    if existing != expected
-        && crate::windows_processes::contained_image(&existing_exe, &install_root)
+    let existing = run_key.get_value::<String, _>(RUN_VALUE).ok();
+    if run_entry_action(existing.as_deref(), &expected, Some(install_root.as_path()))
+        == RunEntryAction::Write
     {
-        let _ = run_key.set_value("lnwjud", &expected);
+        let _ = run_key.set_value(RUN_VALUE, &expected);
     }
+    remove_owned_run_value(&run_key, LEGACY_RUN_VALUE, Some(install_root.as_path()));
 }
 
 #[cfg(not(windows))]
@@ -722,6 +840,38 @@ fn apply_launch_at_startup(_enabled: bool) -> Result<()> {
         "Start with the host is only implemented for the Windows desktop".to_owned(),
     ))
 }
+
+/// Remove the startup registration this installation owns.
+///
+/// A factory reset wipes the profile that stored `launchAtStartup`, so a
+/// surviving `Run\lnwjud` would start the reset Desktop hidden in the tray with
+/// no setting left to explain or turn it off. Ownership is still decided by the
+/// executable the command launches, so a foreign entry is left alone.
+#[cfg(windows)]
+pub(super) fn forget_launch_at_startup() {
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE},
+    };
+
+    let Ok(desktop) = desktop_executable() else {
+        return;
+    };
+    let Some(install_root) = installation_root_from_desktop(&desktop) else {
+        return;
+    };
+    let Ok(run_key) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
+    else {
+        return;
+    };
+    for value in [RUN_VALUE, LEGACY_RUN_VALUE] {
+        remove_owned_run_value(&run_key, value, Some(install_root.as_path()));
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn forget_launch_at_startup() {}
 
 #[cfg(windows)]
 fn desktop_executable() -> Result<std::path::PathBuf> {
@@ -741,14 +891,98 @@ fn desktop_executable() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn desktop_startup_command_for(desktop: &Path) -> Result<String> {
+fn desktop_startup_command_for(desktop: &Path, portable_executable: Option<&Path>) -> Result<String> {
     let desktop = dunce::canonicalize(desktop).unwrap_or_else(|_| desktop.to_path_buf());
     let portable_root = installation_root_from_desktop(&desktop)
         .filter(|root| crate::windows_deploy::portable_layout(root).unwrap_or(false));
+    // Only a Portable install has a launcher to name; `format_windows_startup_command`
+    // drops the argument when there is no portable root to pair it with.
+    let portable_executable = portable_root.as_deref().and(portable_executable);
     Ok(format_windows_startup_command(
         &desktop,
         portable_root.as_deref(),
+        portable_executable,
     ))
+}
+
+/// Persisted Portable launcher of this installation.
+///
+/// `lnwjud-Portable-<version>.exe` is not part of the installation layout — the
+/// user keeps it wherever it should create `lnwjud-portable\` — so its path is
+/// only known from the process that launched the Desktop.
+#[cfg(windows)]
+const PORTABLE_EXECUTABLE_SETTING: &str = "native_portable_executable";
+
+/// Resolve the Portable launcher to embed in the startup command.
+///
+/// The live `--portable-executable` wins and is remembered, because a login
+/// launch starts the Desktop directly: without the remembered path that
+/// instance has no Portable update target and is offered the Setup installer
+/// instead. Both sources are verified against this installation root, so a
+/// stale or foreign path never reaches the Registry.
+#[cfg(windows)]
+fn resolve_portable_executable(store: &Store, desktop: &Path) -> Option<std::path::PathBuf> {
+    if let Some(launcher) = portable_executable_for(desktop, portable_executable_arg().as_deref()) {
+        remember_portable_executable(store, &launcher);
+        return Some(launcher);
+    }
+    let persisted = store
+        .setting(PORTABLE_EXECUTABLE_SETTING)
+        .ok()
+        .flatten()?;
+    portable_executable_for(desktop, Some(Path::new(&persisted)))
+}
+
+#[cfg(windows)]
+fn remember_portable_executable(store: &Store, launcher: &Path) {
+    let launcher = launcher.to_string_lossy().into_owned();
+    if store
+        .setting(PORTABLE_EXECUTABLE_SETTING)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(launcher.as_str())
+    {
+        return;
+    }
+    if let Ok(connection) = store.connection() {
+        let _ = write_setting(&connection, PORTABLE_EXECUTABLE_SETTING, &launcher);
+    }
+}
+
+/// Keep a launcher only when it really belongs to this installation.
+#[cfg(windows)]
+fn portable_executable_for(
+    desktop: &Path,
+    candidate: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    let candidate = candidate?;
+    let root = installation_root_from_desktop(desktop)?;
+    crate::app_updates::windows::supports_portable(candidate, &root)
+        .then(|| dunce::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf()))
+}
+
+/// `--portable-executable` of this process, in either CLI spelling.
+#[cfg(windows)]
+fn portable_executable_arg() -> Option<std::path::PathBuf> {
+    parse_portable_executable(std::env::args_os().skip(1))
+}
+
+#[cfg(any(windows, test))]
+fn parse_portable_executable(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if let Some(inline) = text.strip_prefix("--portable-executable=") {
+            return (!inline.is_empty()).then(|| std::path::PathBuf::from(inline));
+        }
+        if text == "--portable-executable" {
+            return args.next().map(std::path::PathBuf::from);
+        }
+    }
+    None
 }
 
 #[cfg(any(windows, test))]
@@ -776,15 +1010,29 @@ fn installation_root_from_desktop(desktop: &Path) -> Option<std::path::PathBuf> 
 }
 
 #[cfg(any(windows, test))]
-fn format_windows_startup_command(desktop: &Path, portable_root: Option<&Path>) -> String {
-    match portable_root {
-        Some(root) => format!(
-            "\"{}\" --portable-root \"{}\"",
-            desktop.display(),
-            root.display()
-        ),
-        None => format!("\"{}\"", desktop.display()),
+fn format_windows_startup_command(
+    desktop: &Path,
+    portable_root: Option<&Path>,
+    portable_executable: Option<&Path>,
+) -> String {
+    let Some(root) = portable_root else {
+        return format!("\"{}\"", desktop.display());
+    };
+    let mut command = format!(
+        "\"{}\" --portable-root \"{}\"",
+        desktop.display(),
+        root.display()
+    );
+    // The Desktop declares `--portable-executable` as requiring
+    // `--portable-root`, so a launcher on its own is dropped rather than
+    // producing a command line that exits during argument parsing at login.
+    if let Some(launcher) = portable_executable {
+        command.push_str(&format!(
+            " --portable-executable \"{}\"",
+            launcher.display()
+        ));
     }
+    command
 }
 
 #[cfg(any(windows, test))]
@@ -804,6 +1052,69 @@ mod policy_tests {
 
     use super::*;
     use crate::profile_ipc::require_stdio_workspace_allowed;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_startup_entry_is_only_touched_when_this_installation_owns_it() {
+        let root = Path::new(r"C:\Program Files\lnwjud-fixture");
+        let legacy = r#""C:\Program Files\lnwjud-fixture\lnwjud.exe""#;
+        let foreign = r#""C:\Program Files\lnwjud-foreign\lnwjud.exe""#;
+        let expected =
+            r#""C:\Program Files\lnwjud-fixture\native\releases\rel\desktop\lnwjud.exe""#;
+
+        assert!(run_entry_is_owned(Some(legacy), Some(root)));
+        assert!(!run_entry_is_owned(Some(foreign), Some(root)));
+        // Without a known installation root nothing can be proven to be ours.
+        assert!(!run_entry_is_owned(Some(legacy), None));
+        assert!(!run_entry_is_owned(None, Some(root)));
+
+        // An uninstall removes the value while the preference survives, and
+        // `save()` skips unchanged values, so a missing entry is recreated.
+        assert_eq!(
+            run_entry_action(None, expected, Some(root)),
+            RunEntryAction::Write
+        );
+        assert_eq!(
+            run_entry_action(Some(expected), expected, Some(root)),
+            RunEntryAction::Keep
+        );
+        // A stale path inside this installation (an older release slot) is ours.
+        assert_eq!(
+            run_entry_action(Some(legacy), expected, Some(root)),
+            RunEntryAction::Write
+        );
+        // A different installation keeps its own autostart.
+        assert_eq!(
+            run_entry_action(Some(foreign), expected, Some(root)),
+            RunEntryAction::Foreign
+        );
+        // A command whose executable cannot be read is not evidence of
+        // ownership, so it stays untouched instead of being overwritten.
+        assert_eq!(
+            run_entry_action(Some(""), expected, Some(root)),
+            RunEntryAction::Foreign
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_legacy_electron_entry_only_matches_this_install_root() {
+        let root = Path::new(r"C:\Program Files\lnwjud-fixture");
+        // 5.x registered `electron.app.lnwjud` for the executable that 6.x
+        // preserves for rollback, so that exact image is the one to migrate.
+        assert!(run_entry_is_owned(
+            Some(r#""C:\Program Files\lnwjud-fixture\lnwjud.exe" --hidden"#),
+            Some(root)
+        ));
+        assert!(!run_entry_is_owned(
+            Some(r#""C:\Program Files\lnwjud-foreign\lnwjud.exe""#),
+            Some(root)
+        ));
+        assert!(!run_entry_is_owned(
+            Some(r#""C:\Program Files\lnwjud-fixture\lnwjud.exe""#),
+            Some(Path::new(r"C:\Program Files\lnwjud-fixture\native"))
+        ));
+    }
 
     #[test]
     fn destructive_preferences_round_trip_without_losing_other_flags() -> Result<()> {
@@ -936,7 +1247,7 @@ mod policy_tests {
             Some(installed_root)
         );
         assert_eq!(
-            format_windows_startup_command(&installed_exe, None),
+            format_windows_startup_command(&installed_exe, None, None),
             format!("\"{}\"", installed_exe.display())
         );
 
@@ -947,7 +1258,7 @@ mod policy_tests {
             .join("6.0.3-aaa-bbb")
             .join("desktop")
             .join("lnwjud.exe");
-        let formatted = format_windows_startup_command(&portable_exe, Some(portable_root));
+        let formatted = format_windows_startup_command(&portable_exe, Some(portable_root), None);
         assert_eq!(
             formatted,
             format!(
@@ -956,8 +1267,76 @@ mod policy_tests {
                 portable_root.display()
             )
         );
-        assert_eq!(extract_run_executable(&formatted), Some(portable_exe.as_path()));
+        assert_eq!(
+            extract_run_executable(&formatted),
+            Some(portable_exe.as_path())
+        );
         assert_eq!(extract_run_executable("\"\""), None);
+    }
+
+    /// A login launch starts the Desktop directly, so the only way it can keep
+    /// updating itself is the launcher path baked into the Run command. Without
+    /// it that instance reports itself as a Setup install and hands the user an
+    /// installer that cannot replace a portable layout.
+    #[test]
+    fn a_logon_launch_carries_the_portable_launcher_only_beside_a_portable_root() {
+        let portable_root = Path::new("portable-root");
+        let desktop = portable_root
+            .join("native")
+            .join("releases")
+            .join("6.0.3-aaa-bbb")
+            .join("desktop")
+            .join("lnwjud.exe");
+        let launcher = Path::new("downloads").join("lnwjud-Portable-6.0.3.exe");
+        let formatted = format_windows_startup_command(&desktop, Some(portable_root), Some(&launcher));
+        assert_eq!(
+            formatted,
+            format!(
+                "\"{}\" --portable-root \"{}\" --portable-executable \"{}\"",
+                desktop.display(),
+                portable_root.display(),
+                launcher.display()
+            )
+        );
+        // The owned-key guard reads the executable out of the stored value, so
+        // the extra argument must not move it.
+        assert_eq!(extract_run_executable(&formatted), Some(desktop.as_path()));
+        // The Desktop declares `--portable-executable` as requiring
+        // `--portable-root`; emitting it alone would exit during parsing.
+        assert_eq!(
+            format_windows_startup_command(&desktop, None, Some(&launcher)),
+            format!("\"{}\"", desktop.display())
+        );
+    }
+
+    #[test]
+    fn the_portable_launcher_argument_is_read_in_both_cli_spellings() {
+        let path = r"C:\Users\me\lnwjud-Portable-6.0.3.exe";
+        assert_eq!(
+            parse_portable_executable(
+                ["--portable-root", r"R:\lnwjud-portable", "--portable-executable", path]
+                    .map(std::ffi::OsString::from)
+            ),
+            Some(std::path::PathBuf::from(path))
+        );
+        assert_eq!(
+            parse_portable_executable(
+                [format!("--portable-executable={path}")].map(std::ffi::OsString::from)
+            ),
+            Some(std::path::PathBuf::from(path))
+        );
+        assert_eq!(
+            parse_portable_executable(["--portable-root"].map(std::ffi::OsString::from)),
+            None
+        );
+        assert_eq!(
+            parse_portable_executable(["--portable-executable="].map(std::ffi::OsString::from)),
+            None
+        );
+        assert_eq!(
+            parse_portable_executable(["--portable-executable"].map(std::ffi::OsString::from)),
+            None
+        );
     }
 }
 
@@ -1167,4 +1546,114 @@ fn string_array(value: Option<&Value>) -> impl Iterator<Item = &str> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_save_never_writes_the_startup_registration() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        let applied = std::cell::Cell::new(0u32);
+        let rejected = save_with_launch_at_startup(
+            &store,
+            Map::from_iter([
+                ("launchAtStartup".to_owned(), Value::Bool(true)),
+                // Below the supported 5..=60 range, so validation rejects the
+                // save after the Startup key was already recorded as pending.
+                ("mcpPollWaitSeconds".to_owned(), json!(1)),
+            ]),
+            |_| {
+                applied.set(applied.get() + 1);
+                Ok(())
+            },
+        );
+
+        assert!(rejected.is_err());
+        assert_eq!(applied.get(), 0);
+        assert!(store.setting("launch_at_startup")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn saving_the_default_port_repairs_an_unparseable_stored_value() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "mcp_http_port", "not-a-port")?;
+        }
+        assert!(desktop_views::configured_mcp_port(&store).is_err());
+
+        // Settings saves send back the port the dialog displayed. The broken row
+        // was masked as the automatic 0, so the value compared equal and the key
+        // was skipped, leaving the unparseable row in place forever.
+        save_with_launch_at_startup(
+            &store,
+            Map::from_iter([("mcpHttpPort".to_owned(), json!(0))]),
+            |_| Ok(()),
+        )?;
+
+        assert_eq!(store.setting("mcp_http_port")?.as_deref(), Some("0"));
+        assert_eq!(
+            store
+                .setting("mcp_http_port_auto_migration_v1")?
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(desktop_views::configured_mcp_port(&store)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unchanged_port_save_still_skips_the_stored_row() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "mcp_http_port", "7000")?;
+        }
+
+        save_with_launch_at_startup(
+            &store,
+            Map::from_iter([("mcpHttpPort".to_owned(), json!(7_000))]),
+            |_| Ok(()),
+        )?;
+
+        // Nothing changed, so the repair path must not run and the migration
+        // marker must stay unwritten.
+        assert_eq!(store.setting("mcp_http_port")?.as_deref(), Some("7000"));
+        assert!(
+            store
+                .setting("mcp_http_port_auto_migration_v1")?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_registry_failure_cannot_roll_back_the_stored_preference() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        let attempts = std::cell::Cell::new(0u32);
+        let failed = save_with_launch_at_startup(
+            &store,
+            Map::from_iter([("launchAtStartup".to_owned(), Value::Bool(true))]),
+            |_| {
+                attempts.set(attempts.get() + 1);
+                Err(RuntimeError::Unavailable)
+            },
+        );
+
+        assert!(failed.is_err());
+        assert_eq!(attempts.get(), 1);
+        // The transaction committed before the registry was touched, so the
+        // preference stays stored and `sync_installed_launch_at_startup`
+        // repairs the registration on the next launch.
+        assert_eq!(store.setting("launch_at_startup")?.as_deref(), Some("true"));
+        Ok(())
+    }
 }

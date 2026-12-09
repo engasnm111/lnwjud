@@ -3,6 +3,7 @@ import nativeRelease from './v6.0.0.json' with { type: 'json' };
 import patchRelease from './v6.0.1.json' with { type: 'json' };
 import patch602Release from './v6.0.2.json' with { type: 'json' };
 import patch603Release from './v6.0.3.json' with { type: 'json' };
+import patch604Release from './v6.0.4.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
   readonly id: string;
@@ -39,6 +40,27 @@ const nativeCategories: readonly ReleaseNoteCategory[] = [
       { id: 'native-tunnel-updates', titleKey: 'whatsNew.600.tunnel.title', descriptionKey: 'whatsNew.600.tunnel.description', badge: 'improved' },
       { id: 'windows-upgrade', titleKey: 'whatsNew.600.windowsUpgrade.title', descriptionKey: 'whatsNew.600.windowsUpgrade.description', badge: 'fixed' },
       { id: 'durable-goals', titleKey: 'whatsNew.600.durableGoals.title', descriptionKey: 'whatsNew.600.durableGoals.description', badge: 'improved' },
+    ],
+  },
+];
+
+const patch604Categories: readonly ReleaseNoteCategory[] = [
+  {
+    id: 'safety',
+    titleKey: 'whatsNew.category.safety',
+    items: [
+      { id: 'staged-update-activation', titleKey: 'whatsNew.604.stagedUpdateActivation.title', descriptionKey: 'whatsNew.604.stagedUpdateActivation.description', badge: 'fixed' },
+      { id: 'profile-copy-dependencies', titleKey: 'whatsNew.604.profileCopyAndDependencies.title', descriptionKey: 'whatsNew.604.profileCopyAndDependencies.description', badge: 'fixed' },
+      { id: 'single-instance-ipc', titleKey: 'whatsNew.604.singleInstanceIpc.title', descriptionKey: 'whatsNew.604.singleInstanceIpc.description', badge: 'fixed' },
+      { id: 'tunnel-remote-mcp', titleKey: 'whatsNew.604.tunnelAndRemoteMcp.title', descriptionKey: 'whatsNew.604.tunnelAndRemoteMcp.description', badge: 'fixed' },
+      { id: 'windows-installer-startup', titleKey: 'whatsNew.604.windowsInstallerAndStartup.title', descriptionKey: 'whatsNew.604.windowsInstallerAndStartup.description', badge: 'fixed' },
+    ],
+  },
+  {
+    id: 'experience',
+    titleKey: 'whatsNew.category.experience',
+    items: [
+      { id: 'desktop-refresh-logs', titleKey: 'whatsNew.604.desktopExperience.title', descriptionKey: 'whatsNew.604.desktopExperience.description', badge: 'improved' },
     ],
   },
 ];
@@ -80,6 +102,7 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 ];
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch604Release.version, categories: patch604Categories },
   { version: patch603Release.version, categories: patch603Categories },
   { version: patch602Release.version, categories: patch602Categories },
   { version: patchRelease.version, categories: nativeCategories },

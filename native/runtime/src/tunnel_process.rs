@@ -94,7 +94,11 @@ impl TunnelProcess {
         )
     }
 
-    pub fn cloudflare(config: &Path, mcp: McpHost, external_or_unverified: bool) -> Result<Self> {
+    /// Rejects a Cloudflare config that cannot be handed to the tunnel client.
+    ///
+    /// Split out so a tunnel start can validate the selection before it brings
+    /// up the local MCP listener.
+    pub fn validate_cloudflare_config(config: &Path) -> Result<()> {
         if !config.is_absolute()
             || !crate::profiles::is_regular(&std::fs::symlink_metadata(config)?)
         {
@@ -102,6 +106,11 @@ impl TunnelProcess {
                 "Choose an absolute Cloudflare config file".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    pub fn cloudflare(config: &Path, mcp: McpHost, external_or_unverified: bool) -> Result<Self> {
+        Self::validate_cloudflare_config(config)?;
         Self::new(
             Launch::Cloudflare {
                 config: config.to_owned(),
@@ -212,20 +221,25 @@ impl TunnelLifecycle for TunnelProcess {
     }
 
     async fn drain_and_stop(&mut self, expected_generation: u64) -> Result<()> {
-        let _active_requests = self.mcp.drain_calls(DRAIN_TIMEOUT).await?;
-        if self.state()?
-            != (TunnelState::Owned {
-                generation: expected_generation,
-            })
-        {
-            return Err(RuntimeError::Conflict(
+        let drained = self.mcp.drain_calls(DRAIN_TIMEOUT).await;
+        match self.state()? {
+            // The tunnel exited on its own while the calls drained, so there is
+            // nothing left to stop. Reporting a conflict here made `StopTunnel`
+            // skip `remember_tunnel_stopped()` and the reconnect tick restart
+            // the tunnel the user had just stopped.
+            TunnelState::Stopped => Ok(()),
+            TunnelState::Owned { generation } if generation == expected_generation => {
+                let runtime = self.running.as_mut().ok_or(RuntimeError::Unavailable)?;
+                runtime.child.kill().await?;
+                self.running = None;
+                // The child is gone either way; a drain timeout is still
+                // reported so the caller knows requests were cut off.
+                drained.map(|_| ())
+            }
+            _ => Err(RuntimeError::Conflict(
                 "The tunnel process changed before it was stopped".to_owned(),
-            ));
+            )),
         }
-        let runtime = self.running.as_mut().ok_or(RuntimeError::Unavailable)?;
-        runtime.child.kill().await?;
-        self.running = None;
-        Ok(())
     }
 
     async fn start_and_wait(&mut self, executable: &Path) -> Result<()> {
@@ -412,6 +426,42 @@ mod tests {
         assert!(runtime.drain_and_stop(2).await.is_err());
         assert_eq!(runtime.state()?, TunnelState::Owned { generation: 3 });
         runtime.drain_and_stop(3).await?;
+        assert_eq!(runtime.state()?, TunnelState::Stopped);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_exited_during_the_drain_still_completes_its_stop() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let directory = tempfile::tempdir()?;
+        let mcp = mcp_host(profile.path(), project.path())?;
+        let config = profile.path().join("cloudflare.yaml");
+        std::fs::write(&config, b"fixture")?;
+        let mut runtime = TunnelProcess::cloudflare(&config, mcp, false)?;
+        // No ready marker: the fixture process returns immediately, which is
+        // the child state `drain_calls()` can observe when the tunnel dies
+        // while the stop is draining MCP requests.
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "tunnel_process::tests::publish_fixture_pid",
+                "--ignored",
+            ])
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        child.wait().await?;
+        runtime.generation = 7;
+        runtime.running = Some(RunningTunnel {
+            child,
+            _directory: directory,
+        });
+
+        // A conflict here made `StopTunnel` skip `remember_tunnel_stopped()`
+        // and the reconnect tick restarted the tunnel one second later.
+        runtime.drain_and_stop(7).await?;
         assert_eq!(runtime.state()?, TunnelState::Stopped);
         Ok(())
     }

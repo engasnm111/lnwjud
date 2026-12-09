@@ -52,6 +52,7 @@ struct InstanceMarker {
 struct ActivateState {
     pending: Arc<AtomicBool>,
     notify: mpsc::Sender<()>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 pub enum DesktopInstanceOutcome {
@@ -64,6 +65,7 @@ pub struct DesktopInstanceGuard {
     task: JoinHandle<()>,
     pending_activation: Arc<AtomicBool>,
     activations: Option<mpsc::Receiver<()>>,
+    shutting_down: Arc<AtomicBool>,
     _lock: File,
 }
 
@@ -74,6 +76,18 @@ impl DesktopInstanceGuard {
 
     pub fn take_receiver(&mut self) -> Option<mpsc::Receiver<()>> {
         self.activations.take()
+    }
+
+    /// Announce that this window is closing while keeping the instance lock.
+    ///
+    /// The lock is what makes a relaunch wait; the marker is what makes it
+    /// decide a running window is still worth activating. Dropping the marker
+    /// first means a relaunch that races the shutdown no longer posts
+    /// `/activate` at a window that is already exiting — it retries until the
+    /// lock is released and then promotes itself to primary.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let _ = fs::remove_file(&self.marker);
     }
 }
 
@@ -153,10 +167,12 @@ async fn start_primary(
     staged.persist(&marker_path).map_err(|error| error.error)?;
 
     let pending_activation = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
     let (notify, activations) = mpsc::channel(8);
     let state = ActivateState {
         pending: Arc::clone(&pending_activation),
         notify,
+        shutting_down: Arc::clone(&shutting_down),
     };
     let app = Router::new()
         .route("/activate", post(handle_activate))
@@ -171,11 +187,19 @@ async fn start_primary(
         task,
         pending_activation,
         activations: Some(activations),
+        shutting_down,
         _lock: lock,
     })
 }
 
 async fn handle_activate(State(state): State<ActivateState>) -> StatusCode {
+    // A window that already started closing must not be asked to show itself:
+    // the caller treats `SERVICE_UNAVAILABLE` as "retry" and ends up promoting
+    // to primary once the lock is released, instead of exiting as if it had
+    // handed the launch to a live window.
+    if state.shutting_down.load(Ordering::Acquire) {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     state.pending.store(true, Ordering::Release);
     let _ = state.notify.try_send(());
     StatusCode::NO_CONTENT
@@ -322,6 +346,46 @@ mod tests {
         };
         // Remove the marker to force retry, then drop primary so secondary acquires lock.
         fs::remove_file(dir.path().join(INSTANCE_MARKER))?;
+        let handle = tokio::spawn({
+            let path = dir.path().to_path_buf();
+            async move { acquire_or_activate_desktop(&path).await }
+        });
+        sleep(Duration::from_millis(250)).await;
+        drop(primary);
+        let outcome = handle.await.map_err(|_| RuntimeError::Unavailable)??;
+        assert!(matches!(outcome, DesktopInstanceOutcome::Primary(_)));
+        Ok(())
+    }
+
+    /// A window that is already closing must not answer `/activate` with
+    /// success: the restart that follows an in-app update races the previous
+    /// process's shutdown, and a false `ActivatedExisting` made the new window
+    /// exit while the old one was tearing down — leaving nothing running.
+    #[tokio::test]
+    async fn a_launch_during_shutdown_promotes_to_primary_instead_of_exiting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let DesktopInstanceOutcome::Primary(primary) =
+            acquire_or_activate_desktop(dir.path()).await?
+        else {
+            panic!("first instance must become primary");
+        };
+        let marker = read_instance_marker(&dir.path().join(INSTANCE_MARKER))?;
+        let token = unseal_token(&marker.credential)?;
+        let url = format!("http://127.0.0.1:{}/activate", marker.port);
+
+        primary.begin_shutdown();
+        assert!(!dir.path().join(INSTANCE_MARKER).exists());
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .build()?;
+        let closing = client.post(&url).bearer_auth(token.as_str()).send().await?;
+        assert_eq!(closing.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!primary.take_pending_activation());
+
+        // The lock is still held, so the relaunch retries instead of returning
+        // `ActivatedExisting`, and becomes primary as soon as the old window drops.
         let handle = tokio::spawn({
             let path = dir.path().to_path_buf();
             async move { acquire_or_activate_desktop(&path).await }

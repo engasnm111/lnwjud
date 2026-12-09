@@ -31,6 +31,19 @@ export function markStartupDoctorPassed(storage: Pick<Storage, 'setItem'>, appVe
   storage.setItem(STARTUP_DOCTOR_STORAGE_KEY, appVersion);
 }
 
+/**
+ * Drop the "this version already passed" marker. A factory reset wipes the
+ * host profile but not this webview's localStorage, so without this the fresh
+ * install on the same version skips Startup Doctor entirely.
+ */
+export function clearStartupDoctorPassed(storage: Pick<Storage, 'removeItem'>): void {
+  try {
+    storage.removeItem(STARTUP_DOCTOR_STORAGE_KEY);
+  } catch {
+    /* Unavailable storage only means the Doctor re-runs: never fail the reset. */
+  }
+}
+
 export function startupDoctorNavigationTarget(_ready: boolean, requested: Screen): Screen {
   return requested;
 }

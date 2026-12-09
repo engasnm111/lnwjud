@@ -159,29 +159,37 @@ fn desktop_item(
     let provider = optional_tools::provider(name);
     let permission = policy::classification(name, &Map::new());
     let decision = permission.map(|permission| policy.profile_decision(permission));
-    let (readiness, delivery) = if provider.is_some_and(|provider| !provider.supported()) {
-        ("unsupported", "unsupported")
+    let delivery = if provider.is_some_and(|provider| !provider.supported()) {
+        "unsupported"
     } else if !state.exposed {
-        (
-            "disabled",
-            if provider.is_some() && state.preference == "default" {
-                "dependency_gated"
-            } else {
-                "feature_disabled"
-            },
-        )
+        if provider.is_some() && state.preference == "default" {
+            "dependency_gated"
+        } else {
+            "feature_disabled"
+        }
     } else if decision == Some("DENY") {
-        ("blocked", "blocked_by_safety_policy")
+        "blocked_by_safety_policy"
+    } else if provider.is_some() {
+        "dependency_gated"
     } else {
-        (
-            "ready",
-            if provider.is_some() {
-                "dependency_gated"
-            } else {
-                "operational"
-            },
-        )
+        "operational"
     };
+    // Readiness answers "can this tool run on this host at all?"; exposure is
+    // the user's separate on/off choice. Reporting a tool the user switched off
+    // as `disabled` readiness made `toolControlCanEnable`
+    // (`systemEligible && readiness === 'ready'`) false, which locked the tool's
+    // own switch with "Setup first" and left "Use default" as the only way back —
+    // a control that does not exist for eligible default-off optional tools.
+    let (readiness, readiness_reason) =
+        if provider.is_some_and(|provider| !provider.supported()) {
+            ("unsupported", Some("unsupported_platform"))
+        } else if !state.eligible {
+            ("disabled", Some("feature_disabled"))
+        } else if decision == Some("DENY") {
+            ("blocked", Some("permission_denied"))
+        } else {
+            ("ready", None)
+        };
     let category = match provider {
         Some(optional_tools::Provider::Browser) => "browser_desktop",
         Some(optional_tools::Provider::Office) => "office_media",
@@ -196,7 +204,7 @@ fn desktop_item(
             _ => "system",
         },
     };
-    Ok(json!({
+    let mut item = json!({
         "name": name, "origin": "lnwjud", "title": name, "category": category,
         "shortDescription": description, "longDescription": description,
         "declaredPermission": permission.map_or("UNKNOWN", policy::Permission::label),
@@ -209,5 +217,63 @@ fn desktop_item(
         "requirements": [], "remediationIds": [],
         "inputSchema": tool.input_schema.as_ref(),
         "searchText": [name, description],
-    }))
+    });
+    // Omitted rather than null: the renderer only treats a present value as a
+    // reason and validates the string against a fixed set.
+    if let Some(reason) = readiness_reason {
+        item["readinessReason"] = json!(reason);
+    }
+    Ok(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Readiness used to encode the user's exposure choice, so switching a tool
+    /// off reported `disabled` readiness. The renderer's own switch gate
+    /// (`toolControlCanEnable` = `systemEligible && readiness === 'ready'`) then
+    /// locked that switch behind "Setup first" and left "Use default" — a
+    /// control that does not exist for an eligible default-on tool — as the only
+    /// way back.
+    #[test]
+    fn switching_a_tool_off_keeps_its_readiness_and_only_stops_exposing_it() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let response = set_preference(&store, "read_file", Some(false))?;
+        let item = &response["item"];
+        assert_eq!(item["userPreference"], "disabled");
+        assert_eq!(item["effectiveExposed"], false);
+        assert_eq!(item["systemEligible"], true);
+        assert_eq!(item["readiness"], "ready");
+        assert_eq!(item["deliveryState"], "feature_disabled");
+        assert!(item.get("readinessReason").is_none());
+        Ok(())
+    }
+
+    /// The renderer validates `readiness` and `readinessReason` against fixed
+    /// sets and treats any present reason as meaningful, so a reason must
+    /// accompany exactly the values that are not `ready`.
+    #[test]
+    fn every_catalog_item_carries_a_reason_only_when_it_is_not_ready() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let catalog = desktop_catalog(&store)?;
+        let items = catalog["items"].as_array().expect("catalog items");
+        assert!(!items.is_empty());
+        for item in items {
+            let readiness = item["readiness"].as_str().expect("readiness");
+            assert!(
+                matches!(readiness, "ready" | "disabled" | "blocked" | "unsupported"),
+                "unexpected readiness {readiness}"
+            );
+            assert_eq!(
+                item.get("readinessReason").is_none(),
+                readiness == "ready",
+                "{} carries the wrong readinessReason",
+                item["name"]
+            );
+        }
+        Ok(())
+    }
 }

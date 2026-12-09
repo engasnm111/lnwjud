@@ -193,6 +193,31 @@ pub(crate) fn legacy_work_log(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Projects one Work Log row from either audit source.
+///
+/// Native rows (`desktop_ext::native_work_log_rows`) and migrated rows
+/// (`legacy_work_log`) share the same JSON field names, so the page can merge
+/// both into a single newest-first timeline. The returned timestamp orders the
+/// merge; both queries already apply the persisted cutoffs themselves.
+fn work_log_page_row(entry: Value) -> (String, Row) {
+    let text = |key: &str, max: usize| -> String {
+        entry[key]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(max)
+            .collect()
+    };
+    let timestamp = text("timestamp", 64);
+    let target = text("targetSummary", 280);
+    let detail = if target.is_empty() {
+        timestamp.clone()
+    } else {
+        format!("{timestamp} · {target}")
+    };
+    (timestamp, Row::new(text("toolName", 96), detail, text("resultCode", 64)))
+}
+
 fn work_log_kind(code: &str) -> &'static str {
     match code {
         "STARTED" | "RUNNING" => "task",
@@ -348,37 +373,25 @@ pub(crate) fn get(
             })
             .collect(),
         Page::WorkLog => {
+            // A profile that has used the native runtime writes its calls to
+            // native_audit_events only. Reading the migrated audit_events table
+            // alone left the page permanently empty after first migration, so
+            // both sources are merged into one newest-first timeline.
             let database = state.connection()?;
-            let exists: bool = database.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'audit_events')",
-                [],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Ok(View::default());
-            }
-            let mut query = database.prepare_cached(
-                "SELECT substr(action, 1, 96), substr(coalesce(target_summary, ''), 1, 280), timestamp, substr(result_code, 1, 64)
-                 FROM audit_events
-                 WHERE ?1 IS NULL OR workspace_id = ?1
-                 ORDER BY timestamp DESC, id DESC LIMIT ?2",
-            )?;
-            query
-                .query_map(params![workspace, MAX_ROWS as i64 + 1], |row| {
-                    let target: String = row.get(1)?;
-                    let timestamp: String = row.get(2)?;
-                    let detail = if target.is_empty() {
-                        timestamp
-                    } else {
-                        format!("{timestamp} · {target}")
-                    };
-                    Ok(Row::new(
-                        row.get::<_, String>(0)?,
-                        detail,
-                        row.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let limit = MAX_ROWS as u16 + 1;
+            let mut rows: Vec<(String, Row)> =
+                crate::desktop_ext::native_work_log_rows(&database, workspace, None, limit)?
+                    .into_iter()
+                    .map(work_log_page_row)
+                    .collect();
+            rows.extend(
+                legacy_work_log(&database, workspace, None, limit)?
+                    .into_iter()
+                    .map(work_log_page_row),
+            );
+            rows.sort_by(|left, right| right.0.cmp(&left.0));
+            rows.truncate(MAX_ROWS + 1);
+            rows.into_iter().map(|(_, row)| row).collect()
         }
         Page::Doctor => doctor_checks(state, mcp_running)?,
     };
@@ -390,19 +403,27 @@ pub(crate) fn get(
 
 pub(crate) fn configured_mcp_port(state: &Store) -> Result<u16> {
     let environment = std::env::var("LNWJUD_MCP_PORT").ok();
+    configured_mcp_port_with(state, environment.as_deref())
+}
+
+/// Resolves the configured MCP port for an explicit environment value.
+///
+/// The environment is a parameter instead of a `std::env` read so the legacy
+/// rewrite can be tested without mutating process state under edition 2024.
+fn configured_mcp_port_with(state: &Store, environment: Option<&str>) -> Result<u16> {
     let stored = state.setting("mcp_http_port")?;
-    let value = environment.as_deref().or(stored.as_deref()).unwrap_or("");
+    let value = environment.or(stored.as_deref()).unwrap_or("");
     let port = crate::store::parse_integer(value, 0, u32::from(u16::MAX)).ok_or_else(|| {
         RuntimeError::Input("MCP port must be a number between 0 and 65535".to_owned())
     })?;
-    let is_old_automatic_port = port == 18_765
-        && environment.is_none()
-        && state.setting("mcp_http_port_auto_migration_v1")?.as_deref() != Some("1");
-    Ok(if port == 5_000 || is_old_automatic_port {
-        0
-    } else {
-        port as u16
-    })
+    // 5000 and the retired 18765 automatic port are stored markers for "pick a
+    // free loopback port". An operator who sets LNWJUD_MCP_PORT=5000 chose the
+    // port explicitly, so the rewrite must only apply to the stored value.
+    let legacy_automatic = environment.is_none()
+        && (port == 5_000
+            || (port == 18_765
+                && state.setting("mcp_http_port_auto_migration_v1")?.as_deref() != Some("1")));
+    Ok(if legacy_automatic { 0 } else { port as u16 })
 }
 
 fn doctor_checks(state: &Store, mcp_running: bool) -> Result<Vec<Row>> {
@@ -451,4 +472,225 @@ fn doctor_checks(state: &Store, mcp_running: bool) -> Result<Vec<Row>> {
         ),
         Row::check("mcp-port", "MCP port", port_detail, port_ok),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn native_row(
+        connection: &Connection,
+        id: &str,
+        timestamp: &str,
+        workspace: &str,
+        tool: &str,
+        target: Option<&str>,
+        session: &str,
+    ) -> Result<()> {
+        let metadata = json!({
+            "toolName": tool,
+            "callId": id,
+            "phase": "completed",
+            "sessionId": session,
+            "transport": "local_stdio",
+            "activityTargetDetail": target.map(|target| json!({
+                "kind": "files",
+                "items": [target],
+            })),
+        });
+        connection.execute(
+            "INSERT INTO native_audit_events
+                (id, timestamp, actor_id, actor_name, workspace_id, action, target_summary,
+                 permission_decision, result_code, duration_ms, metadata_json)
+             VALUES (?1, ?2, 'desktop', '@lnwjud', ?3, ?4, NULL, 'allow', 'SUCCESS', 12, ?5)",
+            rusqlite::params![
+                id,
+                timestamp,
+                workspace,
+                format!("mcp_tool:{tool}"),
+                metadata.to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn legacy_rows(
+        connection: &Connection,
+        rows: &[(&str, &str, &str, Option<&str>)],
+    ) -> Result<()> {
+        connection.execute_batch(
+            "CREATE TABLE audit_events (
+                id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, action TEXT NOT NULL,
+                result_code TEXT NOT NULL, duration_ms INTEGER NOT NULL,
+                workspace_id TEXT, session_id TEXT, target_summary TEXT
+            );",
+        )?;
+        for (id, timestamp, action, target) in rows {
+            connection.execute(
+                "INSERT INTO audit_events VALUES (?1, ?2, ?3, 'SUCCESS', 7,
+                    'profile-workspace', 'legacy-session', ?4)",
+                rusqlite::params![id, timestamp, action, target],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn work_log_shows_native_calls_without_a_migrated_audit_table() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        {
+            let connection = store.connection()?;
+            native_row(
+                &connection,
+                "native-1",
+                "2026-02-01T10:00:00Z",
+                "profile-workspace",
+                "read_file",
+                Some("native.txt"),
+                "native-session",
+            )?;
+        }
+
+        // A profile that only ever ran the native runtime has no audit_events
+        // table. The page used to return an empty view because it queried the
+        // migrated table alone.
+        let view = get(&store, Page::WorkLog, None, false)?;
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].title, "read_file");
+        assert_eq!(view.rows[0].status, "SUCCESS");
+        assert!(
+            view.rows[0].detail.contains("2026-02-01T10:00:00Z")
+                && view.rows[0].detail.contains("native.txt")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn work_log_merges_both_sources_newest_first_and_applies_cutoffs() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        {
+            let connection = store.connection()?;
+            legacy_rows(
+                &connection,
+                &[(
+                    "legacy-1",
+                    "2026-01-01T00:00:00Z",
+                    "git_status",
+                    Some("legacy.txt"),
+                )],
+            )?;
+            native_row(
+                &connection,
+                "native-new",
+                "2026-03-01T00:00:00Z",
+                "profile-workspace",
+                "write_file",
+                None,
+                "cleared-session",
+            )?;
+            native_row(
+                &connection,
+                "native-old",
+                "2026-02-01T00:00:00Z",
+                "profile-workspace",
+                "read_file",
+                None,
+                "kept-session",
+            )?;
+            connection.execute(
+                "INSERT INTO native_work_log_cutoffs (workspace_id, session_id, cleared_at)
+                 VALUES ('profile-workspace', 'cleared-session', '2026-04-01T00:00:00Z')",
+                [],
+            )?;
+        }
+
+        let view = get(&store, Page::WorkLog, None, false)?;
+        let titles: Vec<_> = view.rows.iter().map(|row| row.title.as_str()).collect();
+        // Newest first across both sources, and the cleared native session is
+        // hidden by the cutoff that the query applies itself.
+        assert_eq!(titles, ["read_file", "git_status"]);
+        Ok(())
+    }
+
+    #[test]
+    fn work_log_truncates_the_merged_timeline() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        {
+            let connection = store.connection()?;
+            legacy_rows(
+                &connection,
+                &[("legacy-1", "2026-01-01T00:00:00Z", "git_status", None)],
+            )?;
+            for index in 0..MAX_ROWS as u32 {
+                native_row(
+                    &connection,
+                    &format!("native-{index:03}"),
+                    &format!("2026-02-01T00:00:{:02}Z", index % 60),
+                    "profile-workspace",
+                    "read_file",
+                    None,
+                    "native-session",
+                )?;
+            }
+        }
+
+        let view = get(&store, Page::WorkLog, None, false)?;
+        assert_eq!(view.rows.len(), MAX_ROWS);
+        assert!(view.truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn an_explicit_environment_port_is_never_rewritten_as_the_automatic_marker() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "mcp_http_port", "5000")?;
+        }
+
+        // Stored 5000 is the legacy marker for "choose a free loopback port".
+        assert_eq!(configured_mcp_port_with(&store, None)?, 0);
+        // An operator who exports LNWJUD_MCP_PORT=5000 asked for port 5000, and
+        // the doctor must probe that exact port instead of reporting automatic.
+        assert_eq!(configured_mcp_port_with(&store, Some("5000"))?, 5_000);
+        Ok(())
+    }
+
+    #[test]
+    fn the_retired_automatic_port_stays_automatic_until_the_migration_marker() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "mcp_http_port", "18765")?;
+        }
+
+        assert_eq!(configured_mcp_port_with(&store, None)?, 0);
+        assert_eq!(configured_mcp_port_with(&store, Some("18765"))?, 18_765);
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "mcp_http_port_auto_migration_v1", "1")?;
+        }
+        assert_eq!(configured_mcp_port_with(&store, None)?, 18_765);
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_stored_port_is_reported_instead_of_silently_defaulting() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "mcp_http_port", "not-a-port")?;
+        }
+        assert!(matches!(
+            configured_mcp_port_with(&store, None),
+            Err(RuntimeError::Input(_))
+        ));
+        Ok(())
+    }
 }

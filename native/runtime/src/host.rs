@@ -56,20 +56,116 @@ const TUNNEL_RECONNECT: &str = "tunnel_auto_reconnect";
 const TUNNEL_SELECTION: &str = "native_tunnel_selection";
 const UI_LOCALE: &str = "ui_locale";
 
+/// Which profile a generated STDIO command selects.
+///
+/// Naming the generation itself (`<root>/profile-XXXX/data`) pins the client to
+/// the profile that existed when it was configured. Every one-click app update
+/// (`AppUpdateProfile::promote`) and Portable profile import rotates
+/// `active-profile.json` to a new generation, so a generation-pinned client
+/// would keep opening the frozen pre-update database beside the live Desktop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StdioProfile {
+    /// A generation managed by `active-profile.json` under a native root.
+    NativeRoot(PathBuf),
+    /// A generation under `<root>/profiles`, where Windows Portable keeps its
+    /// pointer; the runtime resolves that itself from `--portable-root`.
+    #[cfg(windows)]
+    PortableRoot(PathBuf),
+    /// A standalone data directory that no pointer manages.
+    Data(PathBuf),
+}
+
+fn stdio_profile(data: &Path) -> StdioProfile {
+    let Ok(Some(root)) = crate::desktop_profile::managed_root_of(data) else {
+        return StdioProfile::Data(data.to_path_buf());
+    };
+    #[cfg(windows)]
+    if let Some(portable) = portable_root_of_managed(&root) {
+        return StdioProfile::PortableRoot(portable);
+    }
+    StdioProfile::NativeRoot(root)
+}
+
+/// Windows Portable keeps `active-profile.json` under `<root>/profiles`, so the
+/// managing root is not itself the Portable root that `--portable-root` takes.
+#[cfg(windows)]
+fn portable_root_of_managed(managed_root: &Path) -> Option<PathBuf> {
+    if managed_root.file_name() != Some(std::ffi::OsStr::new("profiles")) {
+        return None;
+    }
+    let root = managed_root.parent()?;
+    crate::windows_deploy::portable_layout(root)
+        .ok()
+        .filter(|portable| *portable)
+        .map(|_| root.to_path_buf())
+}
+
+fn quote_argument(path: &Path, windows: bool) -> Option<String> {
+    let value = path.to_str()?;
+    if windows {
+        Some(format!("\"{}\"", value.replace('"', "\"\"")))
+    } else {
+        Some(format!("'{}'", value.replace('\'', "'\\''")))
+    }
+}
+
+impl StdioProfile {
+    /// The argument pair that makes the runtime resolve this profile.
+    fn argument(&self, windows: bool) -> Option<String> {
+        let (flag, path) = match self {
+            Self::NativeRoot(root) => ("--native-profile-root", root.as_path()),
+            #[cfg(windows)]
+            Self::PortableRoot(root) => ("--portable-root", root.as_path()),
+            Self::Data(data) => ("--data-path", data.as_path()),
+        };
+        Some(format!("{flag} {}", quote_argument(path, windows)?))
+    }
+}
+
+/// Whether the launcher already names the root this command would add.
+///
+/// `windows_deploy::portable_stdio_launcher` passes `--portable-root "%~dp0."`,
+/// and the runtime rejects a repeated `--portable-root` as a conflict.
+#[cfg(windows)]
+fn launcher_selects_profile(launcher: &Path, profile: &StdioProfile) -> bool {
+    let StdioProfile::PortableRoot(root) = profile else {
+        return false;
+    };
+    let root = root.as_path();
+    let Some(directory) = launcher.parent() else {
+        return false;
+    };
+    dunce::canonicalize(root)
+        .ok()
+        .zip(dunce::canonicalize(directory).ok())
+        .map_or(root == directory, |(root, directory)| root == directory)
+}
+
+/// The `.cmd` launcher supplies `--mcp-stdio` itself.
+#[cfg(windows)]
+fn launcher_command(launcher: &Path, profile: &StdioProfile, workspace: &Path) -> Option<String> {
+    let selector = if launcher_selects_profile(launcher, profile) {
+        String::new()
+    } else {
+        format!(" {}", profile.argument(true)?)
+    };
+    Some(format!(
+        "\"{}\" --workspace {}{selector}",
+        launcher.display(),
+        quote_argument(workspace, true)?
+    ))
+}
+
 // The native runtime owns this profile and is the executable that accepts --mcp-stdio.
 fn stdio_command(data: &Path, workspace: &Path) -> Option<String> {
     let current = std::env::current_exe().ok()?;
-    if cfg!(windows) {
-        for ancestor in current.ancestors().take(6) {
-            let launcher = ancestor.join("lnwjud-mcp-stdio.cmd");
-            if launcher.is_file() {
-                return Some(format!(
-                    "\"{}\" --workspace \"{}\" --data-path \"{}\"",
-                    launcher.display(),
-                    workspace.display(),
-                    data.display()
-                ));
-            }
+    let profile = stdio_profile(data);
+    // The `.cmd` launcher only exists in a Windows deployment.
+    #[cfg(windows)]
+    for ancestor in current.ancestors().take(6) {
+        let launcher = ancestor.join("lnwjud-mcp-stdio.cmd");
+        if launcher.is_file() {
+            return launcher_command(&launcher, &profile, workspace);
         }
     }
     let executable = if current
@@ -95,29 +191,106 @@ fn stdio_command(data: &Path, workspace: &Path) -> Option<String> {
             "lnwjud-runtime"
         })
     };
-    stdio_command_for(&executable, data, workspace, cfg!(windows))
+    stdio_command_for(&executable, &profile, workspace, cfg!(windows))
 }
 
 fn stdio_command_for(
     executable: &Path,
-    data: &Path,
+    profile: &StdioProfile,
     workspace: &Path,
     windows: bool,
 ) -> Option<String> {
-    let quote = |path: &Path| -> Option<String> {
-        let value = path.to_str()?;
-        if windows {
-            Some(format!("\"{}\"", value.replace('"', "\"\"")))
-        } else {
-            Some(format!("'{}'", value.replace('\'', "'\\''")))
+    Some(format!(
+        "{} --mcp-stdio {} --workspace {}",
+        quote_argument(executable, windows)?,
+        profile.argument(windows)?,
+        quote_argument(workspace, windows)?
+    ))
+}
+
+/// Describe one tunnel dependency for the Doctor page.
+///
+/// The row status is the host's own vocabulary; `native-desktop-api.ts` maps it
+/// onto `DoctorCheckStatus`. Reporting the selected *mode* alone (`"auto"`) hid
+/// the outcome of the automatic check, so a healthy managed download still
+/// rendered as an unknown check that demanded manual attention.
+fn dependency_check_row(
+    name: &str,
+    setting: DependencySetting,
+    observed: Option<DependencyStatus>,
+) -> desktop_views::Row {
+    // The worker applies a selection change on its next recheck, so a binding
+    // whose mode disagrees with the saved setting has not caught up yet.
+    let selection_changed = matches!(
+        (&setting, observed.as_ref()),
+        (
+            DependencySetting::Auto,
+            Some(DependencyStatus::Available {
+                binding: DependencyBinding::Manual { .. },
+            }),
+        ) | (
+            DependencySetting::Manual { .. },
+            Some(DependencyStatus::Available {
+                binding: DependencyBinding::Auto { .. },
+            }),
+        )
+    );
+    let (detail, status) = if selection_changed {
+        (
+            "Applying the selected executable".to_owned(),
+            "checking",
+        )
+    } else {
+        match observed {
+            Some(DependencyStatus::Available { binding }) => match binding {
+                DependencyBinding::Auto { staged } => (
+                    format!(
+                        "Verified release {} is ready at {}",
+                        staged.version,
+                        staged.path.display()
+                    ),
+                    "available",
+                ),
+                DependencyBinding::Manual { path, present } => (
+                    path.to_string_lossy().into_owned(),
+                    if present { "available" } else { "missing" },
+                ),
+            },
+            Some(DependencyStatus::Checking) => (
+                "Verifying the managed release".to_owned(),
+                "checking",
+            ),
+            Some(DependencyStatus::RetryPending { cached, code }) => match cached {
+                Some(DependencyBinding::Auto { staged }) => (
+                    format!(
+                        "Update check failed ({code}); verified release {} at {} is still usable",
+                        staged.version,
+                        staged.path.display()
+                    ),
+                    "retryPending",
+                ),
+                Some(DependencyBinding::Manual { path, present }) => (
+                    path.to_string_lossy().into_owned(),
+                    if present { "available" } else { "missing" },
+                ),
+                None => (
+                    format!("No verified release is available ({code})"),
+                    "failed",
+                ),
+            },
+            None => match setting {
+                DependencySetting::Manual { path, present } => (
+                    path.to_string_lossy().into_owned(),
+                    if present { "available" } else { "missing" },
+                ),
+                DependencySetting::Auto => (
+                    "The managed release is not verified in this preview session".to_owned(),
+                    "auto",
+                ),
+            },
         }
     };
-    Some(format!(
-        "{} --mcp-stdio --data-path {} --workspace {}",
-        quote(executable)?,
-        quote(data)?,
-        quote(workspace)?
-    ))
+    desktop_views::Row::new(name, detail, status)
 }
 
 pub struct ProfileHost {
@@ -125,7 +298,7 @@ pub struct ProfileHost {
     pub(crate) state: Arc<Store>,
     mcp: Option<RunningMcp>,
     processes: Arc<crate::processes::ManagedProcesses>,
-    remote_mcp: crate::remote_mcp::RemoteMcp,
+    remote_mcp: Arc<crate::remote_mcp::RemoteMcp>,
     dependencies: BTreeMap<Provider, DependencyWorker>,
     tunnel: Option<TunnelService>,
     tunnel_startup_failure: Option<TunnelStatus>,
@@ -143,25 +316,66 @@ pub struct ProfileHost {
     pub(crate) owner: Arc<File>,
 }
 
+/// A Remote MCP start that was authorized while the desktop lock was held.
+///
+/// `RemoteMcp::start` waits on provider I/O with its own deadline, so running
+/// it under `desktop.host` blocked `status()`, `stop()` and the maintenance
+/// tick for the whole attempt. Callers now run this after releasing the lock.
+pub(crate) struct RemoteMcpWork {
+    remote: Arc<crate::remote_mcp::RemoteMcp>,
+    store: Arc<Store>,
+    local: String,
+    host: McpHost,
+}
+
+impl RemoteMcpWork {
+    /// Completes an explicitly requested start and returns its final status.
+    pub(crate) async fn run(self) -> Result<Value> {
+        self.remote
+            .start(&self.store, Some(self.local), Some(self.host))
+            .await
+    }
+
+    /// Completes an automatic reconnect, recording the failure so the existing
+    /// backoff still applies to the next tick.
+    pub(crate) async fn run_automatic(self) {
+        let remote = Arc::clone(&self.remote);
+        if let Err(error) = self.run().await {
+            remote.reconnect_failed(error.to_string()).await;
+        }
+    }
+}
+
 impl ProfileHost {
     pub fn open(data_path: &Path) -> Result<Self> {
         fs::create_dir_all(data_path)?;
         let data_path = dunce::canonicalize(data_path)?;
         let owner = crate::desktop_profile::lock_profile_host(&data_path)?;
-        apply_factory_reset(&data_path)?;
-        let backup_restore_error = backup_restore::apply_pending(&data_path).err().map(|_| {
-            "The scheduled backup restore could not be applied. The restore will be checked again the next time lnwjud starts."
-        });
+        // The staged-update preview opens a *copy* of the live profile, and the
+        // user can still refuse the update. Running the startup markers there
+        // would wipe the copy and burn a pending factory reset or scheduled
+        // restore on a profile that is then thrown away.
         #[cfg(any(windows, target_os = "linux"))]
-        let pending_app_update_profile =
-            crate::desktop_profile::pending_app_update_profile(&data_path)?;
+        let update_preview = crate::desktop_profile::pending_app_update_profile(&data_path)?;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let update_preview = false;
+        let backup_restore_error = if update_preview {
+            None
+        } else {
+            apply_factory_reset(&data_path)?;
+            backup_restore::apply_pending(&data_path).err().map(|_| {
+                "The scheduled backup restore could not be applied. The restore will be checked again the next time lnwjud starts."
+            })
+        };
+        #[cfg(any(windows, target_os = "linux"))]
+        let pending_app_update_profile = update_preview;
         let state = Arc::new(Store::open(&data_path)?);
         Ok(Self {
             data: data_path,
             processes: state.desktop_processes.clone(),
             state,
             mcp: None,
-            remote_mcp: crate::remote_mcp::RemoteMcp::default(),
+            remote_mcp: Arc::new(crate::remote_mcp::RemoteMcp::default()),
             dependencies: BTreeMap::new(),
             tunnel: None,
             tunnel_startup_failure: None,
@@ -178,6 +392,17 @@ impl ProfileHost {
             fixed_stdio_workspace: None,
             owner: Arc::new(owner),
         })
+    }
+
+    /// The loopback MCP URL, but only while its listener is actually running.
+    ///
+    /// A finished listener task leaves `mcp` populated, so reading the endpoint
+    /// directly reported a dead URL to the UI and the Remote MCP status.
+    pub(crate) fn active_mcp_url(&self) -> Option<String> {
+        self.mcp
+            .as_ref()
+            .filter(|mcp| !mcp.task.is_finished())
+            .map(|mcp| mcp.endpoint.url.clone())
     }
 
     pub fn snapshot(&self) -> Result<DesktopSnapshot> {
@@ -206,11 +431,7 @@ impl ProfileHost {
             active_workspaces: projects.active_workspaces,
             workspaces: projects.workspaces,
             archived_workspaces: projects.archived_workspaces,
-            mcp_url: self
-                .mcp
-                .as_ref()
-                .filter(|mcp| !mcp.task.is_finished())
-                .map(|mcp| mcp.endpoint.url.clone()),
+            mcp_url: self.active_mcp_url(),
             mcp_workspace_id: self
                 .mcp
                 .as_ref()
@@ -274,15 +495,9 @@ impl ProfileHost {
                     Provider::TunnelClient => "OpenAI Secure MCP Tunnel",
                     Provider::Cloudflare => "Cloudflare Tunnel",
                 };
-                let (detail, status) = match setting {
-                    DependencySetting::Manual { path, present } => (
-                        path.to_string_lossy().into_owned(),
-                        if present { "available" } else { "missing" },
-                    ),
-                    DependencySetting::Auto => (String::new(), "auto"),
-                };
+                let observed = self.dependencies.get(&provider).map(DependencyWorker::status);
                 view.rows
-                    .push(desktop_views::Row::new(name, detail, status));
+                    .push(dependency_check_row(name, setting, observed));
             }
         }
         Ok(view)
@@ -447,51 +662,78 @@ impl ProfileHost {
         } else {
             None
         };
-        let endpoint = self.start_mcp(workspace_id).await?;
-        let mcp = self
-            .mcp
-            .as_ref()
-            .ok_or(RuntimeError::Unavailable)?
-            .host
-            .clone();
-        let process = if let Some((id, key)) = openai {
-            let local =
-                reqwest::Url::parse(&endpoint.url).map_err(|_| RuntimeError::Unavailable)?;
-            TunnelProcess::openai(id, key, local, &endpoint.access_token, mcp, false)?
-        } else {
+        // Everything that can reject the start without provider I/O is checked
+        // before the local MCP is brought up. The listener used to be created
+        // first, so a rejected Cloudflare selection left an untracked MCP
+        // running that nothing could reach or stop.
+        if provider != Provider::TunnelClient {
             let config = config
                 .as_deref()
                 .ok_or_else(|| RuntimeError::Input("Choose a Cloudflare config file".to_owned()))?;
-            TunnelProcess::cloudflare(config, mcp, false)?
-        };
-        let previous_directory = self
-            .state
-            .setting(LEGACY_TUNNEL_DIR)?
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(crate::profiles::default_legacy_tunnel_dir);
-        let process = process.guarded(provider, previous_directory)?;
+            TunnelProcess::validate_cloudflare_config(config)?;
+        }
         self.watch_dependency(provider)?;
         let download = self
             .dependencies
             .get(&provider)
             .ok_or(RuntimeError::Unavailable)?
             .subscribe();
-        let reconnect_store = self.state.clone();
-        let tunnel = TunnelService::start(&self.data, provider, download, process, move || {
-            tunnel_retry_limit(&reconnect_store)
-        })?;
-        let selection = serde_json::to_string(&TunnelSelection {
-            provider,
-            workspace_id: workspace_id.to_owned(),
-            config,
-        })
-        .map_err(|_| RuntimeError::Unavailable)?;
-        self.state.connection()?.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2), (?3, 'running')",
-            (TUNNEL_SELECTION, selection, TUNNEL_DESIRED),
-        )?;
-        let status = tunnel.status();
+        let was_mcp_running = self.mcp.as_ref().is_some_and(|mcp| !mcp.task.is_finished());
+        let endpoint = self.start_mcp(workspace_id).await?;
+        let started: Result<(TunnelService, TunnelStatus)> = async {
+            let mcp = self
+                .mcp
+                .as_ref()
+                .ok_or(RuntimeError::Unavailable)?
+                .host
+                .clone();
+            let process = if let Some((id, key)) = openai {
+                let local =
+                    reqwest::Url::parse(&endpoint.url).map_err(|_| RuntimeError::Unavailable)?;
+                TunnelProcess::openai(id, key, local, &endpoint.access_token, mcp, false)?
+            } else {
+                let config = config.as_deref().ok_or_else(|| {
+                    RuntimeError::Input("Choose a Cloudflare config file".to_owned())
+                })?;
+                TunnelProcess::cloudflare(config, mcp, false)?
+            };
+            let previous_directory = self
+                .state
+                .setting(LEGACY_TUNNEL_DIR)?
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(crate::profiles::default_legacy_tunnel_dir);
+            let process = process.guarded(provider, previous_directory)?;
+            let reconnect_store = self.state.clone();
+            let tunnel = TunnelService::start(&self.data, provider, download, process, move || {
+                tunnel_retry_limit(&reconnect_store)
+            })?;
+            let status = tunnel.status();
+            let selection = serde_json::to_string(&TunnelSelection {
+                provider,
+                workspace_id: workspace_id.to_owned(),
+                config,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+            self.state.connection()?.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2), (?3, 'running')",
+                (TUNNEL_SELECTION, selection, TUNNEL_DESIRED),
+            )?;
+            Ok((tunnel, status))
+        }
+        .await;
+        let (tunnel, status) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // Release only the listener this call created. An MCP that was
+                // already running belongs to the previous user action and must
+                // keep serving after a rejected tunnel start.
+                if !was_mcp_running {
+                    let _ = self.stop_mcp().await;
+                }
+                return Err(error);
+            }
+        };
         self.tunnel = Some(tunnel);
         self.tunnel_startup_retry = None;
         Ok(status)
@@ -635,6 +877,15 @@ impl ProfileHost {
     }
 
     async fn start_remote_mcp(&mut self) -> Result<Value> {
+        self.prepare_remote_mcp().await?.run().await
+    }
+
+    /// Authorizes a Remote MCP start and returns the work that performs it.
+    ///
+    /// The bind of the local MCP listener and the persisted settings read are
+    /// fast and stay under the caller's lock; the provider I/O must not, so the
+    /// caller runs [`RemoteMcpWork`] after releasing it.
+    async fn prepare_remote_mcp(&mut self) -> Result<RemoteMcpWork> {
         if !self.mcp.as_ref().is_some_and(|mcp| !mcp.task.is_finished()) {
             let snapshot = self.snapshot()?;
             let workspace = snapshot
@@ -649,23 +900,41 @@ impl ProfileHost {
             self.start_mcp(&workspace).await?;
         }
         let running = self.mcp.as_ref().ok_or(RuntimeError::Unavailable)?;
-        self.remote_mcp
-            .start(
-                &self.state,
-                Some(running.endpoint.url.clone()),
-                Some(running.host.clone()),
-            )
-            .await
+        Ok(RemoteMcpWork {
+            remote: Arc::clone(&self.remote_mcp),
+            store: Arc::clone(&self.state),
+            local: running.endpoint.url.clone(),
+            host: running.host.clone(),
+        })
     }
 
     async fn stop_mcp(&mut self) -> Result<bool> {
-        self.remote_mcp.close().await;
-        self.stop_tunnel().await?;
-        let Some(running) = self.mcp.as_ref() else {
-            return Ok(false);
+        // Drain the local calls before anything is torn down. `DrainedCalls`
+        // keeps admission paused, so the tunnel cannot deliver one more request
+        // between the drain and the listener shutdown. Closing Remote MCP first
+        // let its automatic reconnect rebind to a listener that was about to
+        // disappear, and a drain timeout then left MCP serving with Remote MCP
+        // already disabled.
+        let _drained = match self.mcp.as_ref() {
+            Some(running) => Some(running.host.drain_calls(Duration::from_secs(15)).await?),
+            None => None,
         };
-        let _drained = running.host.drain_calls(Duration::from_secs(15)).await?;
-        let mut running = self.mcp.take().ok_or(RuntimeError::Unavailable)?;
+        self.stop_tunnel().await?;
+        self.remote_mcp.close().await;
+        self.take_running_mcp().await
+    }
+
+    /// Stops the local MCP listener without touching the tunnel or Remote MCP.
+    ///
+    /// The caller must have drained the listener's calls first; `stop_mcp` does
+    /// that. Split out so the tunnel-start failure path can release the
+    /// listener it just created without closing a Remote MCP that was already
+    /// configured by the user.
+    async fn take_running_mcp(&mut self) -> Result<bool> {
+        let mut running = match self.mcp.take() {
+            Some(running) => running,
+            None => return Ok(false),
+        };
         if let Some(stop) = running.stop.take() {
             let _ = stop.send(());
         }
@@ -675,6 +944,52 @@ impl ProfileHost {
         {
             running.task.abort();
             let _ = (&mut running.task).await;
+        }
+        Ok(true)
+    }
+
+    /// Rebinds the local MCP listener with the same workspace and a new token.
+    ///
+    /// The renderer used to send `stopMcp` followed by `startMcp`. That pair
+    /// is not a restart: the stop marks the tunnel desired state stopped and
+    /// disables Remote MCP, so a restart silently took the tunnel and Remote
+    /// MCP down with it and a failed start then left nothing running. This
+    /// keeps the persisted intent untouched so the caller can restore Remote
+    /// MCP through the normal startup path, and restores a tunnel that was
+    /// active before the restart.
+    async fn restart_mcp(&mut self) -> Result<bool> {
+        let workspace = match self.mcp.as_ref().filter(|mcp| !mcp.task.is_finished()) {
+            Some(running) => running.workspace_id.clone(),
+            None => {
+                let snapshot = self.snapshot()?;
+                snapshot
+                    .selected_workspace_id
+                    .filter(|id| snapshot.active_workspaces.contains(id))
+                    .or_else(|| snapshot.active_workspaces.first().cloned())
+                    .ok_or_else(|| {
+                        RuntimeError::Input(
+                            "Select an Active Project before restarting MCP.".to_owned(),
+                        )
+                    })?
+            }
+        };
+        let selection = self
+            .state
+            .setting(TUNNEL_SELECTION)?
+            .and_then(|stored| serde_json::from_str::<TunnelSelection>(&stored).ok());
+        let tunnel_was_active = self.tunnel.as_ref().is_some_and(TunnelService::is_active);
+        self.stop_mcp().await?;
+        self.start_mcp(&workspace).await?;
+        if tunnel_was_active
+            && let Some(selection) = selection
+            && selection.workspace_id == workspace
+            && let Err(error) = self
+                .start_tunnel(selection.provider, &selection.workspace_id, selection.config)
+                .await
+        {
+            // The renderer already renders this as the tunnel startup error.
+            self.tunnel_startup_failure =
+                Some(TunnelStatus::failure(selection.provider, error.code()));
         }
         Ok(true)
     }
@@ -709,9 +1024,19 @@ fn watch_setting(provider: Provider) -> String {
     format!("native_dependency_check:{}", provider.folder())
 }
 
-const FACTORY_RESET_MARKER: &str = ".factory-reset-pending";
+const FACTORY_RESET_MARKER: &str = crate::desktop_profile::FACTORY_RESET_MARKER;
 
 fn apply_factory_reset(data_path: &Path) -> Result<()> {
+    apply_factory_reset_with(data_path, settings::forget_launch_at_startup)
+}
+
+/// Wipe a profile the user asked to reset.
+///
+/// The marker is only removed after every step succeeded, so a failure retries
+/// the whole reset on the next start instead of leaving a half-reset profile.
+/// `forget_startup` is injected so a test can observe that a verified reset
+/// clears the startup registration exactly once without touching `HKCU`.
+fn apply_factory_reset_with(data_path: &Path, forget_startup: impl Fn()) -> Result<()> {
     let marker = data_path.join(FACTORY_RESET_MARKER);
     let metadata = match fs::symlink_metadata(&marker) {
         Ok(metadata) => metadata,
@@ -723,6 +1048,10 @@ fn apply_factory_reset(data_path: &Path) -> Result<()> {
             "The factory reset marker cannot be verified".to_owned(),
         ));
     }
+    // The migration receipt lives beside `data/`, outside the wipe below, and
+    // `initialize_legacy()` re-reads it on the very next start.
+    crate::desktop_profile::clear_migration_source(data_path)?;
+    forget_startup();
     for entry in fs::read_dir(data_path)? {
         let entry = entry?;
         if entry.path() == marker || entry.file_name() == crate::desktop_profile::PROFILE_HOST_LOCK
@@ -1271,6 +1600,9 @@ pub(crate) enum DesktopRequest {
     StopMcp {
         request_id: u64,
     },
+    RestartMcp {
+        request_id: u64,
+    },
     WatchDependency {
         request_id: u64,
         provider: Provider,
@@ -1357,10 +1689,19 @@ async fn desktop_frames(
     let mut reader = BufReader::new(input);
     let mut request = Zeroizing::new(Vec::new());
     loop {
-        let read = (&mut reader)
-            .take((MAX_REQUEST_BYTES + 1) as u64)
-            .read_until(b'\n', &mut request)
-            .await?;
+        // An attached profile owner pings this connection every 15 seconds. A
+        // read-only select would leave those frames unread until the next
+        // command, so the keepalive is polled alongside the input.
+        let read = {
+            // The per-request limit is rebuilt every iteration because
+            // `take()` counts down; a shared instance would shorten the next
+            // request's allowance.
+            let mut bounded = (&mut reader).take((MAX_REQUEST_BYTES + 1) as u64);
+            tokio::select! {
+                read = bounded.read_until(b'\n', &mut request) => read?,
+                () = bridge.keepalive() => continue,
+            }
+        };
         if read == 0 {
             return Ok(());
         }
@@ -1472,6 +1813,7 @@ impl DesktopRequest {
             | Self::DecideApproval { request_id, .. }
             | Self::StartMcp { request_id, .. }
             | Self::StopMcp { request_id }
+            | Self::RestartMcp { request_id }
             | Self::WatchDependency { request_id, .. }
             | Self::SetDependencyPath { request_id, .. }
             | Self::ConfigureOpenAiTunnel { request_id, .. }
@@ -1482,6 +1824,34 @@ impl DesktopRequest {
             | Self::ConfirmTunnelUpdate { request_id, .. } => *request_id,
         }
     }
+}
+
+/// Requests a staged app-update preview may answer before the new profile is
+/// activated.
+///
+/// The candidate Desktop boots and renders while the update worker is still
+/// verifying readiness, so the renderer must be able to load its dashboard,
+/// list native tools, stream logs and open a read-only page view. Rejecting
+/// those made every in-app update open onto a red
+/// `CONFLICT: The updated profile has not been activated` banner. Requests that
+/// mutate or diagnose the profile stay rejected until activation; the renderer
+/// defers them behind its `rendererReady` handshake.
+fn preview_allows(frame: &DesktopRequest) -> bool {
+    matches!(
+        frame,
+        DesktopRequest::Snapshot { .. }
+            | DesktopRequest::GetActivitySummary { .. }
+            | DesktopRequest::ListBackups { .. }
+            | DesktopRequest::GetRecoverySummary { .. }
+            | DesktopRequest::GetRemoteMcpStatus { .. }
+            | DesktopRequest::ListProcesses { .. }
+            | DesktopRequest::GetGitSummary { .. }
+            | DesktopRequest::GetNativeToolCatalog { .. }
+            | DesktopRequest::GetLogSnapshot { .. }
+            | DesktopRequest::GetLogEvents { .. }
+            | DesktopRequest::LoadLogSessionHistory { .. }
+            | DesktopRequest::DesktopView { .. }
+    )
 }
 
 fn desktop_reply(request_id: u64, result: Result<Value>) -> Value {
@@ -1649,61 +2019,80 @@ impl ProfileHost {
         });
     }
 
-    pub(crate) async fn resume_desktop_tunnel(&mut self) {
+    /// Restores the tunnel and returns a Remote MCP start for the caller to run
+    /// outside the desktop lock.
+    ///
+    /// It returned nothing before, which meant the caller had to await the
+    /// whole provider start while holding `desktop.host`.
+    pub(crate) async fn resume_desktop_tunnel(&mut self) -> Option<RemoteMcpWork> {
         self.restore_tunnel_startup(0).await;
-        if self
+        if !self
             .remote_mcp
             .auto_start_enabled(&self.state)
             .unwrap_or(false)
         {
-            let _ = self.start_remote_mcp().await;
+            return None;
+        }
+        match self.prepare_remote_mcp().await {
+            Ok(work) => Some(work),
+            Err(_) => None,
         }
     }
 
-    pub(crate) async fn maintain_desktop_services(&mut self) {
+    pub(crate) async fn maintain_desktop_services(&mut self) -> Option<RemoteMcpWork> {
         #[cfg(any(windows, target_os = "linux"))]
-        if self.pending_app_update_profile {
+        if self.pending_app_update_profile && self.update_guard.is_none() {
             if !crate::desktop_profile::app_update_profile_is_active(&self.data).unwrap_or(false)
                 || self.initialize_desktop().is_err()
             {
-                return;
+                return None;
             }
-            self.pending_app_update_profile = false;
-            self.desktop_startup = false;
-            self.resume_desktop_tunnel().await;
+            if self.finish_app_update_activation() {
+                return self.resume_desktop_tunnel().await;
+            }
         }
         // Do not start services in a headless STDIO-only profile or after
         // the Desktop detached. Initial restoration belongs to snapshot.
         if !self.desktop_initialized || self.desktop_startup || self.update_guard.is_some() {
-            return;
+            return None;
         }
         if let Some((deadline, attempt)) = self.tunnel_startup_retry
             && tokio::time::Instant::now() >= deadline
         {
             self.restore_tunnel_startup(attempt).await;
         }
-        let local = self
-            .mcp
-            .as_ref()
-            .filter(|mcp| !mcp.task.is_finished())
-            .map(|mcp| mcp.endpoint.url.clone());
+        let local = self.active_mcp_url();
         if !self
             .remote_mcp
             .reserve_reconnect(&self.state, local)
             .await
             .unwrap_or(false)
         {
-            return;
+            return None;
         }
-        match tokio::time::timeout(Duration::from_secs(24), self.start_remote_mcp()).await {
-            Ok(Ok(_)) => (),
-            Ok(Err(error)) => self.remote_mcp.reconnect_failed(error.to_string()).await,
-            Err(_) => {
-                self.remote_mcp
-                    .reconnect_failed("Provider readiness timed out".to_owned())
-                    .await
+        match self.prepare_remote_mcp().await {
+            Ok(work) => Some(work),
+            Err(error) => {
+                self.remote_mcp.reconnect_failed(error.to_string()).await;
+                None
             }
         }
+    }
+
+    /// Completes the staged app-update activation exactly once.
+    ///
+    /// The update worker promotes the staged generation from the Desktop's
+    /// `RendererReady` handshake, not from a runtime IPC request, so the first
+    /// post-promotion request can observe `pending_app_update_profile` still
+    /// set. Clearing it here stops the maintenance tick from resuming the
+    /// tunnel a second time and re-running startup restoration.
+    fn finish_app_update_activation(&mut self) -> bool {
+        if !self.pending_app_update_profile {
+            return false;
+        }
+        self.pending_app_update_profile = false;
+        self.desktop_startup = false;
+        true
     }
 
     pub(crate) async fn desktop_request(&mut self, frame: DesktopRequest) -> (Value, bool) {
@@ -1712,18 +2101,7 @@ impl ProfileHost {
             && !crate::desktop_profile::app_update_profile_is_active(&self.data).unwrap_or(false);
         #[cfg(not(any(windows, target_os = "linux")))]
         let update_preview = false;
-        if update_preview
-            && !matches!(
-                &frame,
-                DesktopRequest::Snapshot { .. }
-                    | DesktopRequest::GetActivitySummary { .. }
-                    | DesktopRequest::ListBackups { .. }
-                    | DesktopRequest::GetRecoverySummary { .. }
-                    | DesktopRequest::GetRemoteMcpStatus { .. }
-                    | DesktopRequest::ListProcesses { .. }
-                    | DesktopRequest::GetGitSummary { .. }
-            )
-        {
+        if update_preview && !preview_allows(&frame) {
             return (
                 desktop_reply(
                     frame.id(),
@@ -1748,13 +2126,17 @@ impl ProfileHost {
                 false,
             );
         }
+        // Activation completes on the first post-promotion request of any
+        // variant so the IPC caller never waits for the 5s maintenance tick.
+        let activated_preview = !update_preview && self.finish_app_update_activation();
         if !update_preview && let Err(error) = self.initialize_desktop() {
             return (desktop_reply(frame.id(), Err(error)), false);
         }
         // An early non-snapshot IPC request must not consume startup restoration.
-        let resume_tunnel = !update_preview
-            && matches!(&frame, DesktopRequest::Snapshot { .. })
-            && std::mem::replace(&mut self.desktop_startup, false);
+        let mut resume_tunnel = !update_preview
+            && (activated_preview
+                || (matches!(&frame, DesktopRequest::Snapshot { .. })
+                    && std::mem::replace(&mut self.desktop_startup, false)));
         self.watcher.settle().await;
         let host = self;
         let (request_id, result) = match frame {
@@ -2037,14 +2419,14 @@ impl ProfileHost {
                 (request_id, payload(Ok(json!({ "loggedOut": true }))))
             }
             DesktopRequest::GetRemoteMcpStatus { request_id } => {
-                let local = host.mcp.as_ref().map(|mcp| mcp.endpoint.url.clone());
+                let local = host.active_mcp_url();
                 (
                     request_id,
                     payload(host.remote_mcp.status(&host.state, local).await),
                 )
             }
             DesktopRequest::InstallRemoteMcpProvider { request_id } => {
-                let local = host.mcp.as_ref().map(|mcp| mcp.endpoint.url.clone());
+                let local = host.active_mcp_url();
                 (
                     request_id,
                     payload(host.remote_mcp.install(&host.state, local).await),
@@ -2054,7 +2436,7 @@ impl ProfileHost {
                 request_id,
                 authtoken,
             } => {
-                let local = host.mcp.as_ref().map(|mcp| mcp.endpoint.url.clone());
+                let local = host.active_mcp_url();
                 (
                     request_id,
                     payload(
@@ -2068,7 +2450,7 @@ impl ProfileHost {
                 request_id,
                 public_origin,
             } => {
-                let local = host.mcp.as_ref().map(|mcp| mcp.endpoint.url.clone());
+                let local = host.active_mcp_url();
                 (
                     request_id,
                     payload(
@@ -2082,7 +2464,7 @@ impl ProfileHost {
                 request_id,
                 transport,
             } => {
-                let local = host.mcp.as_ref().map(|mcp| mcp.endpoint.url.clone());
+                let local = host.active_mcp_url();
                 (
                     request_id,
                     payload(
@@ -2096,14 +2478,14 @@ impl ProfileHost {
                 (request_id, payload(host.start_remote_mcp().await))
             }
             DesktopRequest::StopRemoteMcp { request_id } => {
-                let local = host.mcp.as_ref().map(|mcp| mcp.endpoint.url.clone());
+                let local = host.active_mcp_url();
                 (
                     request_id,
                     payload(host.remote_mcp.stop(&host.state, local).await),
                 )
             }
             DesktopRequest::ResetRemoteMcpOAuth { request_id } => {
-                let local = host.mcp.as_ref().map(|mcp| mcp.endpoint.url.clone());
+                let local = host.active_mcp_url();
                 (
                     request_id,
                     payload(host.remote_mcp.reset(&host.state, local).await),
@@ -2511,15 +2893,30 @@ impl ProfileHost {
                 workspace_id,
             } => (request_id, payload(host.start_mcp(&workspace_id).await)),
             DesktopRequest::StopMcp { request_id } => {
-                let local = host.mcp.as_ref().map(|mcp| mcp.endpoint.url.clone());
-                if let Err(error) = host.remote_mcp.stop(&host.state, local).await {
-                    return (desktop_reply(request_id, Err(error)), resume_tunnel);
-                }
-                let result = host
-                    .stop_mcp()
-                    .await
-                    .and_then(|stopped| host.remember_tunnel_stopped().map(|()| stopped));
+                let local = host.active_mcp_url();
+                // Drain and stop the local MCP before the persisted Remote MCP
+                // desired flag is flipped. A drain timeout leaves MCP running,
+                // so the stop must fail while automatic start stays enabled for
+                // an immediate retry.
+                let result = match host.stop_mcp().await {
+                    Ok(stopped) => match host.remember_tunnel_stopped() {
+                        Ok(()) => host
+                            .remote_mcp
+                            .stop(&host.state, local)
+                            .await
+                            .map(|_| stopped),
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(error),
+                };
                 (request_id, payload(result))
+            }
+            DesktopRequest::RestartMcp { request_id } => {
+                // A restart keeps the persisted tunnel and Remote MCP intent.
+                // The caller rebinds Remote MCP to the new listener through the
+                // same restoration path an app update uses.
+                resume_tunnel = true;
+                (request_id, payload(host.restart_mcp().await))
             }
             DesktopRequest::WatchDependency {
                 request_id,
@@ -2596,6 +2993,127 @@ impl ProfileHost {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that start a tunnel provider.
+    ///
+    /// Provider ownership is a per-user lock outside the profile fixtures, so
+    /// two of these tests running at once would make each other fail with a
+    /// real `Conflict` that has nothing to do with what they assert.
+    static TUNNEL_PROVIDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn pin_missing_tunnel_provider(host: &ProfileHost) -> Result<()> {
+        use crate::store::write_setting;
+        let database = host.state.connection()?;
+        for provider in [Provider::Cloudflare, Provider::TunnelClient] {
+            // Exercise profile, listener and supervisor startup without
+            // downloading or launching a provider executable.
+            write_setting(
+                &database,
+                provider.setting(),
+                &host
+                    .data
+                    .join(format!("missing-{}", provider.folder()))
+                    .to_string_lossy(),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_reports_the_observed_dependency_state_instead_of_the_selected_mode() {
+        let staged = |path: &str| DependencyBinding::Auto {
+            staged: crate::dependencies::StagedExecutable {
+                version: "v0.0.21".to_owned(),
+                path: PathBuf::from(path),
+                sha256: "a".repeat(64),
+                release_sha256: "b".repeat(64),
+            },
+        };
+
+        let healthy = dependency_check_row(
+            "Cloudflare Tunnel",
+            DependencySetting::Auto,
+            Some(DependencyStatus::Available {
+                binding: staged("/managed/cloudflared"),
+            }),
+        );
+        // A healthy auto-managed download used to report the selected mode as
+        // "auto" with an empty detail, which the desktop rendered as an unknown
+        // check that demanded manual attention.
+        assert_eq!(healthy.status, "available");
+        assert!(healthy.detail.contains("v0.0.21"), "{}", healthy.detail);
+        assert!(
+            healthy.detail.contains("/managed/cloudflared"),
+            "{}",
+            healthy.detail
+        );
+
+        let retry = dependency_check_row(
+            "Cloudflare Tunnel",
+            DependencySetting::Auto,
+            Some(DependencyStatus::RetryPending {
+                cached: Some(staged("/managed/cloudflared")),
+                code: "NETWORK_ERROR",
+            }),
+        );
+        assert_eq!(retry.status, "retryPending");
+        assert!(retry.detail.contains("NETWORK_ERROR"), "{}", retry.detail);
+        assert!(retry.detail.contains("v0.0.21"), "{}", retry.detail);
+
+        let failed = dependency_check_row(
+            "Cloudflare Tunnel",
+            DependencySetting::Auto,
+            Some(DependencyStatus::RetryPending {
+                cached: None,
+                code: "NETWORK_ERROR",
+            }),
+        );
+        assert_eq!(failed.status, "failed");
+        assert!(failed.detail.contains("NETWORK_ERROR"), "{}", failed.detail);
+
+        let checking = dependency_check_row(
+            "OpenAI Secure MCP Tunnel",
+            DependencySetting::Auto,
+            Some(DependencyStatus::Checking),
+        );
+        assert_eq!(checking.status, "checking");
+
+        let manual_path = PathBuf::from("/manual/tunnel");
+        let missing = dependency_check_row(
+            "OpenAI Secure MCP Tunnel",
+            DependencySetting::Manual {
+                path: manual_path.clone(),
+                present: false,
+            },
+            Some(DependencyStatus::Available {
+                binding: DependencyBinding::Manual {
+                    path: manual_path.clone(),
+                    present: false,
+                },
+            }),
+        );
+        assert_eq!(missing.status, "missing");
+        assert_eq!(missing.detail, "/manual/tunnel");
+
+        // The worker applies a selection change on its next recheck, so an
+        // observed binding that still names the previous mode is not healthy.
+        let changed = dependency_check_row(
+            "Cloudflare Tunnel",
+            DependencySetting::Auto,
+            Some(DependencyStatus::Available {
+                binding: DependencyBinding::Manual {
+                    path: manual_path,
+                    present: true,
+                },
+            }),
+        );
+        assert_eq!(changed.status, "checking");
+
+        // The staged-update preview never starts the workers, so the row
+        // reports the saved selection instead of inventing a failure.
+        let preview = dependency_check_row("Cloudflare Tunnel", DependencySetting::Auto, None);
+        assert_eq!(preview.status, "auto");
+    }
+
     #[tokio::test]
     async fn first_non_snapshot_request_does_not_consume_tunnel_startup() -> Result<()> {
         let data = tempfile::tempdir()?;
@@ -2633,6 +3151,9 @@ mod tests {
     #[tokio::test]
     async fn desktop_retries_tunnel_startup_when_the_saved_config_becomes_available() -> Result<()>
     {
+        let _provider = TUNNEL_PROVIDER_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let data = tempfile::tempdir()?;
         let project = tempfile::tempdir()?;
         let mut host = ProfileHost::open(data.path())?;
@@ -2664,13 +3185,13 @@ mod tests {
         }
         host.desktop_initialized = true;
         host.desktop_startup = false;
-        host.resume_desktop_tunnel().await;
+        assert!(host.resume_desktop_tunnel().await.is_none());
         assert!(host.tunnel_startup_failure.is_some());
         assert!(host.tunnel.is_none());
         let (_, next_attempt) = host.tunnel_startup_retry.unwrap();
         fs::write(&config, "fixture")?;
         host.tunnel_startup_retry = Some((tokio::time::Instant::now(), next_attempt));
-        host.maintain_desktop_services().await;
+        assert!(host.maintain_desktop_services().await.is_none());
         assert!(host.tunnel.is_some());
         assert!(host.tunnel_startup_failure.is_none());
         assert!(host.tunnel_startup_retry.is_none());
@@ -2830,6 +3351,215 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_cloudflare_start_does_not_leave_an_untracked_mcp_running() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        {
+            use crate::store::write_setting;
+            let database = host.state.connection()?;
+            write_setting(
+                &database,
+                ACTIVE_WORKSPACES,
+                &json!([&workspace.id]).to_string(),
+            )?;
+        }
+        pin_missing_tunnel_provider(&host)?;
+        let missing = data.path().join("missing-config.yaml");
+
+        // The listener used to be bound and stored before the selection was
+        // validated, so a rejected Cloudflare start left an MCP running that no
+        // snapshot and no stop request could reach.
+        assert!(
+            host.start_tunnel(Provider::Cloudflare, &workspace.id, Some(missing))
+                .await
+                .is_err()
+        );
+        assert!(host.mcp.is_none());
+        assert!(host.snapshot()?.mcp_url.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_start_failure_after_the_listener_binds_stops_that_listener() -> Result<()> {
+        let _provider = TUNNEL_PROVIDER_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        let config = data.path().join("tunnel.yaml");
+        fs::write(&config, "fixture")?;
+        {
+            use crate::store::write_setting;
+            let database = host.state.connection()?;
+            write_setting(
+                &database,
+                ACTIVE_WORKSPACES,
+                &json!([&workspace.id]).to_string(),
+            )?;
+        }
+        pin_missing_tunnel_provider(&host)?;
+        // Hold the lifecycle lock the supervisor needs, exactly like another
+        // runtime that already owns this tunnel. The start then fails after the
+        // local listener is already bound.
+        let activation = {
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(
+                    host.state
+                        .profile_dir()
+                        .join(format!("{}-activation.lock", Provider::Cloudflare.folder())),
+                )?;
+            lock.try_lock()
+                .map_err(|_| RuntimeError::Conflict("fixture already owns the lock".to_owned()))?;
+            lock
+        };
+
+        let rejected = host
+            .start_tunnel(Provider::Cloudflare, &workspace.id, Some(config))
+            .await;
+        assert!(
+            matches!(rejected, Err(RuntimeError::Conflict(_))),
+            "{rejected:?}"
+        );
+        // The listener this call created must not outlive the failed start.
+        assert!(host.mcp.is_none());
+        assert!(host.snapshot()?.mcp_url.is_none());
+        drop(activation);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_drain_timeout_keeps_remote_mcp_desired_running() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        {
+            use crate::store::write_setting;
+            let database = host.state.connection()?;
+            write_setting(
+                &database,
+                ACTIVE_WORKSPACES,
+                &json!([&workspace.id]).to_string(),
+            )?;
+        }
+        pin_missing_tunnel_provider(&host)?;
+        host.remote_mcp
+            .set_transport(&host.state, None, "local")
+            .await?;
+        assert_eq!(host.start_remote_mcp().await?["state"], "running");
+        {
+            use crate::store::write_setting;
+            let database = host.state.connection()?;
+            write_setting(&database, crate::remote_mcp::DESIRED, "true")?;
+        }
+        host.desktop_initialized = true;
+        // Hold the admission pause a concurrent drain already owns, so the
+        // stop below hits the drain conflict instead of finishing.
+        let held = host
+            .mcp
+            .as_ref()
+            .ok_or(RuntimeError::Unavailable)?
+            .host
+            .drain_calls(Duration::from_secs(1))
+            .await?;
+
+        let (reply, resume) = host
+            .desktop_request(DesktopRequest::StopMcp { request_id: 1 })
+            .await;
+        assert_eq!(reply["error"]["code"], "CONFLICT");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("already draining")),
+            "{reply}"
+        );
+        assert!(!resume);
+        // A stop that could not drain the local listener must not have already
+        // torn down Remote MCP or cleared its desired state.
+        assert_eq!(
+            host.state
+                .setting(crate::remote_mcp::DESIRED)?
+                .as_deref(),
+            Some("true")
+        );
+        let status = host
+            .remote_mcp
+            .status(&host.state, host.active_mcp_url())
+            .await?;
+        assert_eq!(status["state"], "running");
+        assert_eq!(status["autoStartEnabled"], true);
+        assert!(host.mcp.is_some());
+
+        drop(held);
+        assert!(host.stop_mcp().await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restarting_mcp_uses_a_new_listener_and_keeps_the_tunnel_and_remote_intent()
+    -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        {
+            use crate::store::write_setting;
+            let database = host.state.connection()?;
+            write_setting(
+                &database,
+                ACTIVE_WORKSPACES,
+                &json!([&workspace.id]).to_string(),
+            )?;
+            write_setting(&database, TUNNEL_DESIRED, "running")?;
+            write_setting(&database, crate::remote_mcp::DESIRED, "true")?;
+        }
+        pin_missing_tunnel_provider(&host)?;
+        host.desktop_initialized = true;
+        let first = host.start_mcp(&workspace.id).await?;
+        let first_port = reqwest::Url::parse(&first.url)
+            .ok()
+            .and_then(|url| url.port())
+            .ok_or(RuntimeError::Unavailable)?;
+
+        let (reply, resume) = host
+            .desktop_request(DesktopRequest::RestartMcp { request_id: 1 })
+            .await;
+        assert_eq!(reply["value"], true, "{reply}");
+        // Remote MCP rebinds to the new listener after the reply.
+        assert!(resume);
+        let running = host.mcp.as_ref().ok_or(RuntimeError::Unavailable)?;
+        assert_eq!(running.workspace_id, workspace.id);
+        assert_ne!(running.endpoint.access_token, first.access_token);
+        // The renderer used to send `stopMcp` then `startMcp`; that pair wrote
+        // both of these and left the tunnel and Remote MCP down.
+        assert_eq!(
+            host.state.setting(TUNNEL_DESIRED)?.as_deref(),
+            Some("running")
+        );
+        assert_eq!(
+            host.state
+                .setting(crate::remote_mcp::DESIRED)?
+                .as_deref(),
+            Some("true")
+        );
+        assert!(
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, first_port))
+                .await
+                .is_err()
+        );
+        assert!(host.stop_mcp().await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     #[cfg(any(windows, target_os = "linux"))]
     async fn activated_update_profile_resumes_configured_local_mcp() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -2853,10 +3583,14 @@ mod tests {
 
         let update = crate::desktop_profile::AppUpdateProfile::prepare(root.path())?;
         let mut candidate = ProfileHost::open(update.candidate_path())?;
-        candidate.maintain_desktop_services().await;
+        assert!(candidate.maintain_desktop_services().await.is_none());
         assert!(candidate.mcp.is_none());
         update.promote()?;
-        candidate.maintain_desktop_services().await;
+        let work = candidate
+            .maintain_desktop_services()
+            .await
+            .ok_or(RuntimeError::Unavailable)?;
+        work.run().await?;
         let running = candidate.mcp.as_ref().ok_or(RuntimeError::Unavailable)?;
         assert_eq!(running.workspace_id, workspace.id);
         let status = candidate
@@ -2987,11 +3721,15 @@ mod tests {
         host.start_remote_mcp().await?;
         host.stop_mcp().await?;
         // No desktop has initialized: no background service should start.
-        host.maintain_desktop_services().await;
+        assert!(host.maintain_desktop_services().await.is_none());
         assert!(host.snapshot()?.mcp_url.is_none());
         host.desktop_initialized = true;
         host.desktop_startup = false;
-        host.maintain_desktop_services().await;
+        let work = host
+            .maintain_desktop_services()
+            .await
+            .ok_or(RuntimeError::Unavailable)?;
+        work.run().await?;
         assert!(host.snapshot()?.mcp_url.is_some());
         let local = host.snapshot()?.mcp_url;
         assert_eq!(
@@ -3000,30 +3738,379 @@ mod tests {
         );
         host.remote_mcp.stop(&host.state, local).await?;
         host.stop_mcp().await?;
-        host.maintain_desktop_services().await;
+        assert!(host.maintain_desktop_services().await.is_none());
         assert!(host.snapshot()?.mcp_url.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_readiness_never_holds_the_desktop_lock() -> Result<()> {
+        // The maintenance tick and every IPC request share `desktop.host`.
+        // `RemoteMcp::start` used to run its provider I/O in that guard, so a
+        // public origin that never answers froze the panel, `status()` and
+        // `stop()` for the whole readiness timeout.
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        host.state.connection()?.execute(
+            "INSERT INTO settings VALUES (?1, ?2)",
+            (ACTIVE_WORKSPACES, json!([&workspace.id]).to_string()),
+        )?;
+        // Accept every connection and never answer: verification can only end
+        // through its own client timeout.
+        let hanging = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let origin = format!("http://{}", hanging.local_addr()?);
+        let leftovers = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = hanging.accept().await {
+                held.push(socket);
+            }
+            std::future::pending::<()>().await;
+        });
+        host.remote_mcp
+            .set_transport(&host.state, None, "cloudflare")
+            .await?;
+        let gateway_port: u16 = host
+            .state
+            .setting(crate::remote_mcp::GATEWAY_PORT)?
+            .ok_or(RuntimeError::Unavailable)?
+            .parse()
+            .map_err(|_| RuntimeError::Unavailable)?;
+        {
+            let connection = host.state.connection()?;
+            crate::store::write_setting(&connection, crate::remote_mcp::EXTERNAL_ORIGIN, &origin)?;
+            crate::store::write_setting(&connection, crate::remote_mcp::DESIRED, "true")?;
+        }
+        host.desktop_initialized = true;
+        host.desktop_startup = false;
+        let authorized = tokio::time::Instant::now();
+        let work = host
+            .maintain_desktop_services()
+            .await
+            .ok_or(RuntimeError::Unavailable)?;
+        assert!(
+            authorized.elapsed() < Duration::from_secs(2),
+            "maintenance blocked on provider readiness for {:?}",
+            authorized.elapsed()
+        );
+        // `Work` owns everything it needs, which is what lets a caller run it
+        // detached from the desktop lock.
+        let running = tokio::spawn(work.run());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while host
+            .remote_mcp
+            .status(&host.state, host.active_mcp_url())
+            .await?["state"]
+            != "starting"
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Remote MCP never reported a starting state"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let polled = tokio::time::Instant::now();
+        assert_eq!(
+            host.remote_mcp
+                .status(&host.state, host.active_mcp_url())
+                .await?["state"],
+            "starting"
+        );
+        assert!(
+            polled.elapsed() < Duration::from_secs(1),
+            "status() waited {:?} on the readiness check",
+            polled.elapsed()
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(20), running)
+            .await
+            .map_err(|_| RuntimeError::Unavailable)?
+            .map_err(|_| RuntimeError::Unavailable)?;
+        assert!(
+            matches!(outcome, Err(RuntimeError::Unavailable)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            host.remote_mcp
+                .status(&host.state, host.active_mcp_url())
+                .await?["state"],
+            "error"
+        );
+        // The failed attempt reclaimed the gateway it bound, so the configured
+        // port is free for the next start instead of leaking until restart.
+        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, gateway_port)).await?;
+        leftovers.abort();
+        host.remote_mcp
+            .stop(&host.state, host.active_mcp_url())
+            .await?;
+        host.stop_mcp().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_explicit_stop_cancels_a_start_that_is_waiting_on_the_provider() -> Result<()> {
+        // `RemoteMcp::start` released `inner` before provider I/O, so a stop
+        // must interrupt the attempt instead of waiting out its readiness
+        // deadline, and the cancelled attempt must still release the gateway it
+        // bound without re-enabling automatic start.
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        host.state.connection()?.execute(
+            "INSERT INTO settings VALUES (?1, ?2)",
+            (ACTIVE_WORKSPACES, json!([&workspace.id]).to_string()),
+        )?;
+        let hanging = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let origin = format!("http://{}", hanging.local_addr()?);
+        let leftovers = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = hanging.accept().await {
+                held.push(socket);
+            }
+            std::future::pending::<()>().await;
+        });
+        host.remote_mcp
+            .set_transport(&host.state, None, "cloudflare")
+            .await?;
+        let gateway_port: u16 = host
+            .state
+            .setting(crate::remote_mcp::GATEWAY_PORT)?
+            .ok_or(RuntimeError::Unavailable)?
+            .parse()
+            .map_err(|_| RuntimeError::Unavailable)?;
+        {
+            let connection = host.state.connection()?;
+            crate::store::write_setting(&connection, crate::remote_mcp::EXTERNAL_ORIGIN, &origin)?;
+            crate::store::write_setting(&connection, crate::remote_mcp::DESIRED, "true")?;
+        }
+        host.desktop_initialized = true;
+        host.desktop_startup = false;
+        let work = host
+            .maintain_desktop_services()
+            .await
+            .ok_or(RuntimeError::Unavailable)?;
+        let running = tokio::spawn(work.run());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while host
+            .remote_mcp
+            .status(&host.state, host.active_mcp_url())
+            .await?["state"]
+            != "starting"
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Remote MCP never reported a starting state"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stopped = tokio::time::Instant::now();
+        host.remote_mcp
+            .stop(&host.state, host.active_mcp_url())
+            .await?;
+        assert!(
+            stopped.elapsed() < Duration::from_secs(1),
+            "stop() waited {:?} for the pending start",
+            stopped.elapsed()
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .map_err(|_| RuntimeError::Unavailable)?
+            .map_err(|_| RuntimeError::Unavailable)?;
+        assert!(
+            matches!(outcome, Err(RuntimeError::Conflict(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            host.remote_mcp
+                .status(&host.state, host.active_mcp_url())
+                .await?["state"],
+            "stopped"
+        );
+        assert_eq!(
+            host.state
+                .setting(crate::remote_mcp::DESIRED)?
+                .as_deref(),
+            Some("false")
+        );
+        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, gateway_port)).await?;
+        leftovers.abort();
+        host.stop_mcp().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_finished_mcp_listener_is_not_reported_as_available() -> Result<()> {
+        // A listener task that already finished leaves `mcp` populated. The
+        // endpoint it used to serve is dead, so the UI and Remote MCP must not
+        // be handed that URL.
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        host.state.connection()?.execute(
+            "INSERT INTO settings VALUES (?1, ?2)",
+            (ACTIVE_WORKSPACES, json!([&workspace.id]).to_string()),
+        )?;
+        host.start_mcp(&workspace.id).await?;
+        assert!(host.active_mcp_url().is_some());
+        assert!(host.snapshot()?.mcp_url.is_some());
+        let running = host.mcp.as_mut().ok_or(RuntimeError::Unavailable)?;
+        running.task.abort();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while host
+            .mcp
+            .as_ref()
+            .is_some_and(|mcp| !mcp.task.is_finished())
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the aborted listener never finished"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(host.active_mcp_url().is_none());
+        assert!(host.snapshot()?.mcp_url.is_none());
+        host.stop_mcp().await?;
         Ok(())
     }
 
     #[test]
     fn stdio_command_quotes_paths_for_each_platform() {
         let executable = Path::new(r"C:\Program Files\lnwjud\lnwjud-runtime.exe");
-        let data = Path::new(r"C:\Users\User\AppData\Roaming\lnwjud");
+        let data = StdioProfile::Data(PathBuf::from(r"C:\Users\User\AppData\Roaming\lnwjud"));
         let workspace = Path::new(r"C:\Users\User\My Project");
         assert_eq!(
-            stdio_command_for(executable, data, workspace, true).unwrap(),
+            stdio_command_for(executable, &data, workspace, true).unwrap(),
             r#""C:\Program Files\lnwjud\lnwjud-runtime.exe" --mcp-stdio --data-path "C:\Users\User\AppData\Roaming\lnwjud" --workspace "C:\Users\User\My Project""#
         );
         assert_eq!(
             stdio_command_for(
                 Path::new("/opt/lnwjud"),
-                Path::new("/home/a b"),
+                &StdioProfile::Data(PathBuf::from("/home/a b")),
                 Path::new("/work/p"),
                 false
             )
             .unwrap(),
             "'/opt/lnwjud' --mcp-stdio --data-path '/home/a b' --workspace '/work/p'"
         );
+    }
+
+    #[test]
+    fn a_managed_generation_selects_its_root_instead_of_the_generation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = dunce::canonicalize(directory.path())?;
+        let active = crate::desktop_profile::initialize_isolated(&root, None, None)?;
+        assert_ne!(active.data_path, root);
+        assert_eq!(
+            stdio_profile(&active.data_path),
+            StdioProfile::NativeRoot(root.clone())
+        );
+        let command = stdio_command_for(
+            Path::new(r"C:\Program Files\lnwjud\lnwjud-runtime.exe"),
+            &stdio_profile(&active.data_path),
+            Path::new(r"C:\work\p"),
+            true,
+        )
+        .unwrap();
+        assert!(
+            command.contains(&format!("--native-profile-root \"{}\"", root.display())),
+            "{command}"
+        );
+        assert!(!command.contains("--data-path"), "{command}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_standalone_data_directory_stays_a_data_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let data = dunce::canonicalize(directory.path())?;
+        assert_eq!(stdio_profile(&data), StdioProfile::Data(data.clone()));
+        // A generation-shaped path under a root without a pointer is not
+        // managed by anything, so following it would invent a profile.
+        let orphan = data.join("profile-abcd").join("data");
+        std::fs::create_dir_all(&orphan)?;
+        assert_eq!(stdio_profile(&orphan), StdioProfile::Data(orphan.clone()));
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_stdio_command_keeps_following_the_active_profile_across_an_app_update() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = dunce::canonicalize(directory.path())?;
+        let original = crate::desktop_profile::initialize_isolated(&root, None, None)?;
+        Store::open(&original.data_path)?;
+        let executable = Path::new(r"C:\Program Files\lnwjud\lnwjud-runtime.exe");
+        let workspace = Path::new(r"C:\work\p");
+        let before = stdio_command_for(
+            executable,
+            &stdio_profile(&original.data_path),
+            workspace,
+            true,
+        )
+        .unwrap();
+
+        let update = crate::desktop_profile::AppUpdateProfile::prepare(&root)?;
+        Store::open(update.candidate_path())?;
+        update.promote()?;
+
+        let promoted =
+            crate::desktop_profile::read_active(&root)?.ok_or(RuntimeError::Unavailable)?;
+        // The update moved the live database to a new generation, which is what
+        // used to strand every already-configured STDIO client on the old one.
+        assert_ne!(promoted.data_path, original.data_path);
+        // The command every client already has keeps resolving to the profile
+        // the Desktop is running, without the client being reconfigured.
+        assert_eq!(
+            stdio_command_for(
+                executable,
+                &stdio_profile(&promoted.data_path),
+                workspace,
+                true
+            )
+            .unwrap(),
+            before
+        );
+        assert!(before.contains("--native-profile-root"), "{before}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_portable_generation_selects_the_portable_root() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // `verify_portable_root` requires the folder Portable itself creates.
+        let root = dunce::canonicalize(directory.path())?.join("lnwjud-portable");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
+        let active = crate::desktop_profile::initialize_windows_portable(&root)?;
+        assert_eq!(
+            stdio_profile(&active.data_path),
+            StdioProfile::PortableRoot(root.clone())
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_portable_launcher_is_not_given_a_second_portable_root() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = dunce::canonicalize(directory.path())?.join("lnwjud-portable");
+        std::fs::create_dir_all(&root)?;
+        let launcher = root.join("lnwjud-mcp-stdio.cmd");
+        std::fs::write(&launcher, b"@echo off\r\n")?;
+        let command =
+            launcher_command(&launcher, &StdioProfile::PortableRoot(root.clone()), Path::new("/w"))
+                .unwrap();
+        assert!(!command.contains("--portable-root"), "{command}");
+        assert!(command.contains("--workspace"), "{command}");
+
+        // Any other launcher names no root, so the command has to add one.
+        let installed = StdioProfile::NativeRoot(root.join("lnwjud-native"));
+        let command = launcher_command(&launcher, &installed, Path::new("/w")).unwrap();
+        assert!(command.contains("--native-profile-root"), "{command}");
+        Ok(())
     }
 
     #[test]
@@ -3111,6 +4198,138 @@ fn startup_leaves_a_pending_factory_reset_alone_when_another_process_owns_the_pr
     Ok(())
 }
 
+#[test]
+fn a_factory_reset_drops_the_legacy_migration_receipt_it_would_reimport() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    let active = crate::desktop_profile::initialize_isolated(&root, None, None)?;
+    // A profile imported from 5.x records where it came from, and the receipt
+    // beside `data/` is what `initialize_legacy()` and `backup::list()` read.
+    let legacy = dunce::canonicalize(tempfile::tempdir()?.path())?.to_path_buf();
+    let receipt = active
+        .data_path
+        .parent()
+        .ok_or(RuntimeError::Unavailable)?
+        .join("prepared.json");
+    fs::write(
+        &receipt,
+        br#"{"preparedDataPath":"p","sourceDataPath":"s"}
+"#,
+    )?;
+    fs::write(
+        root.join("active-profile.json"),
+        serde_json::to_vec(&crate::desktop_profile::ActiveProfile {
+            data_path: active.data_path.clone(),
+            source: Some(legacy),
+            upgrade_receipt: Some(receipt.clone()),
+        })
+        .map_err(|_| RuntimeError::Unavailable)?,
+    )?;
+    let retained = active.data_path.join("user-settings.json");
+    fs::write(&retained, b"{}")?;
+    fs::write(active.data_path.join(FACTORY_RESET_MARKER), b"pending")?;
+
+    let host = ProfileHost::open(&active.data_path)?;
+    drop(host);
+
+    let cleared =
+        crate::desktop_profile::read_active(&root)?.ok_or(RuntimeError::Unavailable)?;
+    assert_eq!(cleared.data_path, active.data_path);
+    assert!(cleared.source.is_none(), "{cleared:?}");
+    assert!(cleared.upgrade_receipt.is_none(), "{cleared:?}");
+    assert!(!receipt.try_exists()?);
+    // The receipt is what re-imported the 5.x Remote MCP transport, the ngrok
+    // authtoken and the legacy backup list into the freshly reset profile.
+    assert!(crate::profiles::prepared_source(&active.data_path)?.is_none());
+    assert!(!retained.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn a_factory_reset_clears_the_startup_registration_only_for_a_verified_marker() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let data = dunce::canonicalize(directory.path())?;
+    let retained = data.join("user-settings.json");
+    fs::write(&retained, b"{}")?;
+    let cleared = std::cell::Cell::new(0);
+    let forget = || cleared.set(cleared.get() + 1);
+
+    apply_factory_reset_with(&data, forget)?;
+    assert_eq!(cleared.get(), 0);
+    assert!(retained.try_exists()?);
+
+    fs::write(data.join(FACTORY_RESET_MARKER), b"pending")?;
+    apply_factory_reset_with(&data, forget)?;
+    assert_eq!(cleared.get(), 1);
+    assert!(!retained.try_exists()?);
+    assert!(!data.join(FACTORY_RESET_MARKER).try_exists()?);
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn an_unactivated_update_preview_keeps_the_startup_markers_for_the_real_profile() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    crate::desktop_profile::initialize_isolated(&root, None, None)?;
+    let staging = crate::desktop_profile::AppUpdateProfile::prepare(&root)?;
+    let candidate_data = staging.candidate_path().to_path_buf();
+    let retained = candidate_data.join("user-settings.json");
+    fs::write(&retained, b"{}")?;
+    fs::write(candidate_data.join(FACTORY_RESET_MARKER), b"pending")?;
+
+    let preview = ProfileHost::open(&candidate_data)?;
+    // The user can still refuse this update, so the copy must not consume the
+    // factory reset (or a scheduled restore) that belongs to the live profile.
+    assert!(preview.pending_app_update_profile);
+    assert!(retained.try_exists()?);
+    assert!(candidate_data.join(FACTORY_RESET_MARKER).try_exists()?);
+    drop(preview);
+
+    staging.promote()?;
+    let activated = ProfileHost::open(&candidate_data)?;
+    assert!(!activated.pending_app_update_profile);
+    assert!(!retained.try_exists()?);
+    assert!(!candidate_data.join(FACTORY_RESET_MARKER).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn the_update_preview_allowlist_covers_only_read_only_requests() {
+    for allowed in [
+        DesktopRequest::Snapshot { request_id: 1 },
+        DesktopRequest::GetActivitySummary { request_id: 2 },
+        DesktopRequest::GetNativeToolCatalog { request_id: 3 },
+        DesktopRequest::GetLogSnapshot { request_id: 4 },
+        DesktopRequest::GetLogEvents {
+            request_id: 5,
+            after_id: None,
+        },
+        DesktopRequest::DesktopView {
+            request_id: 6,
+            page: Page::Doctor,
+            workspace_id: None,
+        },
+    ] {
+        assert!(preview_allows(&allowed), "request {}", allowed.id());
+    }
+    for rejected in [
+        DesktopRequest::SetLocale {
+            request_id: 7,
+            locale: Locale::En,
+        },
+        DesktopRequest::PrepareAppUpdate { request_id: 8 },
+        DesktopRequest::SetNativeToolAvailability {
+            request_id: 9,
+            name: "browser".to_owned(),
+            enabled: None,
+        },
+        DesktopRequest::StopMcp { request_id: 10 },
+    ] {
+        assert!(!preview_allows(&rejected), "request {}", rejected.id());
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn update_preview_can_render_the_dashboard_without_starting_or_mutating_the_profile()
@@ -3124,6 +4343,13 @@ async fn update_preview_can_render_the_dashboard_without_starting_or_mutating_th
         DesktopRequest::Snapshot { request_id: 1 },
         DesktopRequest::GetActivitySummary { request_id: 2 },
         DesktopRequest::ListBackups { request_id: 3 },
+        DesktopRequest::GetNativeToolCatalog { request_id: 4 },
+        DesktopRequest::GetLogSnapshot { request_id: 5 },
+        DesktopRequest::DesktopView {
+            request_id: 6,
+            page: Page::Doctor,
+            workspace_id: None,
+        },
     ] {
         let (reply, resumes) = candidate.desktop_request(request).await;
         assert!(reply.get("value").is_some(), "{reply:?}");
@@ -3131,21 +4357,31 @@ async fn update_preview_can_render_the_dashboard_without_starting_or_mutating_th
     }
     let (reply, _) = candidate
         .desktop_request(DesktopRequest::SetLocale {
-            request_id: 4,
+            request_id: 7,
             locale: Locale::En,
         })
         .await;
     assert_eq!(reply["error"]["code"], "CONFLICT");
     assert!(!candidate.desktop_initialized);
     assert!(candidate.desktop_startup);
+    assert!(candidate.pending_app_update_profile);
     staging.promote()?;
-    let (reply, _) = candidate
+    // Promotion happens from the renderer handshake, so the first request that
+    // is no longer a preview completes activation exactly once.
+    let (reply, resumes) = candidate
         .desktop_request(DesktopRequest::SetLocale {
-            request_id: 5,
+            request_id: 8,
             locale: Locale::En,
         })
         .await;
     assert_eq!(reply["value"], true);
+    assert!(resumes);
+    assert!(!candidate.pending_app_update_profile);
+    assert!(!candidate.desktop_startup);
     assert_eq!(candidate.state.setting(UI_LOCALE)?.as_deref(), Some("en"));
+    let (_, resumes) = candidate
+        .desktop_request(DesktopRequest::Snapshot { request_id: 9 })
+        .await;
+    assert!(!resumes);
     Ok(())
 }

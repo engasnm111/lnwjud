@@ -51,6 +51,18 @@ export function rememberLogId(ids: Set<number>, id: number, maxIds = 60_000): bo
   return true;
 }
 
+/**
+ * Whether the live log view has tunnel output to show.
+ *
+ * The host snapshot carries `tunnelLogExists`, but a tunnel that started before
+ * the viewer attached reports its lines only through `lines`. Deriving the flag
+ * from both keeps the "waiting for tunnel logs" banner from sitting directly
+ * above tunnel rows that are already on screen.
+ */
+export function hasTunnelLogLines(lines: readonly Pick<LogLine, 'source'>[], tunnelLogExists = false): boolean {
+  return tunnelLogExists || lines.some((line) => line.source === 'tunnel');
+}
+
 function pruneLogIds(ids: Set<number>, maxIds: number): void {
   while (ids.size > maxIds) {
     const oldest = ids.values().next().value;

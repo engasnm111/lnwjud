@@ -18,6 +18,10 @@ export async function copyTextToClipboard(value: string): Promise<boolean> {
   textarea.select();
   try {
     return document.execCommand('copy');
+  } catch {
+    // A host that refuses the legacy copy path must report failure instead of
+    // rejecting into an unhandled promise at the click site.
+    return false;
   } finally {
     textarea.remove();
   }

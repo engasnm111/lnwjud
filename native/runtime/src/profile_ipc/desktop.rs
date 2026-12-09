@@ -14,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::{
     net::TcpStream,
-    sync::{Mutex, Semaphore, SemaphorePermit},
+    sync::{Mutex, Semaphore, watch},
     time::{Instant, sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -36,25 +36,47 @@ const PEER_PROOF: &str = "x-lnwjud-profile-proof";
 // Internal authenticated websocket frames, not renderer IPC commands.
 const CLOSE_FOR_UPDATE: &[u8] = b"lnwjud-profile-desktop-v1/close-for-update";
 const UPDATE_CLOSED: &[u8] = b"lnwjud-profile-desktop-v1/update-closed";
+/// How long `Broker::stop()` waits for an attached window to release its session.
+const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
 pub(super) struct DesktopControl {
     pub(super) host: Mutex<ProfileHost>,
     session: Arc<Semaphore>,
+    detach: watch::Sender<bool>,
 }
 
 impl DesktopControl {
     pub(super) fn new(host: ProfileHost) -> Self {
+        let (detach, _) = watch::channel(false);
         Self {
             host: Mutex::new(host),
             session: Arc::new(Semaphore::new(1)),
+            detach,
         }
     }
 
-    pub(super) async fn wait_for_detach(&self) -> SemaphorePermit<'_> {
-        self.session
-            .acquire()
-            .await
-            .expect("session semaphore stays open")
+    /// Ask an attached Desktop window to leave so this owner can stop.
+    ///
+    /// Without it, `Broker::stop()` waits on the session permit forever: an idle
+    /// window answers every 15-second keepalive, so its socket never closes and
+    /// the profile lock is never released for the relaunch or update worker.
+    pub(super) fn signal_detach(&self) {
+        self.detach.send_replace(true);
+    }
+
+    /// Wait for the attached window to release its session, bounded so a
+    /// wedged peer cannot hold the profile open indefinitely.
+    ///
+    /// The permit is released immediately on success: the caller only needs to
+    /// know the previous session ended before it tears the listener down.
+    pub(super) async fn wait_for_detach(&self) -> bool {
+        match timeout(DETACH_DEADLINE, self.session.acquire()).await {
+            Ok(Ok(permit)) => {
+                drop(permit);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -138,6 +160,7 @@ pub(super) async fn upgrade(
 async fn serve_attached(control: &DesktopControl, mut socket: WebSocket) -> bool {
     let mut keepalive = tokio::time::interval(Duration::from_secs(15));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut detach = control.detach.subscribe();
     keepalive.tick().await;
     loop {
         let message = tokio::select! {
@@ -145,6 +168,18 @@ async fn serve_attached(control: &DesktopControl, mut socket: WebSocket) -> bool
                 Some(Ok(message)) => message,
                 _ => break,
             },
+            // The owner is stopping and needs this session's permit back. Report
+            // `true` so the caller does not run the best-effort detach here: the
+            // stop path itself performs the authenticated desktop shutdown.
+            // The wait is wrapped so the borrowed `watch::Ref` it returns is
+            // dropped inside the branch; holding it in the `select!` output
+            // makes the upgrade callback non-`Send`.
+            _ = async {
+                let _ = detach.wait_for(|shutdown| *shutdown).await;
+            } => {
+                let _ = timeout(Duration::from_secs(2), socket.send(Message::Close(None))).await;
+                return true;
+            }
             _ = keepalive.tick() => {
                 if !matches!(
                     timeout(Duration::from_secs(5), socket.send(Message::Ping(Vec::new().into()))).await,
@@ -192,7 +227,15 @@ async fn serve_attached(control: &DesktopControl, mut socket: WebSocket) -> bool
             break;
         }
         if resume_tunnel {
-            control.host.lock().await.resume_desktop_tunnel().await;
+            // Provider I/O must not run under the desktop lock: the panel keeps
+            // polling status while Remote MCP reconnects.
+            let work = {
+                let mut host = control.host.lock().await;
+                host.resume_desktop_tunnel().await
+            };
+            if let Some(work) = work {
+                tokio::spawn(work.run_automatic());
+            }
         }
     }
     false
@@ -279,8 +322,6 @@ impl<'a> DesktopBridge<'a> {
             }
             self.backend = Some(self.connect().await?);
         }
-        let prepares_update = matches!(&frame, DesktopRequest::PrepareAppUpdate { .. });
-        let cancels_update = matches!(&frame, DesktopRequest::CancelAppUpdate { .. });
         let request_timeout = forward_timeout(&frame);
         let result = match self.backend.as_mut().expect("backend established") {
             Backend::Owner(broker) => {
@@ -296,13 +337,7 @@ impl<'a> DesktopBridge<'a> {
                 forward(socket, frame.id(), bytes, request_timeout).await
             }
         };
-        if result.as_ref().is_ok_and(|reply| reply["value"] == true) {
-            if prepares_update {
-                self.update_prepared = true;
-            } else if cancels_update {
-                self.update_prepared = false;
-            }
-        }
+        self.settle_update_state(&frame, &result);
         if result.is_err() {
             // A command can have been committed before the peer disconnects.
             // A later frame can reconnect without replaying this one.
@@ -311,15 +346,72 @@ impl<'a> DesktopBridge<'a> {
         result.map(|reply| (reply, false))
     }
 
+    /// Records what a forwarded command means for the prepared-update state.
+    ///
+    /// A cancel is a release. A dropped connection while it was in flight is
+    /// indistinguishable from a committed cancel — the owner clears its own
+    /// update guard when the socket dies — so keeping `update_prepared` set
+    /// refused every later command, and `close()`, with "The prepared update
+    /// lost its profile owner" long after the update had been cancelled.
+    fn settle_update_state(&mut self, frame: &DesktopRequest, result: &Result<Value>) {
+        match (frame, result) {
+            (DesktopRequest::PrepareAppUpdate { .. }, Ok(reply)) if reply["value"] == true => {
+                self.update_prepared = true;
+            }
+            (DesktopRequest::CancelAppUpdate { .. }, _) => self.update_prepared = false,
+            _ => {}
+        }
+    }
+
+    /// Keeps the attached socket polled while no command is in flight.
+    ///
+    /// `serve_attached()` pings every 15 seconds. A bridge that reads its
+    /// socket only inside `request()` lets those frames pile up in the TCP
+    /// buffer: tungstenite answers a ping as soon as the frame is read, so an
+    /// unread ping leaves the owner believing the window is gone, and the next
+    /// `forward()` has to drain the backlog before it can see its own reply.
+    /// Polling here also drops a dead peer immediately, which lets the next
+    /// command reconnect instead of failing once first. An owning bridge talks
+    /// to the in-process host and has nothing to poll, so the future stays
+    /// pending and the caller keeps waiting on its own input.
+    ///
+    /// Pong tracking on the owner is deliberately left alone: a window that is
+    /// stuck inside a synchronous host call cannot answer any frame, so a
+    /// pong deadline would drop live windows instead of frozen ones.
+    pub(crate) async fn keepalive(&mut self) {
+        loop {
+            let alive = {
+                let Some(Backend::Attached(socket)) = self.backend.as_mut() else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                match socket.next().await {
+                    // Replies to commands that already gave up carry no state:
+                    // the owner commits any side effect before it answers. The
+                    // protocol layer answers pings itself as they are read.
+                    Some(Ok(_)) => true,
+                    Some(Err(_)) | None => false,
+                }
+            };
+            if !alive {
+                self.backend = None;
+                return;
+            }
+        }
+    }
+
     pub(crate) async fn resume_tunnel(&self) {
         if let Some(Backend::Owner(broker)) = &self.backend {
-            broker
-                .desktop
-                .host
-                .lock()
-                .await
-                .resume_desktop_tunnel()
-                .await;
+            let work = {
+                let mut host = broker.desktop.host.lock().await;
+                host.resume_desktop_tunnel().await
+            };
+            if let Some(work) = work {
+                // Detached so the reply that asked for the resume is not held
+                // by provider I/O; the work reclaims its own gateway if the
+                // owner closes first.
+                tokio::spawn(work.run_automatic());
+            }
         }
     }
 
@@ -369,6 +461,7 @@ fn forward_timeout(frame: &DesktopRequest) -> Duration {
         | DesktopRequest::StartRemoteMcp { .. }
         | DesktopRequest::StopRemoteMcp { .. }
         | DesktopRequest::StopMcp { .. }
+        | DesktopRequest::RestartMcp { .. }
         | DesktopRequest::PrepareAppUpdate { .. }
         | DesktopRequest::InstallPdfProvider { .. } => Duration::from_secs(90),
         _ => Duration::from_secs(45),
@@ -609,6 +702,210 @@ mod tests {
         bridge.close().await?;
         let owner = owner_task.await.map_err(|_| RuntimeError::Unavailable)??;
         owner.stop().await?;
+        Ok(())
+    }
+
+    /// A dropped socket during `CancelAppUpdate` used to leave the prepared
+    /// update armed, so every later command — including `close()` — failed with
+    /// "The prepared update lost its profile owner" even though the owner had
+    /// already cleared its guard in `detach_desktop()`. A cancel is a release
+    /// whether or not its reply survived the connection.
+    #[test]
+    fn a_cancel_whose_reply_is_lost_still_releases_the_prepared_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bridge = DesktopBridge::new(dir.path());
+        let armed: Result<Value> = Ok(serde_json::json!({ "value": true }));
+        let lost = Err(RuntimeError::Conflict(
+            "Lost the shared profile connection. Refresh before retrying this command.".to_owned(),
+        ));
+
+        bridge.settle_update_state(&DesktopRequest::PrepareAppUpdate { request_id: 1 }, &armed);
+        assert!(bridge.update_prepared);
+
+        bridge.settle_update_state(&DesktopRequest::CancelAppUpdate { request_id: 2 }, &lost);
+        assert!(
+            !bridge.update_prepared,
+            "a cancel with a lost reply must release the prepared update"
+        );
+
+        // A lost reply to any other command still keeps the handoff armed: only
+        // the owner may clear it.
+        bridge.settle_update_state(&DesktopRequest::PrepareAppUpdate { request_id: 3 }, &armed);
+        bridge.settle_update_state(&DesktopRequest::Snapshot { request_id: 4 }, &lost);
+        assert!(bridge.update_prepared);
+
+        bridge.settle_update_state(&DesktopRequest::CancelAppUpdate { request_id: 5 }, &armed);
+        assert!(!bridge.update_prepared);
+    }
+
+    /// A fake profile owner that pings every 20 ms, answers every forwarded
+    /// command with a matching `requestId`, and counts the pongs it receives.
+    async fn keepalive_owner(
+        dir: &Path,
+    ) -> Result<(Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>)> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let credential = crate::profile_ipc::seal_token(&token)?;
+        let digest = token_digest(&token)?;
+        let marker_path = dir.join(RUNTIME_MARKER);
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        serde_json::to_writer(
+            staged.as_file_mut(),
+            &serde_json::json!({
+                "port": port,
+                "credential": credential,
+            }),
+        )
+        .map_err(|_| RuntimeError::Unavailable)?;
+        staged.persist(&marker_path).map_err(|error| error.error)?;
+
+        let pongs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&pongs);
+        let app = axum::Router::new()
+            .route(
+                "/desktop",
+                axum::routing::get(move |upgrade: WebSocketUpgrade| {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        upgrade.on_upgrade(move |mut socket: WebSocket| async move {
+                            let mut keepalive = tokio::time::interval(Duration::from_millis(20));
+                            loop {
+                                tokio::select! {
+                                    incoming = socket.recv() => match incoming {
+                                        Some(Ok(Message::Pong(_))) => {
+                                            counter.fetch_add(
+                                                1,
+                                                std::sync::atomic::Ordering::SeqCst,
+                                            );
+                                        }
+                                        Some(Ok(Message::Binary(bytes))) => {
+                                            let id = serde_json::from_slice::<Value>(&bytes)
+                                                .ok()
+                                                .and_then(|frame| {
+                                                    frame.get("requestId")?.as_u64()
+                                                });
+                                            if let Some(id) = id {
+                                                let reply = serde_json::json!({
+                                                    "requestId": id,
+                                                    "value": {},
+                                                });
+                                                let bytes = serde_json::to_vec(&reply)
+                                                    .unwrap_or_default();
+                                                if socket
+                                                    .send(Message::Binary(bytes.into()))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(_)) => {}
+                                        _ => return,
+                                    },
+                                    _ = keepalive.tick() => {
+                                        if socket
+                                            .send(Message::Ping(Vec::new().into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(digest, authorize_peer));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((pongs, server))
+    }
+
+    /// An idle Desktop window used to read its socket only inside `request()`,
+    /// so the owner's 15-second keepalives queued in the TCP buffer and a dead
+    /// owner was noticed only when the next command failed. The idle poll has
+    /// to answer them with no command in flight.
+    #[tokio::test]
+    async fn an_idle_bridge_answers_the_owner_keepalive_without_a_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _lock = crate::desktop_profile::lock_profile_host(dir.path())?;
+        let (pongs, server) = keepalive_owner(dir.path()).await?;
+
+        let mut bridge = DesktopBridge::new(dir.path());
+        bridge.backend = Some(bridge.connect_with_deadline(Duration::from_secs(2)).await?);
+        assert!(
+            timeout(Duration::from_millis(500), bridge.keepalive())
+                .await
+                .is_err(),
+            "an idle attached bridge must keep polling instead of returning"
+        );
+        assert!(
+            pongs.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the idle bridge never answered an owner keepalive"
+        );
+        server.abort();
+        Ok(())
+    }
+
+    /// The session has to keep the attached socket polled between commands.
+    /// Polling it only inside `request()` leaves the owner's keepalives unread
+    /// until the desktop sends its next command.
+    #[tokio::test]
+    async fn an_idle_desktop_session_answers_owner_keepalives_between_commands() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+        let dir = tempfile::tempdir()?;
+        let _lock = crate::desktop_profile::lock_profile_host(dir.path())?;
+        let (pongs, server) = keepalive_owner(dir.path()).await?;
+
+        let (mut desktop_input, session_input) = duplex(8 * 1024);
+        let (session_output, mut desktop_output) = duplex(8 * 1024);
+        let profile = dir.path().to_path_buf();
+        let session = tokio::spawn(async move {
+            crate::host::serve_desktop(&profile, session_input, session_output).await
+        });
+
+        desktop_input
+            .write_all(b"{\"command\":\"snapshot\",\"requestId\":1}\n")
+            .await?;
+        desktop_input.flush().await?;
+        let mut reply = String::new();
+        let read = timeout(
+            Duration::from_secs(5),
+            BufReader::new(&mut desktop_output).read_line(&mut reply),
+        )
+        .await
+        .expect("the desktop session must answer its first command")?;
+        assert!(read > 0, "the desktop session closed instead of answering");
+        assert!(reply.contains("\"requestId\":1"), "{reply}");
+
+        // The first command attached the socket. Nothing else is written from
+        // here, so only the idle poll can answer the following keepalives.
+        let before = pongs.load(Ordering::SeqCst);
+        sleep(Duration::from_millis(400)).await;
+        assert!(
+            pongs.load(Ordering::SeqCst) >= before + 5,
+            "an idle desktop session stopped answering the owner's keepalives"
+        );
+        session.abort();
+        server.abort();
         Ok(())
     }
 }

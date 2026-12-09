@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactElement } from 'react';
 import { EMPTY_REMOTE_MCP_STATUS, type DashboardSnapshot, type IncidentClassification, type UiLocale, type WorkspaceSummary } from '@lnwjud/ipc-contracts';
 import { formatDateTime } from '../../date-time.js';
 import { createTranslator } from '../../i18n/index.js';
+import { copyTextToClipboard } from '../../clipboard.js';
 import { tunnelRuntimeCredentialAvailable } from '../../tunnel-auth-readiness.js';
 import { tunnelAuthPresentation } from '../../tunnel-auth-presentation.js';
 import { tunnelControlAvailability } from '../onboarding/guided-tunnel-setup-state.js';
@@ -93,8 +94,7 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
     : t('security.machineRoots');
 
   async function copyText(value: string): Promise<void> {
-    await navigator.clipboard.writeText(value);
-    setCopyStatus(t('mcp.copied'));
+    setCopyStatus((await copyTextToClipboard(value)) ? t('mcp.copied') : t('error.copyFailed'));
   }
 
   async function changeProjectActive(workspaceId: string, active: boolean): Promise<void> {

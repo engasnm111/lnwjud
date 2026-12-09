@@ -15,6 +15,7 @@ import { SettingsCardHeading, StatusMessage, EmptyState , ActionButton, FormInpu
 import { SettingsSelect as FormSelect } from '../ui/SettingsSelect.js';
 import { confirmAction } from '../../confirm-action.js';
 import { SettingSwitch } from './SettingSwitch.js';
+import { clearStaleFullBypass, type PermissionProfiles } from './permission-draft.js';
 
 export type UserConfigSection = 'general' | 'security' | 'engineering' | 'tools' | 'mcp' | 'tunnel';
 
@@ -103,6 +104,18 @@ export function UserConfigPanel({ locale, hostPlatform, hostArch, permissionProf
     lastPersistedSettingsFingerprint.current = persistedSettingsFingerprint;
     setDraft(effectiveSettings);
   }, [dirty, effectiveSettings, persistedSettingsFingerprint]);
+
+  // The sync above is skipped while this panel has unsaved edits, so a profile
+  // change saved by `SettingsPage` would leave a stale Full Bypass flag in the
+  // draft and post it back on the next save.
+  const previousProfiles = useRef<PermissionProfiles>({ desktop: permissionProfile, stdio: stdioPermissionProfile });
+  useEffect(() => {
+    const next: PermissionProfiles = { desktop: permissionProfile, stdio: stdioPermissionProfile };
+    const previous = previousProfiles.current;
+    if (previous.desktop === next.desktop && previous.stdio === next.stdio) return;
+    previousProfiles.current = next;
+    setDraft((current) => clearStaleFullBypass(current, next));
+  }, [permissionProfile, stdioPermissionProfile]);
 
   function patch(next: Partial<UserSettings>): void {
     setDraft((previous) => ({ ...previous, ...next }));
@@ -249,7 +262,7 @@ export function UserConfigPanel({ locale, hostPlatform, hostArch, permissionProf
             <NumberField label={t('userConfig.updateInterval')} value={draft.updateIntervalMinutes} min={5} max={1440} disabled={updatesUnavailable} onChange={(value) => patch({ updateIntervalMinutes: value })} />
           </div>
           <div className="switch-grid">
-            <SettingSwitch checked={draft.launchAtStartup} label={t('userConfig.launchAtStartup')} description={t('userConfig.launchAtStartupDesc')} onChange={(value) => patch({ launchAtStartup: value })} />
+            <SettingSwitch checked={draft.launchAtStartup} label={t('userConfig.launchAtStartup')} description={isWindowsHost ? t('userConfig.launchAtStartupDesc') : t('userConfig.launchAtStartupUnsupported')} disabled={!isWindowsHost} onChange={(value) => patch({ launchAtStartup: value })} />
             <SettingSwitch checked={draft.startMinimized} label={t('userConfig.startMinimized')} description={t('userConfig.startMinimizedDesc')} onChange={(value) => patch({ startMinimized: value })} />
             <SettingSwitch checked={draft.updateAutoCheck} label={t('userConfig.autoUpdateCheck')} description={t('userConfig.autoUpdateCheckDesc')} disabled={updatesUnavailable} onChange={(value) => patch({ updateAutoCheck: value })} />
             <SettingSwitch checked={draft.updateCheckOnStartup} label={t('userConfig.checkOnStartup')} description={t('userConfig.checkOnStartupDesc')} disabled={updatesUnavailable} onChange={(value) => patch({ updateCheckOnStartup: value })} />

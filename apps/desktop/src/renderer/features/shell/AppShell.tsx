@@ -9,6 +9,17 @@ import { NativeWindowControls } from './NativeWindowControls.js';
 
 export type Screen = 'home' | 'projects' | 'tools' | 'git' | 'worklog' | 'live' | 'settings' | 'doctor' | 'workflows';
 
+/**
+ * Windows and macOS both draw this header into the title-bar area, so both need
+ * the explicit drag/double-click handlers: the macOS WKWebView ignores the CSS
+ * `-webkit-app-region: drag` that the Electron window relied on, which left the
+ * whole titlebar unable to move or zoom the window. Linux keeps its own window
+ * decorations, so it stays out.
+ */
+export function titlebarDragEnabled(native: boolean, hostPlatform: DashboardSnapshot['hostPlatform']): boolean {
+  return native && (hostPlatform === 'win32' || hostPlatform === 'darwin');
+}
+
 interface AppShellProps {
   readonly locale: UiLocale;
   readonly appVersion: string;
@@ -21,8 +32,12 @@ interface AppShellProps {
   readonly onNavigate: (screen: Screen) => void;
   readonly onLocaleChange: (locale: UiLocale) => void;
   readonly onUpdateAction: () => void;
+  /** Fired once the host confirms the profile is active, or after failing open. */
+  readonly onRendererActivated?: () => void;
   readonly children: ReactNode;
 }
+
+const READY_RETRY_DELAY_MS = 400;
 
 const localeItems: ReadonlyArray<{ readonly locale: UiLocale; readonly key: MessageKey }> = [
   { locale: 'th', key: 'language.th' },
@@ -47,36 +62,61 @@ export function AppShell(props: AppShellProps): ReactElement {
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const closeWhatsNew = useCallback(() => setWhatsNewOpen(false), []);
   const native = nativeWindow() !== undefined;
+  // Windows draws custom caption buttons; macOS keeps its native traffic
+  // lights. Both still get the drag handlers via `titlebarDragEnabled`.
   const nativeWindowsChrome = native && props.hostPlatform === 'win32';
+  const nativeDraggableChrome = titlebarDragEnabled(native, props.hostPlatform);
+  const onRendererActivated = props.onRendererActivated;
   useEffect(() => {
     if (!native) return;
-    const reportReady = (): void => { void nativeDesktopRequest('rendererReady').catch(console.error); };
-    // A hidden update candidate has mounted, but WebView may suspend its paints.
-    if (document.visibilityState === 'hidden') {
-      reportReady();
-      return;
-    }
+    let disposed = false;
+    // `rendererReady` is the host's activation barrier: the update candidate
+    // renders before its staged profile is promoted, and the host answers this
+    // request only afterwards. Startup work that depends on a live profile
+    // waits for it. One rejected handshake is retried (the host refuses while
+    // the first snapshot is still running), then the gate fails open so logs,
+    // Doctor and update checks are never disabled for the whole session.
+    const reportReady = (attempt: number): void => {
+      void nativeDesktopRequest('rendererReady').then(() => {
+        if (!disposed) onRendererActivated?.();
+      }).catch((cause: unknown) => {
+        if (disposed) return;
+        if (attempt === 0) {
+          window.setTimeout(() => reportReady(1), READY_RETRY_DELAY_MS);
+          return;
+        }
+        console.error(cause);
+        onRendererActivated?.();
+      });
+    };
+    let firstFrame = 0;
     let secondFrame = 0;
-    const firstFrame = requestAnimationFrame(() => {
-      secondFrame = requestAnimationFrame(reportReady);
-    });
+    if (document.visibilityState === 'hidden') {
+      // A hidden update candidate has mounted, but WebView may suspend its paints.
+      reportReady(0);
+    } else {
+      firstFrame = requestAnimationFrame(() => {
+        secondFrame = requestAnimationFrame(() => reportReady(0));
+      });
+    }
     return (): void => {
+      disposed = true;
       cancelAnimationFrame(firstFrame);
       cancelAnimationFrame(secondFrame);
     };
-  }, [native]);
+  }, [native, onRendererActivated]);
   return (
     <div className="window-container" data-host-platform={props.hostPlatform}>
       {/* Modern Luxury Dark Gold Titlebar */}
       <header className="custom-titlebar" data-native-window-controls={nativeWindowsChrome || undefined}>
         <div className="titlebar-drag-region"
-          onMouseDown={nativeWindowsChrome ? (event): void => {
+          onMouseDown={nativeDraggableChrome ? (event): void => {
             if (event.button === 0 && event.detail === 1 && event.target instanceof Element
               && event.target.closest('button, a') === null) {
               void nativeDesktopRequest('windowStartDrag').catch(console.error);
             }
           } : undefined}
-          onDoubleClick={nativeWindowsChrome ? (event): void => {
+          onDoubleClick={nativeDraggableChrome ? (event): void => {
             if (event.target instanceof Element && event.target.closest('button, a') === null) {
               void nativeDesktopRequest('windowToggleMaximize').catch(console.error);
             }
