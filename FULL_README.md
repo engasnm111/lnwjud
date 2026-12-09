@@ -54,7 +54,7 @@ and returns the response without opening a public inbound port on the host.
 
 ## Current published version: v6.0.4
 
-## Current source version: v6.0.4
+## Current source version: v6.0.5
 
 The Rust desktop uses Tauri and the original React renderer. Desktop and direct STDIO open the same Rust-managed profile. The native runtime advertises 80 core MCP tools; the 289-tool TypeScript compatibility inventory later in this document reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows installs verified clean startup, 5.x profile staging, the Rust MCP launcher, and restoration of the previous launchers on rollback. The Rust runtime keeps manual dependency paths and verifies downloads for tunnel dependencies selected in Auto mode. Production Setup requires verified coverage of the retained desktop and MCP behavior. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 
@@ -519,8 +519,8 @@ corepack pnpm@10.15.0 package:windows
 The Windows 10/11 x64 artifacts are written to:
 
 ```text
-apps/desktop/dist/installers/lnwjud-Setup-6.0.4.exe
-apps/desktop/dist/installers/lnwjud-Portable-6.0.4.exe
+apps/desktop/dist/installers/lnwjud-Setup-6.0.5.exe
+apps/desktop/dist/installers/lnwjud-Portable-6.0.5.exe
 ```
 
 The installer is per-user by default. The portable executable needs no installation but uses the same per-user lnwjud data/settings location. A common installed executable path is:
