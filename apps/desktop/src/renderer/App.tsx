@@ -32,6 +32,7 @@ import { markRendererActivated, nativeWindow } from './native-desktop-api.js';
 import { BootScreen, formatBootFailureMessages } from './features/shell/BootScreen.js';
 import { ErrorBanner } from './features/shell/ErrorBanner.js';
 import { updateHandoffActive, type ErrorBannerState, type ErrorSource } from './features/shell/error-banner.js';
+import { browserErrorJournalStorage, recordErrorJournal, siteFromStack } from './features/shell/error-journal.js';
 import { WorkflowsPage } from './features/workflows/WorkflowsPage.js';
 import { GlobalInstallProgressModal } from './features/shell/GlobalInstallProgressModal.js';
 import { ControlCenterPage } from './features/home/ControlCenterPage.js';
@@ -82,7 +83,16 @@ export function App(): ReactElement {
   const [error, setErrorState] = useState<ErrorBannerState | null>(null);
   // A banner names the subsystem that raised it, because a failed in-app
   // update is the only failure with a manual fallback (the releases page).
+  // The banner is also the only place a field failure is ever seen: dismissing
+  // it drops the state, so the journal keeps what a report has to recover.
   function reportError(message: string, source: ErrorSource = 'general'): void {
+    recordErrorJournal(browserErrorJournalStorage(), {
+      at: new Date().toISOString(),
+      source,
+      screen,
+      message,
+      site: siteFromStack(new Error().stack),
+    });
     setErrorState({ message, source });
   }
   function clearError(): void {
