@@ -2,6 +2,7 @@ import nativeRelease from '../features/release-notes/v6.0.0.json' with { type: '
 import patch602Release from '../features/release-notes/v6.0.2.json' with { type: 'json' };
 import patch603Release from '../features/release-notes/v6.0.3.json' with { type: 'json' };
 import patch604Release from '../features/release-notes/v6.0.4.json' with { type: 'json' };
+import patch605Release from '../features/release-notes/v6.0.5.json' with { type: 'json' };
 
 export type MessageKey = keyof typeof th;
 
@@ -955,6 +956,10 @@ export const th = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.th.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.th.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.th.description,
+  'whatsNew.605.gitStatus.title': patch605Release.entries.gitStatus.th.title,
+  'whatsNew.605.gitStatus.description': patch605Release.entries.gitStatus.th.description,
+  'whatsNew.605.startupDiagnostics.title': patch605Release.entries.startupDiagnostics.th.title,
+  'whatsNew.605.startupDiagnostics.description': patch605Release.entries.startupDiagnostics.th.description,
   'whatsNew.604.stagedUpdateActivation.title': patch604Release.entries.stagedUpdateActivation.th.title,
   'whatsNew.604.stagedUpdateActivation.description': patch604Release.entries.stagedUpdateActivation.th.description,
   'whatsNew.604.profileCopyAndDependencies.title': patch604Release.entries.profileCopyAndDependencies.th.title,
@@ -2255,6 +2260,10 @@ export const en = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.en.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.en.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.en.description,
+  'whatsNew.605.gitStatus.title': patch605Release.entries.gitStatus.en.title,
+  'whatsNew.605.gitStatus.description': patch605Release.entries.gitStatus.en.description,
+  'whatsNew.605.startupDiagnostics.title': patch605Release.entries.startupDiagnostics.en.title,
+  'whatsNew.605.startupDiagnostics.description': patch605Release.entries.startupDiagnostics.en.description,
   'whatsNew.604.stagedUpdateActivation.title': patch604Release.entries.stagedUpdateActivation.en.title,
   'whatsNew.604.stagedUpdateActivation.description': patch604Release.entries.stagedUpdateActivation.en.description,
   'whatsNew.604.profileCopyAndDependencies.title': patch604Release.entries.profileCopyAndDependencies.en.title,

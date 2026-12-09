@@ -2,6 +2,12 @@
 
 Release history is maintained here for release authoring; the [README](README.md) contains installation and product documentation, while each [GitHub Release](https://github.com/engasnm111/lnwjud/releases) provides the public Highlights, Features, Fixes and downloads.
 
+### What's new in v6.0.5
+
+- **Git status respects Windows directory junction ignores.** Ignored junctions no longer appear as untracked changes in the native Git status, and the MCP project snapshot no longer counts untracked entries as staged. Unignored entries and tracked changes remain visible.
+- **Startup Doctor and error diagnostics.** The startup banner identifies the failed request, core checks reject duplicate or missing IDs, and a bounded local journal records diagnostic codes and the current screen rather than raw error messages that may contain sensitive details.
+- **ไทย** แก้รายการ Git ที่แสดง Windows Junction ซึ่งถูก ignore และการนับ staged รวมไฟล์ untracked พร้อมปรับ Startup Doctor ให้ระบุคำขอที่ล้มเหลว ตรวจข้อกำหนดหลักอย่างถูกต้อง และเก็บ diagnostic journal แบบจำกัดขนาดโดยไม่เก็บข้อความข้อผิดพลาดดิบ
+
 ### What's new in v6.0.4
 
 - **A staged-update preview can read the profile it is replacing.** The update-preview command allowlist now covers `runDoctor`, `getToolCatalog` and `GetLogSnapshot`, `pending_app_update_profile` is cleared as soon as promotion succeeds, a stale `--staged-app-profile` is dropped, and the renderer waits for the activation handshake before it starts runtime work, so an in-app update no longer previews against a profile that has already been replaced.

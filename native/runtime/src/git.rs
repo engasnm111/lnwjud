@@ -133,7 +133,15 @@ fn status_for_repository(repo: &Repository) -> Result<GitStatus> {
         Status::WT_RENAMED,
         Status::WT_TYPECHANGE,
     ];
-    for entry in statuses.iter().take(MAX_STATUS) {
+    let mut truncated = false;
+    for entry in statuses.iter() {
+        if ignored_directory_reparse_point(repo, &entry)? {
+            continue;
+        }
+        if entries.len() == MAX_STATUS {
+            truncated = true;
+            break;
+        }
         let state = entry.status();
         let (kind, x, y) = if state.contains(Status::CONFLICTED) {
             ("unmerged", 'U', 'U')
@@ -179,10 +187,7 @@ fn status_for_repository(repo: &Repository) -> Result<GitStatus> {
             worktree_status: y,
         });
     }
-    Ok(GitStatus {
-        entries,
-        truncated: statuses.len() > MAX_STATUS,
-    })
+    Ok(GitStatus { entries, truncated })
 }
 
 pub(crate) fn desktop_summary(files: &WorkspaceFiles) -> Result<serde_json::Value> {
@@ -238,9 +243,56 @@ fn status_entries(repo: &Repository) -> Result<git2::Statuses<'_>> {
     repo.statuses(Some(&mut options)).map_err(map_git_error)
 }
 
+/// libgit2 treats Windows directory junctions as link-like untracked entries,
+/// even when Git's directory-only ignore rule matches them. Recheck only
+/// untracked directory reparse points with directory syntax; never suppress
+/// tracked changes or follow a junction into its target.
+#[cfg(windows)]
+fn ignored_directory_reparse_point(
+    repo: &Repository,
+    entry: &git2::StatusEntry<'_>,
+) -> Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    if entry.status() != Status::WT_NEW {
+        return Ok(false);
+    }
+    let (Some(root), Ok(path)) = (repo.workdir(), entry.path()) else {
+        return Ok(false);
+    };
+    let Ok(metadata) = std::fs::symlink_metadata(root.join(path)) else {
+        return Ok(false);
+    };
+    let attributes = metadata.file_attributes();
+    if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+        != (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+    {
+        return Ok(false);
+    }
+    let directory_path = format!("{}/", path.trim_end_matches('/'));
+    repo.status_should_ignore(Path::new(&directory_path))
+        .map_err(map_git_error)
+}
+
+#[cfg(not(windows))]
+fn ignored_directory_reparse_point(
+    _repo: &Repository,
+    _entry: &git2::StatusEntry<'_>,
+) -> Result<bool> {
+    Ok(false)
+}
+
 pub(crate) fn overview(files: &WorkspaceFiles) -> Result<Overview> {
     let repo = repository(files)?;
-    let changed_files = status_entries(&repo)?.len();
+    let mut changed_files = 0;
+    for entry in status_entries(&repo)?.iter() {
+        if !ignored_directory_reparse_point(&repo, &entry)? {
+            changed_files += 1;
+        }
+    }
     let head = match repo.head() {
         Ok(head) => head,
         Err(error) if error.code() == ErrorCode::UnbornBranch => {
@@ -551,5 +603,66 @@ fn map_git_error(error: git2::Error) -> RuntimeError {
             "The registered workspace has no matching Git metadata".to_owned(),
         ),
         _ => RuntimeError::Conflict("The Git worktree could not be read".to_owned()),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_status_tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn junction_directory_excludes_match_git_status() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        let target = fixture.path().join("external");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&target)?;
+        fs::write(target.join("outside.txt"), "outside")?;
+        let repo = Repository::init(&root).map_err(map_git_error)?;
+        fs::create_dir_all(root.join(".agents").join("skills"))?;
+        fs::write(
+            repo.path().join("info/exclude"),
+            ".agents/skills/ppt-master/\n",
+        )?;
+        fs::write(root.join("ordinary.txt"), "untracked")?;
+        // Directory-only rules must not suppress an ordinary file.
+        fs::write(root.join("file-only"), "untracked")?;
+        fs::write(root.join(".gitignore"), "file-only/\n")?;
+        for name in ["ppt-master", "visible-junction"] {
+            let output = Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(root.join(".agents").join("skills").join(name))
+                .arg(&target)
+                .output()?;
+            assert!(output.status.success(), "junction fixture: {:?}", output);
+        }
+
+        let status = status_for_repository(&repo)?;
+        let paths: Vec<_> = status
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let ignored = paths
+            .iter()
+            .any(|path| path.starts_with(".agents/skills/ppt-master"));
+        let visible = paths
+            .iter()
+            .any(|path| path.starts_with(".agents/skills/visible-junction"));
+        let file = paths.contains(&"file-only") && paths.contains(&"ordinary.txt");
+        for name in ["ppt-master", "visible-junction"] {
+            fs::remove_dir(root.join(".agents").join("skills").join(name))?;
+        }
+        assert!(
+            !ignored,
+            "ignored junction appeared in native status: {paths:?}"
+        );
+        assert!(visible, "unignored junction must not be hidden: {paths:?}");
+        assert!(
+            file,
+            "directory rules must not hide ordinary files: {paths:?}"
+        );
+        Ok(())
     }
 }

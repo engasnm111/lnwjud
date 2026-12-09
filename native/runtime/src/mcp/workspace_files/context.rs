@@ -762,12 +762,7 @@ fn project_snapshot(files: &WorkspaceFiles) -> Result<Value> {
     let git = match git::desktop_summary(files) {
         Ok(summary) => {
             let changed = summary["changedFiles"].as_u64().unwrap_or_default();
-            let staged = summary["entries"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|entry| entry["indexStatus"] != " ")
-                .count();
+            let staged = summary["stagedFiles"].as_u64().unwrap_or_default();
             json!({"repository": true, "changedFiles": changed, "stagedFiles": staged, "clean": changed == 0})
         }
         Err(error) if git_error(&error) == "GIT_NOT_REPOSITORY" => {
@@ -896,4 +891,35 @@ pub(super) fn continuation_workspace(store: &Store, session: &str, token: &str) 
         })
         .map(|cursor| cursor.workspace.clone())
         .ok_or_else(invalid_cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn snapshot_counts_only_staged_git_entries() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = dunce::canonicalize(fixture.path())?;
+        let repo = git2::Repository::init(&root).expect("test repository");
+        fs::write(root.join("staged.txt"), "staged")?;
+        fs::write(root.join("untracked.txt"), "untracked")?;
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new("staged.txt")).expect("stage file");
+        index.write().expect("write index");
+
+        let files = WorkspaceFiles::open(crate::store::Workspace {
+            id: "snapshot-test".to_owned(),
+            display_name: "snapshot-test".to_owned(),
+            root_path: root.clone(),
+            real_root_path: root,
+            created_at: "2026-12-10T00:00:00Z".to_owned(),
+        })?;
+        let snapshot = project_snapshot(&files)?;
+        assert_eq!(snapshot["git"]["changedFiles"], 2);
+        assert_eq!(snapshot["git"]["stagedFiles"], 1);
+        assert_eq!(snapshot["git"]["clean"], false);
+        Ok(())
+    }
 }

@@ -5,6 +5,8 @@ import {
   startupDoctorCorePassed,
   startupDoctorNavigationTarget,
   startupDoctorRequired,
+  startupDoctorRequest,
+  StartupDoctorRequestError,
 } from '../src/renderer/features/onboarding/startup-doctor-state.js';
 
 function memoryStorage(initial: string | null = null): Pick<Storage, 'getItem' | 'setItem'> & { value: string | null } {
@@ -74,6 +76,35 @@ describe('startup Doctor state', () => {
         { id: 'mcp-port', required: true, status: 'warn', message: 'identity-verified fallback port' },
       ],
     })).toBe(true);
+  });
+
+  it('does not pass when duplicate core check IDs conceal a missing or failed requirement', () => {
+    const check = (id: string, status: 'pass' | 'fail' = 'pass'): { id: string; required: boolean; status: 'pass' | 'fail'; message: string } => ({ id, required: true, status, message: 'test' });
+    expect(startupDoctorCorePassed({ checks: [
+      check('os'), check('os'), check('database'), check('mcp-port'),
+    ] })).toBe(false);
+    expect(startupDoctorCorePassed({ checks: [
+      check('os'), check('database'), check('native_search'), check('mcp-port'), check('native_search', 'fail'),
+    ] })).toBe(false);
+  });
+
+  it('identifies the failed request without swallowing the original error', async () => {
+    const cause = new Error('NOT_FOUND: File operation failed');
+    await expect(Promise.all([
+      startupDoctorRequest('runDoctor', async () => 'ok'),
+      startupDoctorRequest('getToolCatalog', async () => { throw cause; }),
+    ])).rejects.toMatchObject({
+      operation: 'getToolCatalog',
+      message: 'NOT_FOUND: File operation failed [startup:getToolCatalog]',
+      cause,
+    });
+    await expect(startupDoctorRequest('recheckToolCatalog', () => { throw cause; }))
+      .rejects.toBeInstanceOf(StartupDoctorRequestError);
+    await expect(startupDoctorRequest('runDoctor', async () => 'ok')).resolves.toBe('ok');
+  });
+
+  it('requires startup Doctor if the storage object itself is inaccessible', () => {
+    expect(startupDoctorRequired(null, '6.0.5')).toBe(true);
   });
 
   it('never locks navigation while startup Doctor still needs attention', () => {
