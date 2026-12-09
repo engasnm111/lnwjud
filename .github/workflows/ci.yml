@@ -719,7 +719,9 @@ jobs:
 
   native-production-release:
     name: Native Production Release (${{ matrix.platform }}-${{ matrix.arch }})
-    if: ${{ !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || github.event_name == 'workflow_dispatch') }}
+    # Keep routine dev pushes fast. Full native preview/acceptance remains a PR gate;
+    # only a protected main push can produce publishable artifacts.
+    if: ${{ !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
@@ -809,6 +811,18 @@ jobs:
           $compiler = rustc "+$channel" -vV
           if ($compiler -notcontains "host: $env:LNWJUD_RUST_TARGET") { throw 'This runner does not match the native target.' }
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel"
+
+      - name: Restore native Rust dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-prod-${{ matrix.rust_target }}-${{ matrix.os }}
+          workspaces: |
+            native/runtime -> ../../.local-artifacts/native-prod-target
+            native/desktop -> ../../.local-artifacts/native-prod-target
+          cache-workspace-crates: 'false'
+          cache-bin: 'false'
+          # Do not populate release dependency caches from a PR or failed build.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Build native renderer and workspace prerequisites
         shell: bash

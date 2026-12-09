@@ -79,6 +79,8 @@ logs/
 diagnostics/
 
 # Scratch & Codebase Dumps
+# Local agent handoffs, screenshots and reproduction evidence (never release source).
+/thoughts/
 repomix-output.xml
 scripts/analyze_*.py
 scripts/audit_*.py

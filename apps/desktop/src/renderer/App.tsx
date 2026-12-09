@@ -1,6 +1,6 @@
 import { ActionButton } from './features/ui/UiPrimitives.js';
 import { confirmAction } from './confirm-action.js';
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
 import { APP_VERSION, EMPTY_INSTALL_ACTIVITY, workspaceScopeMatches } from '@lnwjud/ipc-contracts';
 import type {
   DashboardSnapshot,
@@ -31,7 +31,8 @@ import { AppShell, type Screen } from './features/shell/AppShell.js';
 import { markRendererActivated, nativeWindow } from './native-desktop-api.js';
 import { BootScreen, formatBootFailureMessages } from './features/shell/BootScreen.js';
 import { ErrorBanner } from './features/shell/ErrorBanner.js';
-import { updateHandoffActive, type ErrorBannerState, type ErrorSource } from './features/shell/error-banner.js';
+import { updateHandoffActive, type ErrorBannerState } from './features/shell/error-banner.js';
+import { browserErrorJournalStorage, createErrorReporter } from './features/shell/error-journal.js';
 import { WorkflowsPage } from './features/workflows/WorkflowsPage.js';
 import { GlobalInstallProgressModal } from './features/shell/GlobalInstallProgressModal.js';
 import { ControlCenterPage } from './features/home/ControlCenterPage.js';
@@ -59,7 +60,7 @@ import {
   writeGuidedTunnelSetupState,
 } from './features/onboarding/guided-tunnel-setup-state.js';
 import { createTranslator } from './i18n/index.js';
-import { STARTUP_CORE_CHECK_IDS, clearStartupDoctorPassed, markStartupDoctorPassed, startupDoctorCorePassed, startupDoctorNavigationTarget, startupDoctorRequired } from './features/onboarding/startup-doctor-state.js';
+import { STARTUP_CORE_CHECK_IDS, clearStartupDoctorPassed, markStartupDoctorPassed, startupDoctorCorePassed, startupDoctorNavigationTarget, startupDoctorRequired, startupDoctorRequest, StartupDoctorRequestError } from './features/onboarding/startup-doctor-state.js';
 import { McpDashboardState } from './mcp-dashboard-state.js';
 import { MutationRevision, RefreshQueue } from './refresh-queue.js';
 import { OperatorUpdateIntent, UpdateStatusEventRevision } from './operator-update-intent.js';
@@ -68,6 +69,8 @@ const MAX_CLIENT_LOG_LINES = 30_000;
 
 export function App(): ReactElement {
   const [screen, setScreen] = useState<Screen>('home');
+  const screenRef = useRef(screen);
+  useLayoutEffect(() => { screenRef.current = screen; }, [screen]);
   // An in-app update candidate mounts before the update worker activates its
   // staged profile. Until the host answers `rendererReady` the runtime only
   // serves a read-only preview of the profile being replaced, so startup work
@@ -82,9 +85,9 @@ export function App(): ReactElement {
   const [error, setErrorState] = useState<ErrorBannerState | null>(null);
   // A banner names the subsystem that raised it, because a failed in-app
   // update is the only failure with a manual fallback (the releases page).
-  function reportError(message: string, source: ErrorSource = 'general'): void {
-    setErrorState({ message, source });
-  }
+  // The banner is also the only place a field failure is ever seen: dismissing
+  // it drops the state, so the journal keeps what a report has to recover.
+  const reportError = createErrorReporter(() => screenRef.current, setErrorState);
   function clearError(): void {
     setErrorState(null);
   }
@@ -518,21 +521,21 @@ export function App(): ReactElement {
   useEffect(() => {
     if (appVersion === null || !rendererActivated || startupDoctorVersion.current === appVersion) return;
     startupDoctorVersion.current = appVersion;
-    if (!startupDoctorRequired(window.localStorage, appVersion)) {
+    if (!startupDoctorRequired(browserErrorJournalStorage(), appVersion)) {
       setStartupDoctorReady(true);
       return;
     }
 
     setStartupDoctorReady(false);
     void Promise.all([
-      window.lnwjud.runDoctor(),
-      window.lnwjud.getToolCatalog({ locale }),
+      startupDoctorRequest('runDoctor', () => window.lnwjud.runDoctor()),
+      startupDoctorRequest('getToolCatalog', () => window.lnwjud.getToolCatalog({ locale })),
     ]).then(async ([initialReport, initialCatalog]) => {
       // A cold host can time out one localhost identity probe while MCP is
       // starting. Recheck the real core requirements before holding onboarding.
       const result = startupDoctorCorePassed(initialReport)
         ? { doctor: initialReport, catalog: initialCatalog }
-        : await window.lnwjud.recheckToolCatalog({ locale, requirementIds: STARTUP_CORE_CHECK_IDS });
+        : await startupDoctorRequest('recheckToolCatalog', () => window.lnwjud.recheckToolCatalog({ locale, requirementIds: STARTUP_CORE_CHECK_IDS }));
       setDoctor(result.doctor);
       setToolCatalog(result.catalog);
       if (startupDoctorCorePassed(result.doctor)) {
@@ -545,7 +548,8 @@ export function App(): ReactElement {
       setScreen('doctor');
     }).catch((cause: unknown) => {
       setStartupDoctorReady(false);
-      reportError(errorMessage(cause, createTranslator(locale)('error.doctorRun')));
+      reportError(errorMessage(cause, createTranslator(locale)('error.doctorRun')), 'general',
+        cause instanceof StartupDoctorRequestError ? `startup:${cause.operation}` : undefined);
       setFirstRunTunnelTipOpen(false);
       setGuidedTunnelSetupOpen(false);
       setScreen('doctor');

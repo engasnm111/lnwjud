@@ -249,6 +249,12 @@ describe('MVP release verification gate', () => {
 
     expect(ci).toContain('actions/upload-artifact@v7');
     expect(ci).toContain('native-production-release:');
+    const productionJob = ci.slice(ci.indexOf('  native-production-release:'), ci.indexOf('  windows-release-tests:'));
+    // Routine dev pushes must not pay the five-target installer cost, but
+    // PR/main/explicit dispatch still exercise full native production acceptance.
+    expect(productionJob).toContain("if: ${{ !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}");
+    expect(productionJob).toContain("cache-workspace-crates: 'false'");
+    expect(productionJob).toContain("save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}");
     expect(ci).toContain('native-production-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
     expect(ci).toContain('native-production-preview-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
     for (const target of [
@@ -258,6 +264,8 @@ describe('MVP release verification gate', () => {
       'arch: x64',
       'arch: arm64',
     ]) expect(ci).toContain(target);
+    const candidateTriggers = nativeCandidate.slice(nativeCandidate.indexOf('\non:'), nativeCandidate.indexOf('\npermissions:'));
+    expect(candidateTriggers.trim()).toBe('on:\n  workflow_dispatch:');
     expect(nativeCandidate).toContain('name: native-rust-candidate-packages-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
     expect(nativeCandidate).toContain('scripts/verify-native-desktop-candidate.mjs');
     for (const target of ['platform: darwin', 'arch: arm64', 'arch: x64', 'platform: linux']) expect(nativeCandidate).toContain(target);

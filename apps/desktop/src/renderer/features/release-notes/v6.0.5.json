@@ -1,0 +1,25 @@
+{
+  "version": "6.0.5",
+  "entries": {
+    "gitStatus": {
+      "th": {
+        "title": "สถานะ Git ถูกต้องตามกฎ ignore",
+        "description": "ไม่แสดง Windows Junction ที่ถูก ignore เป็นไฟล์ untracked และไม่นับไฟล์ untracked รวมกับ staged ในข้อมูลโปรเจกต์ MCP"
+      },
+      "en": {
+        "title": "Git status respects ignored directory junctions",
+        "description": "Windows directory junctions excluded by Git ignore rules no longer appear as untracked changes, and the MCP project snapshot counts only staged changes as staged."
+      }
+    },
+    "startupDiagnostics": {
+      "th": {
+        "title": "วิเคราะห์ปัญหาเริ่มต้นได้ตรงจุดขึ้น",
+        "description": "Startup Doctor ระบุขั้นตอนที่ล้มเหลว ตรวจ ID ของข้อกำหนดหลักโดยไม่ยอมให้ข้อมูลซ้ำกลบข้อที่ขาด และบันทึกรหัสข้อผิดพลาดกับหน้าจอปัจจุบันแบบจำกัดขนาดโดยไม่เก็บข้อความดิบที่อาจมีข้อมูลลับ"
+      },
+      "en": {
+        "title": "More precise startup and error diagnostics",
+        "description": "Startup Doctor identifies the failing request and rejects duplicate core check IDs. The bounded error journal records diagnostic codes and the current screen without retaining raw error text that may contain sensitive information."
+      }
+    }
+  }
+}

@@ -20,7 +20,7 @@ node scripts/collect-native-release-assets.mjs --stage-target \
 
 The staging command reads the release build identity from the executable and binds the canonical packages and both receipts to the clean checkout, target, workflow run and attempt. The production upload must use that staging directory. The tag workflow verifies the published release and the native update feed after upload, including the downloaded-asset URLs, sizes and SHA-256 values reported by GitHub. A partial CI re-run regenerates artifacts only for the jobs it re-runs, so the collector accepts a target receipt from any earlier attempt of the exact same successful run and records each target's attempt in `RELEASE_MANIFEST.json`; a receipt from a different run, a different commit, or an attempt newer than the run's current attempt still fails.
 
-The Native Rust Candidate workflow checks Windows x64, macOS x64 and arm64, and Linux x64 and arm64. It builds the Rust binaries, runs the native contract and 5.x migration tests, and records the original React first launch for the checked-out commit. The evidence artifact records candidate startup and hashes. The publication workflow uses its own exact-commit package and provenance gates. [Native candidate workflow](../../.github/workflows/native-rust-candidate.yml)
+The manually dispatched Native Rust Candidate workflow checks Windows x64, macOS x64 and arm64, and Linux x64 and arm64. It builds the Rust binaries, runs the native contract and 5.x migration tests, and records the original React first launch for the checked-out commit. The evidence artifact records candidate startup and hashes. The publication workflow uses its own exact-commit package and provenance gates. [Native candidate workflow](../../.github/workflows/native-rust-candidate.yml)
 
 The candidate workflow also runs the three isolated native MCP suites and requires their digest-bound union to cover every default catalog tool. `mcp-coverage.json` records exactly which behavioral fixture covered each name, matching the source commit, target, version and runtime SHA-256. This baseline does not certify all input combinations, legacy feature equivalence, live scheduled tasks, or full renderer parity. Unix candidates exercise extracted DEB packages and macOS ZIP/DMG bundle layout, launch, launcher and ad-hoc signature; all fixture package filenames have a `-candidate` suffix and the reports explicitly retain `releaseParity: false`. AppImage candidate layout and launch checks are also present; system installation/upgrade, production signing and production publication require separate acceptance evidence.
 
@@ -335,7 +335,19 @@ the Action is fixed while the replacement run is queued or in progress.
 
 ## 2. Push `dev` and validate the PR
 
-Push `dev` and verify the CI run for its exact SHA. After it succeeds, open or update the `dev` to `main` pull request. The required
+Push `dev` and verify the CI run for its exact SHA. Routine `dev` pushes run
+the native platform contracts and desktop test shards, but do not rebuild all
+five production installers. The full target-native preview build and installed
+acceptance run on the pull request (or an explicit non-candidate workflow
+dispatch for diagnostics). The separate QA-only Native Rust Candidate workflow
+is manual-only to avoid duplicating this five-target matrix; a protected `main` push repeats the full suite and
+produces exact-SHA publication bundles. Dependency-only Rust caches may be
+restored for these full builds; only successful protected `main` push jobs
+save them. Application crates, release evidence, and final packages are not
+reused as cached publication artifacts.
+
+After the development CI succeeds, open or update the `dev` to `main` pull
+request and require every full native preview and release check to pass. The required
 Windows check keeps the stable name `Authoritative Release Verification
 (Windows)` for branch-protection compatibility. On a pull request, one Windows
 job runs `test:release` while another invokes:

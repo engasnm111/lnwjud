@@ -4,6 +4,7 @@ import patchRelease from './v6.0.1.json' with { type: 'json' };
 import patch602Release from './v6.0.2.json' with { type: 'json' };
 import patch603Release from './v6.0.3.json' with { type: 'json' };
 import patch604Release from './v6.0.4.json' with { type: 'json' };
+import patch605Release from './v6.0.5.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
   readonly id: string;
@@ -102,6 +103,12 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 ];
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch605Release.version, categories: [
+    { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
+      { id: 'git-status-junctions', titleKey: 'whatsNew.605.gitStatus.title', descriptionKey: 'whatsNew.605.gitStatus.description', badge: 'fixed' },
+      { id: 'startup-error-diagnostics', titleKey: 'whatsNew.605.startupDiagnostics.title', descriptionKey: 'whatsNew.605.startupDiagnostics.description', badge: 'improved' },
+    ] },
+  ] },
   { version: patch604Release.version, categories: patch604Categories },
   { version: patch603Release.version, categories: patch603Categories },
   { version: patch602Release.version, categories: patch602Categories },

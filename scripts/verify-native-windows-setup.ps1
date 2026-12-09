@@ -55,56 +55,87 @@ function Run-Installer([string] $Executable) {
 
 function Verify-LegacyUpdaterLaunch([string] $Setup, [string] $Desktop) {
     $ready = Join-Path $evidence 'legacy-updater-ready'
-    # Simulate electron-updater spawning Setup while the 5.x process finishes closing (~1.5s):
-    # Setup must wait cleanly in its silent idle-wait loop rather than failing exit 5.
+    # Hold a real installation-owned MCP runtime until the fixture Setup
+    # has observed the busy installation and entered its silent idle-wait loop.
+    # A fixed child-exit delay can expire before Setup unpacks its payload.
     $raceRuntime = Join-Path $install 'lnwjud-mcp-stdio.exe'
     $raceProfile = Join-Path $evidence 'legacy-race-profile'
     $raceToken = Join-Path $evidence 'legacy-race.token'
-    $raceReady = Join-Path $evidence 'legacy-race-ready'
-    $raceScriptPath = Join-Path $evidence 'legacy-race-holder.cjs'
+    $raceLog = Join-Path $evidence 'legacy-race.stderr'
+    $raceArm = Join-Path $install 'fixture-idle-wait-arm'
+    $raceObserved = Join-Path $install 'fixture-idle-wait-ready'
     New-Item -ItemType Directory -Path $raceProfile -Force | Out-Null
     Copy-Item -LiteralPath $runtime -Destination $raceRuntime -Force
     Set-Content -LiteralPath $raceToken -Value ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')) -Encoding ascii
-    @'
-const { spawn } = require('node:child_process');
-const { writeFileSync, unlinkSync } = require('node:fs');
-const [runtimeExe, profile, projectDir, tokenFile, readyFile] = process.argv.slice(2);
-const child = spawn(runtimeExe, ['--listen', '127.0.0.1:0', '--data-path', profile, '--workspace', projectDir, '--http-token-file', tokenFile], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
-let announced = false;
-child.stderr.on('data', (chunk) => {
-  if (!announced && String(chunk).includes('lnwjud MCP listening at http://127.0.0.1:')) {
-    announced = true;
-    writeFileSync(readyFile, 'holding');
-    setTimeout(() => { try { child.kill(); } catch {} }, 1500);
-  }
-});
-child.on('exit', () => {
-  try { unlinkSync(runtimeExe); } catch {}
-  process.exit(0);
-});
-setTimeout(() => { try { child.kill(); } catch {} }, 15000);
-'@ | Set-Content -LiteralPath $raceScriptPath -Encoding utf8
-    $raceArgs = @($raceScriptPath, $raceRuntime, $raceProfile, $project, $raceToken, $raceReady) | ForEach-Object { '"' + $_ + '"' }
-    $raceHolder = Start-Process -FilePath 'node.exe' -WindowStyle Hidden -ArgumentList $raceArgs -PassThru
-    try {
-        $holderDeadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
-        while (-not (Test-Path -LiteralPath $raceReady -PathType Leaf)) {
-            if ($raceHolder.HasExited -or [DateTimeOffset]::UtcNow -gt $holderDeadline) {
-                throw 'Could not start the legacy-updater exit race holder process.'
-            }
-            Start-Sleep -Milliseconds 50
-        }
-    # Do not use -Wait: PowerShell waits for the whole process tree, including
-    # the Desktop that the fixture relaunch intentionally leaves running.
-    $setupRun = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '--updated /S --force-run' -PassThru
+    $raceArgs = @(
+        '--listen', '127.0.0.1:0',
+        '--data-path', ('"' + $raceProfile + '"'),
+        '--workspace', ('"' + $project + '"'),
+        '--http-token-file', ('"' + $raceToken + '"')
+    )
+    $raceHolder = $null
+    $setupRun = $null
     $setupCode = $null
     try {
-        if (-not $setupRun.WaitForExit(120000)) {
-            throw 'Legacy updater Setup did not finish within its deadline.'
-        }
+        # Use the same direct, file-backed process observation as the running
+        # installation guard. Do not depend on Node's stderr chunk boundaries.
+        $raceHolder = Start-Process -FilePath $raceRuntime -ArgumentList $raceArgs -WindowStyle Hidden -RedirectStandardError $raceLog -PassThru
+        $holderDeadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+        $holderReady = $false
+        do {
+            $raceHolder.Refresh()
+            if ($raceHolder.HasExited) {
+                throw "Legacy-updater race holder exited $($raceHolder.ExitCode)."
+            }
+            $holderReady = (Get-Content -LiteralPath $raceLog -ErrorAction SilentlyContinue -Raw) -match 'lnwjud MCP listening at http://127\.0\.0\.1:\d+/mcp'
+            if ($holderReady) { break }
+            Start-Sleep -Milliseconds 50
+        } until ([DateTimeOffset]::UtcNow -ge $holderDeadline)
+        Require $holderReady 'The legacy-updater race holder did not reach listener readiness.'
+
+        Set-Content -LiteralPath $raceArm -Value 'observe' -Encoding ascii
+        # Keep the exact legacy updater argument shape. The fixture-only file
+        # arms observation; production Setup does not contain this hook.
+        $setupRun = Start-Process -FilePath $Setup -WindowStyle Hidden -ArgumentList '--updated /S --force-run' -PassThru
+        $waitDeadline = [DateTimeOffset]::UtcNow.AddSeconds(60)
+        do {
+            $raceHolder.Refresh()
+            Require (-not $raceHolder.HasExited) 'The race holder exited before Setup observed the running installation.'
+            $setupRun.Refresh()
+            Require (-not $setupRun.HasExited) 'Legacy updater Setup exited before observing the busy installation.'
+            if (Test-Path -LiteralPath $raceObserved -PathType Leaf) { break }
+            Start-Sleep -Milliseconds 50
+        } until ([DateTimeOffset]::UtcNow -ge $waitDeadline)
+        Require (Test-Path -LiteralPath $raceObserved -PathType Leaf) 'Legacy updater Setup did not enter its idle-wait loop.'
+
+        # Release exactly this fixture-owned process only after the idle probe.
+        $raceHolder.Kill()
+        Require ($raceHolder.WaitForExit(5000)) 'The legacy-updater race holder did not terminate.'
+        Require ($setupRun.WaitForExit(120000)) 'Legacy updater Setup did not finish within its deadline.'
         $setupCode = $setupRun.ExitCode
+    } catch {
+        $holderDiagnostic = if (Test-Path -LiteralPath $raceLog -PathType Leaf) {
+            ([string](Get-Content -LiteralPath $raceLog -Raw -ErrorAction SilentlyContinue)).Trim()
+        } else { 'the runtime left no stderr log' }
+        throw "$($_.Exception.Message) Holder diagnostic: $holderDiagnostic"
     } finally {
-        $setupRun.Dispose()
+        if ($raceHolder) {
+            $raceHolder.Refresh()
+            if (-not $raceHolder.HasExited) {
+                $raceHolder.Kill()
+                $null = $raceHolder.WaitForExit(5000)
+            }
+            $raceHolder.Dispose()
+        }
+        if ($setupRun) {
+            $setupRun.Refresh()
+            if (-not $setupRun.HasExited) {
+                $setupRun.Kill()
+                $null = $setupRun.WaitForExit(5000)
+            }
+            $setupRun.Dispose()
+        }
+        Remove-Item -LiteralPath $raceRuntime, $raceToken, $raceArm, $raceObserved -ErrorAction SilentlyContinue
     }
     $desktopRun = $null
     try {
@@ -134,14 +165,6 @@ setTimeout(() => { try { child.kill(); } catch {} }, 15000);
                 if ($fixtureProcess.CloseMainWindow() -and $fixtureProcess.WaitForExit(10000)) { return }
                 if (-not $fixtureProcess.HasExited) { $fixtureProcess.Kill(); $fixtureProcess.WaitForExit() }
             }
-    }
-    } finally {
-        if (-not $raceHolder.HasExited) {
-            $raceHolder.Kill()
-            $null = $raceHolder.WaitForExit(5000)
-        }
-        $raceHolder.Dispose()
-        Remove-Item -LiteralPath $raceRuntime, $raceToken, $raceReady, $raceScriptPath -ErrorAction SilentlyContinue
     }
 }
 

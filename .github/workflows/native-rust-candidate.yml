@@ -1,42 +1,9 @@
 name: Native Rust Candidate
 
+# The protected CI workflow already exercises the full production matrix.
+# Keep these distinct QA-only packages available on demand, without a second
+# five-target compilation on every push and pull request.
 on:
-  push:
-    branches: [dev]
-    paths:
-      - '.github/workflows/native-rust-candidate.yml'
-      - 'native/**'
-      - 'apps/desktop/**'
-      - 'packages/ipc-contracts/**'
-      - 'packages/shared/**'
-      - 'scripts/verify-native-*'
-      - 'scripts/build-native-unix-package.sh'
-      - 'scripts/prepare-native-appimage-tools.sh'
-      - 'scripts/build-native-windows-setup.ps1'
-      - 'scripts/package-windows.ps1'
-      - 'scripts/build-windows-containment-helper.ps1'
-      - 'docs/architecture/TOOL_CONTRACT.md'
-      - 'config/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/native-rust-candidate.yml'
-      - 'native/**'
-      - 'apps/desktop/**'
-      - 'packages/ipc-contracts/**'
-      - 'packages/shared/**'
-      - 'scripts/verify-native-*'
-      - 'scripts/build-native-unix-package.sh'
-      - 'scripts/prepare-native-appimage-tools.sh'
-      - 'scripts/build-native-windows-setup.ps1'
-      - 'scripts/package-windows.ps1'
-      - 'scripts/build-windows-containment-helper.ps1'
-      - 'docs/architecture/TOOL_CONTRACT.md'
-      - 'config/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
   workflow_dispatch:
 
 permissions:
