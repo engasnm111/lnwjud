@@ -4,7 +4,13 @@ import { describe, expect, it } from 'vitest';
 describe('desktop performance contract', () => {
   it('keeps the main renderer refresh single-flight with event-driven wakeups and a slow reconciliation fallback', () => {
     const source = readFileSync(new URL('../src/renderer/App.tsx', import.meta.url), 'utf8');
-    expect(source).toContain('if (refreshBusyRef.current || updateInstallTransitionRef.current) return;');
+    // Serialized by the queue rather than by a busy flag: a request that
+    // arrives mid-pass is coalesced into a trailing pass instead of dropped.
+    expect(source).toContain('await refreshQueue.current.run(reconcileDashboard);');
+    expect(source).toContain('const refreshQueue = useRef(new RefreshQueue());');
+    // The install handoff still short-circuits polling entirely.
+    expect(source).toContain('if (updateInstallTransitionRef.current) return;');
+    expect(source).not.toContain('refreshBusyRef');
     expect(source).toContain("const reconcileInterval = window.setInterval(() => {");
     expect(source).toContain("if (document.visibilityState === 'visible') void refresh();");
     expect(source).toContain('}, 30_000);');

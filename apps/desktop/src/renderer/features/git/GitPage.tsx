@@ -7,6 +7,7 @@ import { SplitDiffViewer } from './SplitDiffViewer.js';
 import { SearchableSelect } from '../../components/ui/SearchableSelect.js';
 import { filterGitFiles, type GitFileStatusFilter } from './git-file-browser.js';
 import { buildGitFileTree } from './git-file-tree.js';
+import { createDiffRequestGuard } from './diff-request-guard.js';
 import { GitFileTree } from './GitFileTree.js';
 
 interface GitPageProps {
@@ -34,6 +35,9 @@ export function GitPage({
 
   const [selectedFile, setSelectedFile] = useState<GitStatusEntrySummary | null>(null);
   const [selectedStaged, setSelectedStaged] = useState(false);
+  // Latest request wins: a slow diff from the previous file must not repaint
+  // the panel after the operator has already opened a different one.
+  const [diffGuard] = useState(createDiffRequestGuard);
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const [statusFilter, setStatusFilter] = useState<GitFileStatusFilter>('all');
@@ -45,7 +49,7 @@ export function GitPage({
     else next.add(path);
     return next;
   });
-  useEffect(() => { setSelectedFile(null); setDiffData(null); setQuery(''); setStatusFilter('all'); setVisibleCount(250); setCollapsedFolders(new Set()); }, [selectedWorkspace?.id]);
+  useEffect(() => { diffGuard.invalidate(); setSelectedFile(null); setDiffData(null); setQuery(''); setStatusFilter('all'); setVisibleCount(250); setCollapsedFolders(new Set()); }, [selectedWorkspace?.id, diffGuard]);
   const filteredEntries = useMemo(
     () => filterGitFiles(gitSummary.entries ?? [], deferredQuery, statusFilter),
     [gitSummary.entries, deferredQuery, statusFilter],
@@ -91,6 +95,7 @@ export function GitPage({
     staged = entry.indexStatus !== ' ' && entry.worktreeStatus === ' ',
   ): Promise<void> => {
     if (!selectedWorkspace) return;
+    const requestToken = diffGuard.begin();
     setSelectedFile(entry);
     setSelectedStaged(staged);
     setDiffData({ patch: '', loading: true });
@@ -100,6 +105,7 @@ export function GitPage({
         path: entry.path,
         staged,
       });
+      if (!diffGuard.isCurrent(requestToken)) return;
       setDiffData({
         patch: res.patch,
         ...(res.preview === undefined ? {} : { preview: res.preview }),
@@ -113,6 +119,7 @@ export function GitPage({
         loading: false,
       });
     } catch (err: unknown) {
+      if (!diffGuard.isCurrent(requestToken)) return;
       setDiffData({
         patch: '',
         loading: false,

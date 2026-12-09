@@ -173,10 +173,15 @@ describe('titlebar update notification', () => {
     expect(app).toContain('window.lnwjud.installUpdate()');
     expect(app).toContain("t('shell.confirmInstallUpdate'");
     expect(app).toContain("openExternalSetupPage('lnwjud_releases')");
-    expect(app).toContain("t('shell.openReleasesFallback')");
+    // The fallback label lives with the banner that renders it; App.tsx only
+    // supplies the action and reports a failed browser open.
+    const banner = await readFile(path.join(root, 'src', 'renderer', 'features', 'shell', 'ErrorBanner.tsx'), 'utf8');
+    expect(banner).toContain("t('shell.openReleasesFallback')");
+    expect(app).toContain('onOpenReleases={openReleasesPage}');
+    expect(app).toContain("void openExternalSetupPage('lnwjud_releases').catch(");
     expect(app).toContain("updateStatus?.phase === 'installing'");
     expect(app).toContain('updateInstallTransitionRef.current');
-    expect(app).toContain('refreshBusyRef.current || updateInstallTransitionRef.current');
+    expect(app).toContain('await refreshQueue.current.run(reconcileDashboard);');
     expect(main).toContain('new UpdateInstallConsentController');
     expect(main).toContain('messages.updaterInstallConfirmMessage(version)');
     expect(main).toContain('currentDownloadedUpdateOffer: DownloadedUpdateOffer | null = null');

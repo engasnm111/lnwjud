@@ -113,3 +113,17 @@ export function writeGuidedTunnelSetupState(
 ): void {
   storage.setItem(GUIDED_TUNNEL_SETUP_STORAGE_KEY, state);
 }
+
+/**
+ * Drop the guided-tunnel progress marker. The host profile wipe of a factory
+ * reset cannot reach this webview's localStorage, and a remembered
+ * `'dismissed'`/`'completed'` would hide the first-run tip on the fresh
+ * install. Unavailable storage never fails the reset: onboarding just re-runs.
+ */
+export function clearGuidedTunnelSetupState(storage: Pick<Storage, 'removeItem'>): void {
+  try {
+    storage.removeItem(GUIDED_TUNNEL_SETUP_STORAGE_KEY);
+  } catch {
+    /* A stale marker only re-opens onboarding. */
+  }
+}

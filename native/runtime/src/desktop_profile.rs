@@ -33,6 +33,10 @@ const POINTER: &str = "active-profile.json";
 const POINTER_LIMIT: u64 = 32 * 1024;
 pub(crate) const PROFILE_HOST_LOCK: &str = "profile-host.lock";
 
+/// Marker left by a factory-reset request so the next start wipes the profile
+/// instead of restoring the previous session.
+pub(crate) const FACTORY_RESET_MARKER: &str = ".factory-reset-pending";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActiveProfile {
@@ -87,6 +91,11 @@ pub fn default_root() -> Result<PathBuf> {
 }
 
 pub fn start_minimized(data_path: &Path) -> bool {
+    // A pending factory reset erases this profile on start, so the preference
+    // stored in it cannot describe the profile that will actually run.
+    if data_path.join(FACTORY_RESET_MARKER).exists() {
+        return false;
+    }
     let database = data_path.join(DATABASE_NAME);
     if !fs::symlink_metadata(&database)
         .as_ref()
@@ -106,7 +115,8 @@ pub fn start_minimized(data_path: &Path) -> bool {
         .ok()
         .flatten()
         .as_deref()
-        == Some("true")
+        .and_then(crate::store::parse_flag)
+        .unwrap_or(false)
 }
 
 pub fn stdio_data_path(
@@ -245,15 +255,70 @@ fn initialize_profile(
         }
     };
     validate_active(&root, &active)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(&root)?;
-    serde_json::to_writer(temporary.as_file_mut(), &active)
+    write_pointer(&root, &active, false)?;
+    Ok(active)
+}
+
+fn write_pointer(root: &Path, active: &ActiveProfile, replace: bool) -> Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(temporary.as_file_mut(), active)
         .map_err(|_| RuntimeError::Unavailable)?;
     temporary.as_file_mut().write_all(b"\n")?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist_noclobber(root.join(POINTER))
-        .map_err(|error| error.error)?;
-    Ok(active)
+    if replace {
+        temporary
+            .persist(root.join(POINTER))
+            .map_err(|error| error.error)?;
+    } else {
+        temporary
+            .persist_noclobber(root.join(POINTER))
+            .map_err(|error| error.error)?;
+    }
+    Ok(())
+}
+
+fn remove_regular_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_regular(&metadata) => fs::remove_file(path)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Drop the legacy-migration provenance of a factory-reset profile.
+///
+/// A migrated 5.x profile remembers where it came from: the pointer carries
+/// `source`/`upgradeReceipt`, and `<generation>/prepared.json` holds the receipt
+/// itself. `remote_mcp::initialize_legacy()` resolves that receipt directly and
+/// `backup::list()` follows it too, so wiping `<generation>/data` alone brought
+/// the 5.x Remote MCP transport, the ngrok authtoken and the legacy backup list
+/// straight back on the next start.
+///
+/// The pointer has to lose both fields in the same step as the receipt:
+/// `validate_active` requires a named receipt to exist, so deleting the file
+/// alone would leave the pointer permanently unverifiable.
+pub(crate) fn clear_migration_source(data: &Path) -> Result<()> {
+    // Unmanaged data directories have nothing to clear, and reading the
+    // pointer also proves this generation is the one it selects.
+    let Some(root) = managed_root_of(data)? else {
+        return Ok(());
+    };
+    let active = read_active(&root)?.ok_or_else(invalid_pointer)?;
+    if active.source.is_some() || active.upgrade_receipt.is_some() {
+        let cleared = ActiveProfile {
+            data_path: active.data_path.clone(),
+            source: None,
+            upgrade_receipt: None,
+        };
+        validate_active(&root, &cleared)?;
+        write_pointer(&root, &cleared, true)?;
+    }
+    // Removed even when an earlier attempt already cleared the pointer and then
+    // failed here: `prepared_source` reads this file, not the pointer.
+    let generation = active.data_path.parent().ok_or_else(invalid_pointer)?;
+    remove_regular_file(&generation.join("prepared.json"))
 }
 
 fn lock_profile_preparation(root: &Path) -> Result<File> {
@@ -338,6 +403,64 @@ fn choose_source_from(
 }
 
 pub(crate) fn read_active(root: &Path) -> Result<Option<ActiveProfile>> {
+    let Some(active) = read_pointer_record(root)? else {
+        return Ok(None);
+    };
+    validate_active(root, &active)?;
+    Ok(Some(active))
+}
+
+/// Read a Portable pointer and repair the one thing that legitimately moves:
+/// the drive letter and folder path of the extracted Portable root.
+///
+/// A USB stick mounted as `E:` on one launch and `F:` on the next leaves the
+/// recorded absolute `dataPath` pointing at a drive that no longer exists, so
+/// every Portable start failed with an unverifiable pointer even though the
+/// generation itself was still there under `profiles/`.
+#[cfg(any(windows, test))]
+pub(crate) fn read_portable_active(profiles: &Path) -> Result<Option<ActiveProfile>> {
+    let Some(active) = read_pointer_record(profiles)? else {
+        return Ok(None);
+    };
+    if validate_active(profiles, &active).is_ok() {
+        return Ok(Some(active));
+    }
+    let rebased = rebase_portable_active(profiles, &active)?;
+    validate_active(profiles, &rebased)?;
+    write_pointer(profiles, &rebased, true)?;
+    Ok(Some(rebased))
+}
+
+/// Re-root a Portable generation under the current `profiles` directory.
+///
+/// Only the two trailing components are trusted (`profile-<id>/data`); every
+/// earlier component is replaced, so an arbitrary or tampered absolute path
+/// cannot be adopted by naming a generation that happens to exist.
+#[cfg(any(windows, test))]
+fn rebase_portable_active(profiles: &Path, active: &ActiveProfile) -> Result<ActiveProfile> {
+    let generation = active
+        .data_path
+        .parent()
+        .filter(|_| active.data_path.file_name() == Some(std::ffi::OsStr::new("data")))
+        .and_then(Path::file_name)
+        .filter(|name| is_generation_name(name))
+        .ok_or_else(invalid_pointer)?;
+    let data_path = profiles.join(generation).join("data");
+    if dunce::canonicalize(&data_path).ok().as_deref() != Some(data_path.as_path()) {
+        return Err(invalid_pointer());
+    }
+    let upgrade_receipt = active
+        .upgrade_receipt
+        .as_ref()
+        .map(|_| profiles.join(generation).join("prepared.json"));
+    Ok(ActiveProfile {
+        data_path,
+        source: active.source.clone(),
+        upgrade_receipt,
+    })
+}
+
+fn read_pointer_record(root: &Path) -> Result<Option<ActiveProfile>> {
     let pointer = root.join(POINTER);
     let metadata = match fs::symlink_metadata(&pointer) {
         Ok(metadata) => metadata,
@@ -355,8 +478,12 @@ pub(crate) fn read_active(root: &Path) -> Result<Option<ActiveProfile>> {
         return Err(invalid_pointer());
     }
     let active = serde_json::from_slice(&contents).map_err(|_| invalid_pointer())?;
-    validate_active(root, &active)?;
     Ok(Some(active))
+}
+
+fn is_generation_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with("profile-") && name.len() > 8)
 }
 
 fn validate_active(root: &Path, active: &ActiveProfile) -> Result<()> {
@@ -366,7 +493,7 @@ fn validate_active(root: &Path, active: &ActiveProfile) -> Result<()> {
         .map_err(|_| invalid_pointer())?;
     let mut names = relative.components();
     let valid_generation = matches!(names.next(), Some(Component::Normal(name))
-        if name.to_str().is_some_and(|name| name.starts_with("profile-") && name.len() > 8));
+        if is_generation_name(name));
     if !valid_generation
         || names.next() != Some(Component::Normal(std::ffi::OsStr::new("data")))
         || names.next().is_some()
@@ -386,6 +513,39 @@ fn validate_active(root: &Path, active: &ActiveProfile) -> Result<()> {
         _ => return Err(invalid_pointer()),
     }
     Ok(())
+}
+
+/// The root-managed profile root that `data` is the verified active generation
+/// of, if any.
+///
+/// A root launch (`--data-root`, the default root, Portable) keeps one instance
+/// lock for the whole root, so an update or import that moves the active
+/// generation still activates the window that is already open. A launch that
+/// names the same generation through `--data-path` — the path the Desktop
+/// exposes as `profilePath` and in `stdioCommand` — has to lock that same root,
+/// or it opens a second primary on the same database.
+pub fn managed_root_of(data: &Path) -> Result<Option<PathBuf>> {
+    let Some(generation) = data.parent() else {
+        return Ok(None);
+    };
+    let managed = generation
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("profile-"))
+        .is_some_and(|suffix| !suffix.is_empty());
+    if !managed || data.file_name() != Some(std::ffi::OsStr::new("data")) {
+        return Ok(None);
+    }
+    let Some(root) = generation.parent() else {
+        return Ok(None);
+    };
+    let Ok(Some(active)) = read_active(root) else {
+        return Ok(None);
+    };
+    let verified = dunce::canonicalize(data)
+        .ok()
+        .is_some_and(|data| data == active.data_path);
+    Ok(verified.then(|| root.to_path_buf()))
 }
 
 fn invalid_pointer() -> RuntimeError {
@@ -462,6 +622,32 @@ mod tests {
             let connection = store.connection()?;
             crate::store::write_setting(&connection, "start_minimized", "true")?;
         }
+        assert!(start_minimized(&empty));
+
+        // Every spelling `settings::read()` accepts has to count here too: the
+        // preference and this check must never disagree about being enabled.
+        for flag in ["1", "yes", "on", "TRUE", " True "] {
+            {
+                let connection = store.connection()?;
+                crate::store::write_setting(&connection, "start_minimized", flag)?;
+            }
+            assert!(start_minimized(&empty), "start_minimized ignored {flag:?}");
+        }
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "start_minimized", "no")?;
+        }
+        assert!(!start_minimized(&empty));
+
+        // The profile that would run is not the one holding the preference: a
+        // pending reset wipes it, so the next start must show the window.
+        {
+            let connection = store.connection()?;
+            crate::store::write_setting(&connection, "start_minimized", "true")?;
+        }
+        fs::write(empty.join(FACTORY_RESET_MARKER), b"{\"version\":1}\n")?;
+        assert!(!start_minimized(&empty));
+        fs::remove_file(empty.join(FACTORY_RESET_MARKER))?;
         assert!(start_minimized(&empty));
 
         let prep_root = sandbox.path().join("prep");

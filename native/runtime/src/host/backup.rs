@@ -311,7 +311,11 @@ fn read_backup(
                 summary.host_compatibility,
                 Some(HostCompatibility::SameHost)
             )
-            && summary.data_schema_version == u32::try_from(SCHEMA_VERSION).ok(),
+            // `backup_restore::open_database` accepts a v2 snapshot and migrates
+            // it forward, so discovery must not advertise it as unrestorable.
+            && summary
+                .data_schema_version
+                .is_some_and(|version| i64::from(version) == 2 || i64::from(version) == SCHEMA_VERSION),
     );
     Some((created, summary))
 }
@@ -463,6 +467,32 @@ mod tests {
             fs::read(legacy_backups.join(format!("{old_id}.json")))?,
             previous_manifest,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_schema_v2_snapshot_is_discovered_as_restorable() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let native = fixture.path().join("native");
+        let active = desktop_profile::initialize_isolated(&native, None, None)?;
+        let store = Store::open(&active.data_path)?;
+        let manual = create(&store)?;
+
+        // `backup_restore` migrates a v2 database forward on open, so a snapshot
+        // written before the current schema must still be offered for restore.
+        let manifest_path = active
+            .data_path
+            .join(BACKUP_DIRECTORY)
+            .join(format!("{}.json", manual.id));
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)
+            .map_err(|_| RuntimeError::Unavailable)?;
+        manifest["dataSchemaVersion"] = 2.into();
+        fs::write(&manifest_path, manifest.to_string())?;
+
+        let listed = json!(list(&store)?);
+        assert_eq!(listed[0]["dataSchemaVersion"], 2);
+        assert_eq!(listed[0]["restoreSupported"], true);
+        assert!(native_backup_path(&store, &manual.id).is_ok());
         Ok(())
     }
 

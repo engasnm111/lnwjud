@@ -244,7 +244,15 @@ pub async fn apply_staged_portable() -> Result<()> {
             folder,
         )?);
         let update = copy_for_extraction(&package, &directory.join(PACKAGE), folder)?;
-        let profile = AppUpdateProfile::prepare(&root.join("profiles"))?;
+        // The previous Desktop stops the runtime before it hands off, and that
+        // runtime holds `profile-host.lock` for its bounded drain. Waiting for
+        // the installation to go idle and letting `prepare` retry the lock keeps
+        // a normal clean shutdown from failing the whole portable update.
+        wait_for_installation_idle(&root).await?;
+        let profiles = root.join("profiles");
+        let profile = tokio::task::spawn_blocking(move || AppUpdateProfile::prepare(&profiles))
+            .await
+            .map_err(|_| RuntimeError::Unavailable)??;
         activated = true;
         extract(&update, &package)?;
         let candidate = active_image(&root, &package, &target_evidence)?;

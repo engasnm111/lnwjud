@@ -1,0 +1,65 @@
+{
+  "version": "6.0.4",
+  "entries": {
+    "stagedUpdateActivation": {
+      "th": {
+        "title": "อัปเดตในแอปอ่านข้อมูลจากโปรไฟล์ staging ได้ครบและล้าง marker ถูกต้อง",
+        "description": "หน้าต่างที่เปิดจากโปรไฟล์ staging เรียก Doctor, Tool Catalog และ Live Logs ได้แล้ว, ล้าง pending_app_update_profile ทันทีที่โปรโมตสำเร็จ, ตัด --staged-app-profile ที่ค้างออก และไม่ให้ renderer เริ่มงานก่อน handshake เปิดใช้งานเสร็จ"
+      },
+      "en": {
+        "title": "In-app updates can read the staged profile and clear it cleanly",
+        "description": "A window running against the staged profile can run Doctor, load the Tool Catalog and read Live Logs; the pending update profile is cleared as soon as promotion succeeds, a stale --staged-app-profile is dropped, and the renderer waits for the activation handshake before starting work."
+      }
+    },
+    "profileCopyAndDependencies": {
+      "th": {
+        "title": "คัดลอกโปรไฟล์และติดตั้ง dependency ได้ครบทั้ง Windows และ Unix",
+        "description": "copy_generation() คงสิทธิ์ไฟล์บน Unix และข้าม symlink หรือ lock ที่ค้างได้โดยไม่ทำให้ทั้งชุดล้มเหลว, คัดลอกโปรไฟล์เบราว์เซอร์ได้ครบ และตัวอ่าน PDF เลือก provider จาก platform string ที่ถูกต้อง"
+      },
+      "en": {
+        "title": "Profile copies and dependency installs complete on Windows and Unix",
+        "description": "copy_generation() preserves Unix file permissions and skips dangling symlinks and lock files instead of failing the whole copy, browser profiles copy in full, and the PDF text provider selects its implementation by the correct platform string."
+      }
+    },
+    "singleInstanceIpc": {
+      "th": {
+        "title": "เปิดซ้ำและปิดโปรแกรมไม่ชนกันระหว่าง instance กับ IPC broker",
+        "description": "การโอนสิทธิ์ profile ตอนปิดทำงานครบ, IPC broker หยุดแบบ graceful และรอ respawn, adapter มี timeout แทนการค้าง, การโอน owner เลือก process ถูกตัว และ lock directory จากรอบก่อนไม่ค้างอยู่"
+      },
+      "en": {
+        "title": "Relaunch and shutdown no longer race the single instance or IPC broker",
+        "description": "Handing over the profile during shutdown completes, the IPC broker stops gracefully and waits for its respawn, adapters time out instead of hanging, owner promotion picks the right process, and a stale lock directory no longer survives a previous run."
+      }
+    },
+    "tunnelAndRemoteMcp": {
+      "th": {
+        "title": "หยุด Tunnel และ Remote MCP ได้ทันที ไม่ค้างทั้งหน้าต่าง",
+        "description": "คำสั่งหยุด Tunnel ขัดจังหวะได้ทันที, drain_and_stop ถือว่า Stopped คือสำเร็จ, จำนวน retry ตรงตามที่ตั้งไว้, อ่านสถานะ ngrok จาก stdout ได้ถูกต้อง, ไม่รายงาน URL ของ task ที่จบไปแล้ว และ merge แล้วยังเก็บ cloudflaredVersions ไว้"
+      },
+      "en": {
+        "title": "Tunnel stop and Remote MCP no longer hang the window",
+        "description": "A stop request interrupts the tunnel immediately, drain_and_stop treats an already-stopped service as success, retries honor the configured limit, ngrok readiness is read from its stdout, finished tasks stop being reported as the active URL, and a settings merge keeps the existing cloudflaredVersions."
+      }
+    },
+    "windowsInstallerAndStartup": {
+      "th": {
+        "title": "ติดตั้ง ถอน และเปิดพร้อม Windows ทำงานถูกต้องตามลำดับ",
+        "description": "ลำดับการถอนของ NSIS และการ prune slot ถูกต้อง, เก็บหรือทิ้ง receipt ตามสถานะจริง, จัดการ /allusers คู่กับ /D= รวมถึง fast path ของ Portable และ rebase drive letter, Run key เป็นของ executable ที่เปิดจริง และ factory reset ไม่ทิ้ง marker ค้าง"
+      },
+      "en": {
+        "title": "Windows install, uninstall and autostart keep their order",
+        "description": "NSIS uninstall ordering and slot pruning are correct, attempt receipts are discarded or kept for the right case, /allusers is handled together with /D= plus the Portable fast path and drive-letter rebasing, the Run key belongs to the executable that actually launched, and factory reset no longer leaves a pending-restore marker behind."
+      }
+    },
+    "desktopExperience": {
+      "th": {
+        "title": "หน้าจอ Refresh และ Live Logs ตามทันทุกการเปลี่ยนแปลง",
+        "description": "คำขอ refresh ที่มาซ้อนกันถูกคิวและรันต่อให้ครบแทนการถูกทิ้ง, Live Logs เริ่ม epoch ใหม่และสั่งให้ renderer ล้างของเดิม, export log จำกัดที่ 1,000 บรรทัด, สถานะ MCP ไม่ค้างที่ Setup first และ titlebar ลากหน้าต่างได้ตาม platform"
+      },
+      "en": {
+        "title": "Refresh and logs keep up with every change",
+        "description": "Overlapping refresh requests queue into a trailing pass instead of being dropped, Live Logs start a new epoch and tell the renderer to clear what it already showed, log export is capped at 1,000 lines, MCP readiness no longer sticks at Setup first, and titlebar dragging follows the platform."
+      }
+    }
+  }
+}

@@ -6,6 +6,7 @@ mod legacy_windows;
 mod oauth;
 
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -17,8 +18,10 @@ use crate::unix_vault::Vault;
 use gateway::Gateway;
 use serde_json::{Value, json};
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, watch},
+    task::JoinHandle,
 };
 use zeroize::Zeroizing;
 
@@ -31,16 +34,52 @@ const TOKEN_FILE: &str = "ngrok-authtoken.secret";
 const TRANSPORT: &str = "remote_mcp_transport";
 const ORIGIN: &str = "remote_mcp_public_origin";
 const NGROK_ORIGIN: &str = "remote_mcp_ngrok_origin";
-const EXTERNAL_ORIGIN: &str = "remote_mcp_external_origin";
+pub(crate) const EXTERNAL_ORIGIN: &str = "remote_mcp_external_origin";
 const AUTOSTART: &str = "remote_mcp_autostart";
-const GATEWAY_PORT: &str = "remote_mcp_gateway_port";
-const DESIRED: &str = "remote_mcp_desired_running";
+pub(crate) const GATEWAY_PORT: &str = "remote_mcp_gateway_port";
+pub(crate) const DESIRED: &str = "remote_mcp_desired_running";
 const PUBLIC_GATEWAY_UNAVAILABLE: &str =
     "Public Remote MCP requires an active local MCP host and a verified OAuth gateway.";
+/// Upper bound for one attempt's provider I/O. The caller used to wrap the
+/// whole start in `timeout()`, which dropped the future and leaked whatever it
+/// had already created. The deadline now lives inside the attempt so the
+/// attempt can reclaim its own gateway and child before reporting failure.
+const READY_DEADLINE: Duration = Duration::from_secs(24);
 
-#[derive(Default)]
+fn cancelled_start() -> RuntimeError {
+    RuntimeError::Conflict("Remote MCP start was cancelled before it completed.".to_owned())
+}
+
+/// Runs `work` unless a newer start or a close has taken ownership away from
+/// this attempt.
+async fn unless_cancelled<T>(
+    cancelled: &mut watch::Receiver<u64>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        result = work => result,
+        // Err means the sender is gone, which is also a cancellation.
+        _ = cancelled.changed() => Err(cancelled_start()),
+    }
+}
+
 pub(crate) struct RemoteMcp {
     inner: Mutex<Inner>,
+    /// Wakes an attempt that is waiting on provider I/O without holding
+    /// [`RemoteMcp::inner`]. `close()` and a newer `start()` use it to take
+    /// ownership away from that attempt, which then reclaims the gateway and
+    /// ngrok child it still owns.
+    cancel: watch::Sender<u64>,
+}
+
+impl Default for RemoteMcp {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            cancel: watch::channel(0).0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -49,11 +88,16 @@ struct Inner {
     message: Option<String>,
     gateway: Option<Gateway>,
     ngrok: Option<Child>,
+    /// Drains the ngrok log stream that carries the assigned public origin.
+    ngrok_log: Option<JoinHandle<()>>,
     retry_after: Option<Instant>,
     retry_attempts: u32,
     public_route_check: Option<tokio::task::JoinHandle<Result<()>>>,
     next_public_route_check: Option<Instant>,
     public_route_failures: u8,
+    /// Incremented by every `start()`/`close()` so an attempt that finishes
+    /// late can tell it no longer owns the published provider state.
+    attempt: u64,
 }
 impl Inner {
     async fn close(&mut self) {
@@ -62,6 +106,37 @@ impl Inner {
         }
         self.next_public_route_check = None;
         self.public_route_failures = 0;
+        if let Some(log) = self.ngrok_log.take() {
+            log.abort();
+        }
+        if let Some(gateway) = self.gateway.take() {
+            gateway.close().await;
+        }
+        if let Some(mut child) = self.ngrok.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+    }
+}
+
+/// Resources one start attempt created but has not published yet.
+///
+/// The attempt owns them until it confirms it still owns the provider, so every
+/// failure, cancellation and readiness timeout can give them back instead of
+/// leaking a bound gateway port or an unreaped ngrok child.
+#[derive(Default)]
+struct Established {
+    gateway: Option<Gateway>,
+    ngrok: Option<Child>,
+    ngrok_log: Option<JoinHandle<()>>,
+    origin: String,
+}
+
+impl Established {
+    async fn reclaim(mut self) {
+        if let Some(log) = self.ngrok_log.take() {
+            log.abort();
+        }
         if let Some(gateway) = self.gateway.take() {
             gateway.close().await;
         }
@@ -386,90 +461,73 @@ impl RemoteMcp {
             )
         })?;
         let (transport, origin, _, gateway_port) = persisted(store)?;
-        let mut inner = self.inner.lock().await;
-        if inner.state == Some("installing") {
-            return Err(RuntimeError::Conflict(
-                "Wait for the Remote MCP provider installation to finish.".to_owned(),
-            ));
-        }
-        inner.close().await;
-        inner.state = Some("starting");
-        inner.message = Some("Starting Remote MCP…".to_owned());
-        let result: Result<()> = async {
-            if transport == "local" {
-                return desired(store, true);
-            }
-            let host =
-                host.ok_or_else(|| RuntimeError::Denied(PUBLIC_GATEWAY_UNAVAILABLE.to_owned()))?;
-            let port = if transport == "ngrok" {
-                0
-            } else {
-                gateway_port.unwrap_or(0)
-            };
-            if transport != "ngrok" && origin.is_none() {
-                return Err(RuntimeError::Input(
-                    "Configure an HTTPS public origin before starting Remote MCP.".to_owned(),
+        // Take ownership of the attempt and release `inner` before any provider
+        // I/O. Holding it across the start blocked `status()`, `stop()` and
+        // `close()` for up to 30s, so the panel froze and a stop could not
+        // interrupt a start that was still waiting on ngrok.
+        let attempt = {
+            let mut inner = self.inner.lock().await;
+            if inner.state == Some("installing") {
+                return Err(RuntimeError::Conflict(
+                    "Wait for the Remote MCP provider installation to finish.".to_owned(),
                 ));
             }
-            let gateway = Gateway::bind(store.profile_dir(), host, port).await?;
-            let mut child = None;
-            let public_origin = if transport == "ngrok" {
-                let executable = ngrok_path(store).ok_or_else(|| {
-                    RuntimeError::NotFound("Install ngrok before starting Remote MCP.".to_owned())
-                })?;
-                let secret = load_token(store).await?;
-                let mut command = Command::new(executable);
-                command.args([
-                    "http",
-                    &gateway.local_url,
-                    "--metadata=lnwjud-remote-mcp",
-                    "--log=stdout",
-                    "--log-format=json",
-                ]);
-                if let Some(ref origin) = origin {
-                    command.args(["--url", origin]);
-                }
-                command
-                    .env("NGROK_AUTHTOKEN", secret.as_str())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                #[cfg(windows)]
-                command.creation_flags(0x0800_0000);
-                let mut process = command.spawn()?;
-                let reported = wait_ngrok_origin(&mut process, &gateway.local_url).await?;
-                if origin
-                    .as_ref()
-                    .is_some_and(|configured| configured != &reported)
-                {
-                    return Err(RuntimeError::Denied(
-                        "ngrok reported a different public origin; Remote MCP stopped.".to_owned(),
-                    ));
-                }
-                child = Some(process);
-                reported
-            } else {
-                let port = reqwest::Url::parse(&gateway.local_url)
-                    .ok()
-                    .and_then(|u| u.port())
-                    .ok_or(RuntimeError::Unavailable)?;
-                write_setting(&*store.connection()?, GATEWAY_PORT, &port.to_string())?;
-                origin.ok_or(RuntimeError::Unavailable)?
-            };
-            gateway.activate(public_origin).await?;
-            persist_ready_gateway(
+            inner.close().await;
+            inner.attempt = inner.attempt.wrapping_add(1);
+            inner.state = Some("starting");
+            inner.message = Some("Starting Remote MCP…".to_owned());
+            inner.attempt
+        };
+        // Wake an older attempt that is still waiting on provider I/O. This
+        // attempt subscribes afterwards, so the notification cannot cancel it.
+        self.cancel.send_modify(|value| *value = value.wrapping_add(1));
+        let mut cancelled = self.cancel.subscribe();
+
+        // The resources stay in this frame rather than inside the timed future,
+        // so a readiness timeout reclaims them instead of dropping them
+        // mid-flight. A caller-side `timeout()` used to drop this future and
+        // leak the bound gateway port and the unreaped ngrok child.
+        let mut established = Established::default();
+        let readiness = tokio::time::timeout(
+            READY_DEADLINE,
+            self.establish(
                 store,
                 &transport,
-                gateway.origin().ok_or(RuntimeError::Unavailable)?,
-            )?;
-            inner.ngrok = child;
-            inner.gateway = Some(gateway);
-            Ok(())
-        }
+                &origin,
+                gateway_port,
+                host,
+                &mut cancelled,
+                &mut established,
+            ),
+        )
         .await;
-        match result {
+        let outcome = match readiness {
+            Ok(result) => result,
+            Err(_) => Err(RuntimeError::Conflict(
+                "Remote MCP provider readiness timed out.".to_owned(),
+            )),
+        };
+        match outcome {
             Ok(()) => {
+                let mut inner = self.inner.lock().await;
+                if inner.attempt != attempt {
+                    drop(inner);
+                    established.reclaim().await;
+                    return Err(cancelled_start());
+                }
+                if established.gateway.is_some()
+                    && let Err(error) =
+                        persist_ready_gateway(store, &transport, &established.origin)
+                {
+                    inner.state = Some("error");
+                    inner.message = Some(error.to_string());
+                    drop(inner);
+                    established.reclaim().await;
+                    return Err(error);
+                }
+                inner.gateway = established.gateway.take();
+                inner.ngrok = established.ngrok.take();
+                inner.ngrok_log = established.ngrok_log.take();
                 inner.state = Some("running");
                 inner.retry_after = None;
                 inner.retry_attempts = 0;
@@ -484,14 +542,115 @@ impl RemoteMcp {
                 );
             }
             Err(error) => {
-                inner.close().await;
-                inner.state = Some("error");
-                inner.message = Some(error.to_string());
+                let mut inner = self.inner.lock().await;
+                if inner.attempt == attempt {
+                    inner.state = Some("error");
+                    inner.message = Some(error.to_string());
+                }
+                drop(inner);
+                established.reclaim().await;
                 return Err(error);
             }
         }
-        drop(inner);
         self.status(store, Some(local)).await
+    }
+
+    /// Performs one attempt's provider I/O, handing every resource it creates
+    /// to `established`.
+    ///
+    /// Nothing here publishes to [`RemoteMcp::inner`]: the caller only does
+    /// that after confirming the attempt still owns the provider, which is what
+    /// makes a concurrent `close()` both prompt and leak-free.
+    async fn establish(
+        &self,
+        store: &Store,
+        transport: &str,
+        origin: &Option<String>,
+        gateway_port: Option<u16>,
+        host: Option<McpHost>,
+        cancelled: &mut watch::Receiver<u64>,
+        established: &mut Established,
+    ) -> Result<()> {
+        if transport == "local" {
+            return desired(store, true);
+        }
+        let host =
+            host.ok_or_else(|| RuntimeError::Denied(PUBLIC_GATEWAY_UNAVAILABLE.to_owned()))?;
+        let port = if transport == "ngrok" {
+            0
+        } else {
+            gateway_port.unwrap_or(0)
+        };
+        if transport != "ngrok" && origin.is_none() {
+            return Err(RuntimeError::Input(
+                "Configure an HTTPS public origin before starting Remote MCP.".to_owned(),
+            ));
+        }
+        let gateway =
+            unless_cancelled(cancelled, Gateway::bind(store.profile_dir(), host, port)).await?;
+        let local_url = gateway.local_url.clone();
+        established.gateway = Some(gateway);
+        let public_origin = if transport == "ngrok" {
+            let executable = ngrok_path(store).ok_or_else(|| {
+                RuntimeError::NotFound("Install ngrok before starting Remote MCP.".to_owned())
+            })?;
+            let secret = load_token(store).await?;
+            let mut command = Command::new(executable);
+            command.args([
+                "http",
+                &local_url,
+                "--metadata=lnwjud-remote-mcp",
+                "--log=stdout",
+                "--log-format=json",
+            ]);
+            if let Some(origin) = origin {
+                command.args(["--url", origin]);
+            }
+            command
+                .env("NGROK_AUTHTOKEN", secret.as_str())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            command.creation_flags(0x0800_0000);
+            let mut process = command.spawn()?;
+            let (mut logged, log) = spawn_ngrok_log(&mut process);
+            established.ngrok = Some(process);
+            established.ngrok_log = Some(log);
+            let child = established.ngrok.as_mut().ok_or(RuntimeError::Unavailable)?;
+            let reported =
+                wait_ngrok_origin(child, &local_url, &mut logged, cancelled).await?;
+            if origin
+                .as_ref()
+                .is_some_and(|configured| configured != &reported)
+            {
+                return Err(RuntimeError::Denied(
+                    "ngrok reported a different public origin; Remote MCP stopped.".to_owned(),
+                ));
+            }
+            let gateway = established
+                .gateway
+                .as_ref()
+                .ok_or(RuntimeError::Unavailable)?;
+            unless_cancelled(cancelled, gateway.activate(reported.clone())).await?;
+            reported
+        } else {
+            let gateway = established
+                .gateway
+                .as_ref()
+                .ok_or(RuntimeError::Unavailable)?;
+            let port = reqwest::Url::parse(&gateway.local_url)
+                .ok()
+                .and_then(|u| u.port())
+                .ok_or(RuntimeError::Unavailable)?;
+            write_setting(&*store.connection()?, GATEWAY_PORT, &port.to_string())?;
+            let configured = origin.clone().ok_or(RuntimeError::Unavailable)?;
+            unless_cancelled(cancelled, gateway.activate(configured.clone())).await?;
+            configured
+        };
+        established.origin = public_origin;
+        Ok(())
     }
 
     pub(crate) fn auto_start_enabled(&self, store: &Store) -> Result<bool> {
@@ -534,6 +693,20 @@ impl RemoteMcp {
         }
     }
 
+    /// Publishes an authorized start before its provider I/O begins.
+    ///
+    /// The caller detaches [`RemoteMcpWork`] so the desktop lock stays free
+    /// while ngrok and the gateway come up. A status poll in that window must
+    /// not read `stopped`: it reads `starting`, and an explicit start is
+    /// refused instead of racing a second attempt.
+    pub(crate) async fn reserve_start(&self) {
+        let mut inner = self.inner.lock().await;
+        if matches!(inner.state, None | Some("stopped" | "error")) {
+            inner.state = Some("starting");
+            inner.message = Some("Starting Remote MCP…".to_owned());
+        }
+    }
+
     // The profile owner invokes this periodically. Reserving the retry before
     // attempting it also backs off failures in the local MCP host startup.
     pub(crate) async fn reserve_reconnect(
@@ -570,9 +743,16 @@ impl RemoteMcp {
     }
 
     pub(crate) async fn close(&self) {
-        let mut inner = self.inner.lock().await;
-        inner.close().await;
-        inner.state = Some("stopped");
+        {
+            let mut inner = self.inner.lock().await;
+            // Take ownership away from an attempt that is still waiting on
+            // provider I/O; it reclaims its own gateway and child instead of
+            // publishing them after the close.
+            inner.attempt = inner.attempt.wrapping_add(1);
+            inner.close().await;
+            inner.state = Some("stopped");
+        }
+        self.cancel.send_modify(|value| *value = value.wrapping_add(1));
     }
 
     pub(crate) async fn stop(&self, store: &Store, local_mcp_url: Option<String>) -> Result<Value> {
@@ -684,53 +864,128 @@ async fn load_token(store: &Store) -> Result<Zeroizing<String>> {
     Ok(secret)
 }
 
-async fn wait_ngrok_origin(child: &mut Child, target: &str) -> Result<String> {
+/// Drains ngrok's JSON log stream and publishes the first public origin it
+/// reports.
+///
+/// The reader keeps draining after the first origin: closing the pipe early can
+/// make ngrok fail to log and, on Unix, die from `SIGPIPE`.
+fn spawn_ngrok_log(child: &mut Child) -> (watch::Receiver<Option<String>>, JoinHandle<()>) {
+    let (sender, receiver) = watch::channel(None);
+    let Some(stdout) = child.stdout.take() else {
+        return (receiver, tokio::spawn(async {}));
+    };
+    let task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut found = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if found {
+                continue;
+            }
+            if let Some(origin) = started_tunnel_origin(&line) {
+                found = true;
+                sender.send_replace(Some(origin));
+            }
+        }
+    });
+    (receiver, task)
+}
+
+/// Extracts the public origin from one ngrok JSON log line.
+///
+/// `url` must already be an HTTPS origin; a reserved or scheme-less value is
+/// ignored so the caller keeps waiting for a usable one.
+fn started_tunnel_origin(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value["msg"].as_str() != Some("started tunnel") {
+        return None;
+    }
+    value["url"]
+        .as_str()
+        .filter(|url| url.starts_with("https://"))
+        .and_then(|url| normalize_origin(url).ok().flatten())
+}
+
+/// Fallback discovery through ngrok's local dashboard API.
+///
+/// Any failure is `None`; the caller keeps waiting rather than treating a
+/// closed or unavailable dashboard as a start failure.
+async fn ngrok_dashboard_origin(client: &reqwest::Client, target: &str) -> Option<String> {
+    let mut response = client
+        .get("http://127.0.0.1:4040/api/tunnels")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if body.len().saturating_add(chunk.len()) > 256 * 1024 {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let value = serde_json::from_slice::<Value>(&body).ok()?;
+    for tunnel in value["tunnels"].as_array()? {
+        let exact = tunnel["forwards_to"].as_str() == Some(target)
+            || tunnel["config"]["addr"].as_str() == Some(target);
+        if !exact {
+            continue;
+        }
+        if let Some(origin) = tunnel["public_url"]
+            .as_str()
+            .filter(|url| url.starts_with("https://"))
+            && let Ok(Some(origin)) = normalize_origin(origin)
+        {
+            return Some(origin);
+        }
+    }
+    None
+}
+
+async fn wait_ngrok_origin(
+    child: &mut Child,
+    target: &str,
+    logged: &mut watch::Receiver<Option<String>>,
+    cancelled: &mut watch::Receiver<u64>,
+) -> Result<String> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1500))
         .build()?;
     let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
+    // A dropped log sender makes `changed()` resolve immediately, so stop
+    // selecting on it instead of spinning until the deadline.
+    let mut log_open = true;
+    loop {
+        if let Some(origin) = logged.borrow_and_update().clone() {
+            return Ok(origin);
+        }
         if child.try_wait()?.is_some() {
             return Err(RuntimeError::Conflict(
                 "ngrok stopped before its HTTPS endpoint was ready.".to_owned(),
             ));
         }
-        if let Ok(mut response) = client.get("http://127.0.0.1:4040/api/tunnels").send().await {
-            if response.status().is_success() {
-                let mut body = Vec::new();
-                while let Ok(Some(chunk)) = response.chunk().await {
-                    if body.len().saturating_add(chunk.len()) > 256 * 1024 {
-                        body.clear();
-                        break;
-                    }
-                    body.extend_from_slice(&chunk);
+        if Instant::now() >= deadline {
+            return Err(RuntimeError::Conflict(
+                "ngrok did not report an HTTPS endpoint for the owned OAuth gateway.".to_owned(),
+            ));
+        }
+        tokio::select! {
+            changed = logged.changed(), if log_open => {
+                if changed.is_err() {
+                    log_open = false;
                 }
-                if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-                    if let Some(tunnels) = value["tunnels"].as_array() {
-                        for tunnel in tunnels {
-                            let exact = tunnel["forwards_to"].as_str() == Some(target)
-                                || tunnel["config"]["addr"].as_str() == Some(target);
-                            if !exact {
-                                continue;
-                            }
-                            if let Some(origin) = tunnel["public_url"]
-                                .as_str()
-                                .filter(|url| url.starts_with("https://"))
-                            {
-                                return normalize_origin(origin)?.ok_or(RuntimeError::Unavailable);
-                            }
-                        }
-                    }
+            }
+            _ = cancelled.changed() => return Err(cancelled_start()),
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                if let Some(origin) = ngrok_dashboard_origin(&client, target).await {
+                    return Ok(origin);
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    Err(RuntimeError::Conflict(
-        "ngrok did not report an HTTPS endpoint for the owned OAuth gateway.".to_owned(),
-    ))
 }
 
 fn token_path(store: &Store) -> PathBuf {
@@ -899,6 +1154,43 @@ fn normalize_origin(value: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_public_origin_comes_from_the_started_tunnel_log_line() {
+        // A real ngrok stdout line carries the assigned origin in `url`.
+        assert_eq!(
+            started_tunnel_origin(
+                r#"{"t":"2024-01-01T00:00:00Z","lvl":"info","msg":"started tunnel","obj":"tunnels","name":"command_line","addr":"http://localhost:39145","url":"https://a1b2-c3d4.ngrok-free.app"}"#
+            )
+            .as_deref(),
+            Some("https://a1b2-c3d4.ngrok-free.app")
+        );
+        // Every other log record on the same stream must not be mistaken for
+        // the origin, even when it carries a `url` field.
+        assert_eq!(
+            started_tunnel_origin(
+                r#"{"lvl":"info","msg":"client session established","url":"https://a1b2-c3d4.ngrok-free.app"}"#
+            ),
+            None
+        );
+        // A malformed or non-JSON line is ignored rather than fatal.
+        assert_eq!(started_tunnel_origin("t=2024-01-01 lvl=info msg=..."), None);
+        // The listener never forwards a plain-HTTP or port-qualified origin.
+        assert_eq!(
+            started_tunnel_origin(r#"{"msg":"started tunnel","url":"http://a1b2.ngrok-free.app"}"#),
+            None
+        );
+        assert_eq!(
+            started_tunnel_origin(
+                r#"{"msg":"started tunnel","url":"https://a1b2.ngrok-free.app:8443"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            started_tunnel_origin(r#"{"msg":"started tunnel","url":"https://localhost:4040"}"#),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn public_transport_cannot_expose_local_mcp_without_oauth() -> Result<()> {

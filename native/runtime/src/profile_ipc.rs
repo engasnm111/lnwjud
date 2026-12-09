@@ -38,7 +38,11 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex as AsyncMutex, watch},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -53,7 +57,7 @@ use crate::{
 };
 use desktop::DesktopControl;
 
-const RUNTIME_MARKER: &str = "profile-stdio-v1.json";
+pub(crate) const RUNTIME_MARKER: &str = "profile-stdio-v1.json";
 pub(crate) const STDIO_ACTOR: &str = "cli-mcp-stdio";
 pub(crate) const STDIO_STRICT_ROOTS: &str = "stdio_strict_roots";
 pub(crate) const STDIO_ALLOWED_ROOTS: &str = "stdio_allowed_roots";
@@ -64,6 +68,32 @@ const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 const PROFILE_CATALOG: &str = "__lnwjud_profile_catalog";
 const MAX_ADAPTER_SESSIONS: usize = 64;
 const ADAPTER_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// How long `serve_stdio` keeps pairing the profile owner and the published
+/// adapter before it gives up, and how long it waits between attempts. A window
+/// covers a Desktop stopping for an update and its replacement taking the
+/// profile, which neither branch alone can reach.
+const STDIO_ATTACH_WINDOW: Duration = Duration::from_secs(20);
+const STDIO_ATTACH_RETRY: Duration = Duration::from_millis(100);
+/// Refusal reasons the broker reports in its `/open` body.
+const REASON_NOT_ACTIVE: &str = "not_active";
+const REASON_OUTSIDE_SCOPE: &str = "outside_stdio_scope";
+const REASON_TOO_MANY: &str = "too_many_clients";
+const REASON_UNAVAILABLE: &str = "unavailable";
+const NOT_ACTIVE_MESSAGE: &str = "The STDIO connector must use a registered Active Project";
+const OUTSIDE_SCOPE_MESSAGE: &str = "The STDIO project is outside its configured allowed roots";
+/// How long a stopping broker waits for its Desktop session to detach and for
+/// the loopback listener to finish before it aborts them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Extra time an `/invoke` may take beyond the tool's own `timeoutMs` before the
+/// adapter gives up on the broker.
+const INVOKE_BUFFER: Duration = Duration::from_secs(60);
+/// Deadline for a tool that does not name its own `timeoutMs`. The old adapter
+/// capped every call at 15s, which killed `dev_*` and `shell` long before their
+/// own limits (15m and 4h) could apply.
+const DEFAULT_INVOKE_MS: u64 = 600_000;
+/// The largest `timeoutMs` any tool accepts (`shell`), so the deadline cannot
+/// grow past a legitimate call.
+const MAX_INVOKE_MS: u64 = 14_400_000;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -92,6 +122,12 @@ struct SessionHandle {
     session: Uuid,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OpenSessionError {
+    error: String,
+}
+
 struct AdapterSession {
     requested: Option<PathBuf>,
     touched: Instant,
@@ -103,7 +139,7 @@ struct RouterState {
     owner: Arc<File>,
     data: PathBuf,
     fixed_workspace: Option<Workspace>,
-    sessions: Mutex<BTreeMap<Uuid, AdapterSession>>,
+    sessions: Arc<Mutex<BTreeMap<Uuid, AdapterSession>>>,
     desktop: Arc<DesktopControl>,
 }
 
@@ -114,6 +150,8 @@ pub(crate) struct Broker {
     #[cfg(windows)]
     job_maintenance: JoinHandle<()>,
     desktop: Arc<DesktopControl>,
+    sessions: Arc<Mutex<BTreeMap<Uuid, AdapterSession>>>,
+    http_shutdown: watch::Sender<bool>,
 }
 
 impl Broker {
@@ -145,12 +183,13 @@ impl Broker {
         profile.fixed_stdio_workspace = fixed_workspace
             .as_ref()
             .map(|workspace| workspace.id.clone());
+        let sessions = Arc::new(Mutex::new(BTreeMap::new()));
         let state = RouterState {
             store: profile.state.clone(),
             owner: profile.owner.clone(),
             data: profile.data.clone(),
             fixed_workspace,
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Arc::clone(&sessions),
             desktop: Arc::new(DesktopControl::new(profile)),
         };
         let desktop = state.desktop.clone();
@@ -178,8 +217,13 @@ impl Broker {
         let app = app
             .layer(DefaultBodyLimit::max(MAX_REQUEST))
             .with_state(Arc::new(state));
+        let (http_shutdown, mut stop) = watch::channel(false);
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop.wait_for(|shutdown| *shutdown).await;
+                })
+                .await;
         });
         let maintenance = {
             let desktop = desktop.clone();
@@ -191,8 +235,16 @@ impl Broker {
                     interval.tick().await;
                     process_store.mcp_processes.refresh_all();
                     process_store.desktop_processes.refresh_all();
-                    if let Ok(mut host) = desktop.host.try_lock() {
-                        host.maintain_desktop_services().await;
+                    let work = if let Ok(mut host) = desktop.host.try_lock() {
+                        host.maintain_desktop_services().await
+                    } else {
+                        None
+                    };
+                    // Run the authorized start without the desktop lock so the
+                    // UI, status calls and stop stay responsive during the
+                    // provider readiness wait.
+                    if let Some(work) = work {
+                        work.run_automatic().await;
                     }
                 }
             })
@@ -223,11 +275,17 @@ impl Broker {
             #[cfg(windows)]
             job_maintenance,
             desktop,
+            sessions,
+            http_shutdown,
         })
     }
 
     pub(crate) async fn stop(mut self) -> Result<()> {
-        let _drained = self.desktop.wait_for_detach().await;
+        // An attached Desktop window keeps the session permit for as long as its
+        // websocket lives, and an idle window answers every keepalive, so waiting
+        // for it to leave on its own blocks forever. Ask it to detach first.
+        self.desktop.signal_detach();
+        let _detached = self.desktop.wait_for_detach().await;
         self.maintenance.abort();
         let _ = (&mut self.maintenance).await;
         #[cfg(windows)]
@@ -237,8 +295,7 @@ impl Broker {
         }
         let updating = self.desktop.host.lock().await.app_update_pending();
         if !updating {
-            self.task.abort();
-            let _ = (&mut self.task).await;
+            let _ = self.close_http().await;
             return self.desktop.host.lock().await.close_desktop().await;
         }
         let (result, updating) = {
@@ -252,9 +309,46 @@ impl Broker {
         if updating {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        let _ = self.close_http().await;
         result
+    }
+
+    /// Keeps serving an attached Desktop window after its stdio client leaves.
+    ///
+    /// The stdio client's disconnect ends its MCP transport, not the profile.
+    /// An attached window still uses this owner, so stopping here detached it,
+    /// removed `profile-stdio-v1.json` and closed the listener while the panel
+    /// was mid-session. `stop()` still detaches on its own path, because an
+    /// authorized update or an explicit shutdown must not wait for a window.
+    pub(crate) async fn wait_for_handover(&self, shutdown: &mut watch::Receiver<bool>) {
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            () = self.desktop.wait_for_session_release() => {}
+            _ = shutdown.wait_for(|requested| *requested) => {}
+        }
+    }
+
+    /// Release the loopback listener and every adapter session.
+    ///
+    /// `profile-host.lock` is what a relaunch, an update worker or a Portable
+    /// import waits on, and this broker holds it through `RouterState::owner`
+    /// until its task ends — so the task is awaited (bounded) instead of left
+    /// to abort on drop, which used to keep the lock until the process exited.
+    async fn close_http(&mut self) -> std::result::Result<(), ()> {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.clear();
+        }
+        self.http_shutdown.send_replace(true);
+        if tokio::time::timeout(SHUTDOWN_GRACE, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
+        Ok(())
     }
 }
 
@@ -300,13 +394,34 @@ async fn update_status(State(server): State<Arc<RouterState>>) -> StatusCode {
 async fn open_session(
     State(server): State<Arc<RouterState>>,
     Json(body): Json<OpenSession>,
-) -> std::result::Result<Json<SessionHandle>, StatusCode> {
+) -> std::result::Result<Json<SessionHandle>, (StatusCode, Json<OpenSessionError>)> {
     match tokio::task::spawn_blocking(move || server.open_session(body.workspace)).await {
         Ok(Ok(session)) => Ok(Json(SessionHandle { session })),
-        Ok(Err(RuntimeError::Denied(_))) => Err(StatusCode::FORBIDDEN),
-        Ok(Err(RuntimeError::Limit(_))) => Err(StatusCode::TOO_MANY_REQUESTS),
-        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Ok(Err(error)) => Err(refusal(&error)),
+        Err(_) => Err(refusal(&RuntimeError::Unavailable)),
     }
+}
+
+/// Classifies a refused `/open` for the client.
+///
+/// A bare 403 told every caller "outside the configured roots", so a client
+/// whose profile simply had no Active Project retried the wrong remedy. The
+/// body names the reason; the status stays a 403 for the denial cases.
+fn refusal(error: &RuntimeError) -> (StatusCode, Json<OpenSessionError>) {
+    let (status, reason) = match error {
+        RuntimeError::Denied(message) if message == NOT_ACTIVE_MESSAGE => {
+            (StatusCode::FORBIDDEN, REASON_NOT_ACTIVE)
+        }
+        RuntimeError::Denied(_) => (StatusCode::FORBIDDEN, REASON_OUTSIDE_SCOPE),
+        RuntimeError::Limit(_) => (StatusCode::TOO_MANY_REQUESTS, REASON_TOO_MANY),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, REASON_UNAVAILABLE),
+    };
+    (
+        status,
+        Json(OpenSessionError {
+            error: reason.to_owned(),
+        }),
+    )
 }
 
 async fn close_session(
@@ -487,7 +602,7 @@ fn scope_contains(allowed: Option<&[PathBuf]>, workspace_root: &Path) -> bool {
 }
 
 fn outside_stdio_scope() -> RuntimeError {
-    RuntimeError::Denied("The STDIO project is outside its configured allowed roots".to_owned())
+    RuntimeError::Denied(OUTSIDE_SCOPE_MESSAGE.to_owned())
 }
 
 pub(crate) fn active_workspaces(store: &Store) -> Result<Vec<Workspace>> {
@@ -515,15 +630,23 @@ pub(crate) fn active_workspaces(store: &Store) -> Result<Vec<Workspace>> {
 }
 
 fn not_active() -> RuntimeError {
-    RuntimeError::Denied("The STDIO connector must use a registered Active Project".to_owned())
+    RuntimeError::Denied(NOT_ACTIVE_MESSAGE.to_owned())
+}
+
+/// The owner published by `profile-stdio-v1.json`.
+struct Owner {
+    endpoint: String,
+    key: Zeroizing<String>,
 }
 
 #[derive(Clone)]
 struct Adapter {
+    /// Profile data directory that holds the published receipt, re-read when
+    /// the owner behind the current endpoint goes away.
+    profile: PathBuf,
     workspace: Option<PathBuf>,
-    endpoint: String,
-    key: Arc<Zeroizing<String>>,
     client: reqwest::Client,
+    owner: Arc<AsyncMutex<Owner>>,
     session: Arc<AsyncMutex<Option<Uuid>>>,
 }
 
@@ -533,19 +656,19 @@ impl Adapter {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_millis(500))
-            .timeout(Duration::from_secs(15))
             .build()?;
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            let marker = read_marker(&profile.join(RUNTIME_MARKER));
-            if let Ok(Marker { port, credential }) = marker {
-                let key = unseal_token(&credential)?;
-                token_digest(&key)?;
+            // A receipt that is missing, half written or sealed by a process
+            // that is already gone is transient: the replacement owner
+            // publishes a new one, so keep looking instead of failing.
+            let owner = Self::read_owner(profile);
+            if let Ok(owner) = owner {
                 let adapter = Self {
+                    profile: profile.to_path_buf(),
                     workspace: workspace.clone(),
-                    endpoint: format!("http://127.0.0.1:{port}"),
-                    key: Arc::new(key),
                     client: client.clone(),
+                    owner: Arc::new(AsyncMutex::new(owner)),
                     session: Arc::new(AsyncMutex::new(None)),
                 };
                 match adapter.create_session().await {
@@ -568,37 +691,79 @@ impl Adapter {
         }
     }
 
-    fn post(
+    fn read_owner(profile: &Path) -> Result<Owner> {
+        let Marker { port, credential } = read_marker(&profile.join(RUNTIME_MARKER))?;
+        let key = unseal_token(&credential)?;
+        token_digest(&key)?;
+        Ok(Owner {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            key,
+        })
+    }
+
+    /// Follows a restarted owner, reporting whether one replaced the receipt.
+    ///
+    /// Every restart publishes a new port and credential, so the endpoint this
+    /// adapter opened with is dead. Re-reading the receipt keeps a live MCP
+    /// stdio connection working across an update or a crash instead of
+    /// returning a connect error for the rest of its life.
+    ///
+    /// The receipt is the fact that decides the retry, not the transport error:
+    /// whether a just-closed loopback port reports `ConnectionRefused` or a
+    /// connect `TimedOut` depends on the OS and on timing, while an unchanged
+    /// receipt proves the owner is the same process — and a request it may
+    /// still answer must not be sent a second time.
+    async fn follow_replacement(&self) -> bool {
+        let Ok(published) = Self::read_owner(&self.profile) else {
+            return false;
+        };
+        let mut owner = self.owner.lock().await;
+        if published.endpoint == owner.endpoint && published.key.as_str() == owner.key.as_str() {
+            return false;
+        }
+        *owner = published;
+        true
+    }
+
+    async fn post(
         &self,
         path: &str,
         body: &impl Serialize,
         deadline: Duration,
-    ) -> Result<reqwest::RequestBuilder> {
+    ) -> Result<reqwest::Response> {
         let body = serde_json::to_vec(body).map_err(|_| RuntimeError::Unavailable)?;
         if body.len() > MAX_REQUEST {
             return Err(RuntimeError::Limit(
                 "STDIO request exceeds the profile limit".to_owned(),
             ));
         }
-        Ok(self
-            .client
-            .post(format!("{}{path}", self.endpoint))
-            .timeout(deadline)
-            .bearer_auth(self.key.as_str())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body))
+        let sent = {
+            let owner = self.owner.lock().await;
+            post_request(&self.client, &owner, path, &body, deadline)
+                .send()
+                .await
+        };
+        let error = match sent {
+            Ok(response) => return Ok(response),
+            Err(error) => RuntimeError::from(error),
+        };
+        if !self.follow_replacement().await {
+            return Err(error);
+        }
+        let owner = self.owner.lock().await;
+        post_request(&self.client, &owner, path, &body, deadline)
+            .send()
+            .await
+            .map_err(Into::into)
     }
 
     async fn create_session(&self) -> Result<Uuid> {
         let request = OpenSession {
             workspace: self.workspace.clone(),
         };
-        let mut result = self
-            .post("/open", &request, Duration::from_secs(2))?
-            .send()
-            .await?;
+        let mut result = self.post("/open", &request, Duration::from_secs(2)).await?;
         match result.status() {
-            StatusCode::FORBIDDEN => return Err(outside_stdio_scope()),
+            StatusCode::FORBIDDEN => return Err(open_refusal(&mut result).await),
             StatusCode::TOO_MANY_REQUESTS => {
                 return Err(RuntimeError::Limit(
                     "Too many active STDIO clients".to_owned(),
@@ -622,9 +787,10 @@ impl Adapter {
     }
 
     async fn update_requested(&self) -> bool {
+        let owner = self.owner.lock().await;
         self.client
-            .get(format!("{}/update-status", self.endpoint))
-            .bearer_auth(self.key.as_str())
+            .get(format!("{}/update-status", owner.endpoint))
+            .bearer_auth(owner.key.as_str())
             .timeout(Duration::from_secs(1))
             .send()
             .await
@@ -642,36 +808,76 @@ impl Adapter {
 
     async fn close(&self) {
         let session = self.session.lock().await.take();
-        if let Some(session) = session
-            && let Ok(request) =
-                self.post("/close", &SessionHandle { session }, Duration::from_secs(2))
-        {
-            let _ = request.send().await;
+        if let Some(session) = session {
+            // `post` already delivers the request; the reply carries no data.
+            let _sent = self
+                .post("/close", &SessionHandle { session }, Duration::from_secs(2))
+                .await;
         }
     }
 
     async fn call(&self, name: String, arguments: Map<String, Value>) -> Result<CallToolResult> {
-        let deadline = if name == "codex_run" {
-            Duration::from_secs(50)
-        } else {
-            Duration::from_secs(15)
-        };
+        let deadline = invoke_timeout(&arguments);
         let session = self.session.lock().await.ok_or(RuntimeError::Unavailable)?;
         let mut invocation = Invocation {
             session,
             name,
             arguments,
         };
-        let mut result = self.post("/invoke", &invocation, deadline)?.send().await?;
+        let mut result = self.post("/invoke", &invocation, deadline).await?;
         if result.status() == StatusCode::GONE {
             // The broker returns 410 before dispatch when the handle has expired.
             invocation.session = self.refresh_session(session).await?;
-            result = self.post("/invoke", &invocation, deadline)?.send().await?;
+            result = self.post("/invoke", &invocation, deadline).await?;
         }
         let mut result = result.error_for_status()?;
         let output = read_reply(&mut result, MAX_RESPONSE).await?;
         serde_json::from_slice(&output).map_err(|_| RuntimeError::Unavailable)
     }
+}
+
+fn post_request(
+    client: &reqwest::Client,
+    owner: &Owner,
+    path: &str,
+    body: &[u8],
+    deadline: Duration,
+) -> reqwest::RequestBuilder {
+    client
+        .post(format!("{}{path}", owner.endpoint))
+        .timeout(deadline)
+        .bearer_auth(owner.key.as_str())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_vec())
+}
+
+/// Turns the broker's refusal body back into the error the caller acts on.
+async fn open_refusal(result: &mut reqwest::Response) -> RuntimeError {
+    let reason = read_reply(result, 4096)
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_slice::<OpenSessionError>(&body).ok())
+        .map(|error| error.error);
+    match reason.as_deref() {
+        Some(REASON_NOT_ACTIVE) => not_active(),
+        _ => outside_stdio_scope(),
+    }
+}
+
+/// Deadline for one `/invoke`, derived from the tool's own `timeoutMs`.
+///
+/// The broker runs the tool with its declared limit, so the client deadline has
+/// to outlive that limit plus a buffer; a fixed client cap turned any long
+/// `shell` or `dev_*` call into an adapter-side `Unavailable` while the broker
+/// kept working. A caller cannot buy an unbounded wait: the request is clamped
+/// to the largest `timeoutMs` any tool accepts.
+fn invoke_timeout(arguments: &Map<String, Value>) -> Duration {
+    let requested = arguments
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_INVOKE_MS)
+        .clamp(1_000, MAX_INVOKE_MS);
+    Duration::from_millis(requested) + INVOKE_BUFFER
 }
 
 async fn read_reply(result: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -735,6 +941,26 @@ mod adapter_tests {
     use super::*;
     use crate::store::write_setting;
 
+    /// The old client set one 15s cap for every `/invoke`, so a `shell` call
+    /// allowed 4h by the broker was aborted by the adapter while the owner kept
+    /// running it. The deadline now follows the tool's own limit and only a
+    /// missing or absurd `timeoutMs` falls back to the shared bounds.
+    #[test]
+    fn the_invoke_deadline_follows_the_tool_timeout_instead_of_a_fixed_cap() {
+        let mut arguments = Map::new();
+        assert_eq!(invoke_timeout(&arguments), Duration::from_secs(660));
+        arguments.insert("timeoutMs".to_owned(), Value::from(50_000));
+        assert_eq!(invoke_timeout(&arguments), Duration::from_secs(110));
+        arguments.insert("timeoutMs".to_owned(), Value::from(1_800_000u64));
+        assert_eq!(invoke_timeout(&arguments), Duration::from_secs(1_860));
+        arguments.insert("timeoutMs".to_owned(), Value::from(u64::MAX));
+        assert_eq!(invoke_timeout(&arguments), Duration::from_secs(14_460));
+        arguments.insert("timeoutMs".to_owned(), Value::from(0));
+        assert_eq!(invoke_timeout(&arguments), Duration::from_secs(61));
+        arguments.insert("timeoutMs".to_owned(), Value::from("soon"));
+        assert_eq!(invoke_timeout(&arguments), Duration::from_secs(660));
+    }
+
     #[tokio::test]
     async fn update_shutdown_is_authenticated_and_scoped_to_its_owner() -> Result<()> {
         let data = tempfile::tempdir()?;
@@ -749,9 +975,13 @@ mod adapter_tests {
         let owner = Broker::start(profile, None, false).await?;
         let adapter = Adapter::open(data.path(), None).await?;
         assert!(!adapter.update_requested().await);
+        let endpoint = {
+            let owner = adapter.owner.lock().await;
+            owner.endpoint.clone()
+        };
         let unauthenticated = adapter
             .client
-            .get(format!("{}/update-status", adapter.endpoint))
+            .get(format!("{endpoint}/update-status"))
             .send()
             .await?;
         assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
@@ -802,6 +1032,131 @@ mod adapter_tests {
         Ok(())
     }
 
+    /// An idle Desktop window answers every keepalive, so its websocket never
+    /// closes by itself. `Broker::stop()` used to wait on that session permit
+    /// forever, which kept `profile-host.lock` held and made the relaunch that
+    /// follows an in-app update fail with `ProfileLocked`.
+    #[tokio::test]
+    async fn stopping_the_owner_detaches_a_live_desktop_client() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let profile = ProfileHost::open(data.path())?;
+        let workspace = profile.state.register_workspace(workspace.path())?;
+        write_setting(
+            &*profile.state.connection()?,
+            ACTIVE_WORKSPACES,
+            &serde_json::json!([workspace.id]).to_string(),
+        )?;
+        let owner = Broker::start(profile, None, true).await?;
+        let mut bridge = desktop::DesktopBridge::new(data.path());
+        let bytes = br#"{"command":"snapshot","requestId":1}"#;
+        let (reply, _) = bridge
+            .request(crate::host::DesktopRequest::decode(bytes)?, bytes)
+            .await?;
+        assert!(reply["value"]["version"].as_str().is_some());
+        // Keep the bridge alive: its session stays claimed while `stop` runs.
+        let stopped = tokio::time::timeout(Duration::from_secs(10), owner.stop()).await;
+        assert!(
+            matches!(stopped, Ok(Ok(()))),
+            "the owner did not stop with a live Desktop client attached"
+        );
+        assert!(
+            ProfileHost::open(data.path()).is_ok(),
+            "the profile lock outlived the broker"
+        );
+        drop(bridge);
+        Ok(())
+    }
+
+    /// Opens an owner with one registered workspace, attaches a live Desktop
+    /// bridge, and returns the update-shutdown receiver the handover watches.
+    async fn owner_with_attached_desktop<'a>(
+        data: &'a Path,
+        workspace: &Path,
+    ) -> Result<(Broker, desktop::DesktopBridge<'a>, watch::Receiver<bool>)> {
+        let profile = ProfileHost::open(data)?;
+        let workspace = profile.state.register_workspace(workspace)?;
+        write_setting(
+            &*profile.state.connection()?,
+            ACTIVE_WORKSPACES,
+            &serde_json::json!([workspace.id]).to_string(),
+        )?;
+        let shutdown = profile.state.update_shutdown.subscribe();
+        let owner = Broker::start(profile, None, true).await?;
+        let mut bridge = desktop::DesktopBridge::new(data);
+        let bytes = br#"{"command":"snapshot","requestId":1}"#;
+        let (reply, _) = bridge
+            .request(crate::host::DesktopRequest::decode(bytes)?, bytes)
+            .await?;
+        assert!(
+            reply["value"]["version"].as_str().is_some(),
+            "the Desktop bridge did not attach"
+        );
+        Ok((owner, bridge, shutdown))
+    }
+
+    /// The stdio client's disconnect hands the profile to its attached Desktop
+    /// window instead of stopping it. `serve_owned` used to call `stop()` here,
+    /// which detached the window, removed the marker and closed the listener
+    /// while the panel was still using that same owner.
+    #[tokio::test]
+    async fn an_attached_desktop_keeps_the_profile_after_its_stdio_client_leaves() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let (owner, mut bridge, mut shutdown) =
+            owner_with_attached_desktop(data.path(), workspace.path()).await?;
+        let marker = data.path().join(RUNTIME_MARKER);
+        let original = fs::read(&marker)?;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                owner.wait_for_handover(&mut shutdown)
+            )
+            .await
+            .is_err(),
+            "the handover returned while the Desktop window was still attached"
+        );
+        // Still serving: the window gets a normal answer and the marker holds.
+        let bytes = br#"{"command":"snapshot","requestId":2}"#;
+        let (reply, _) = bridge
+            .request(crate::host::DesktopRequest::decode(bytes)?, bytes)
+            .await?;
+        assert!(reply["value"]["version"].as_str().is_some());
+        assert_eq!(fs::read(&marker)?, original);
+
+        drop(bridge);
+        tokio::time::timeout(Duration::from_secs(10), owner.wait_for_handover(&mut shutdown))
+            .await
+            .expect("the handover never completed after the last window left");
+        owner.stop().await?;
+        assert!(!marker.exists());
+        Ok(())
+    }
+
+    /// The one handover that must not wait for the window: an authorized update
+    /// stops the owner, and `stop()` detaches the attached window itself.
+    #[tokio::test]
+    async fn an_authorized_update_releases_the_stdio_handover() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let (owner, bridge, mut shutdown) =
+            owner_with_attached_desktop(data.path(), workspace.path()).await?;
+        owner
+            .desktop
+            .host
+            .lock()
+            .await
+            .state
+            .update_shutdown
+            .send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), owner.wait_for_handover(&mut shutdown))
+            .await
+            .expect("an authorized update left the handover waiting on the window");
+        owner.stop().await?;
+        drop(bridge);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn authenticated_adapters_receive_independent_sessions_and_close_one_at_a_time()
     -> Result<()> {
@@ -842,14 +1197,95 @@ mod adapter_tests {
                     arguments: Map::new(),
                 },
                 Duration::from_secs(2),
-            )?
-            .send()
+            )
             .await?;
         assert_eq!(expired.status(), StatusCode::GONE);
         let live = second.call("workspace_list".to_owned(), Map::new()).await?;
         assert!(!live.is_error.unwrap_or(false));
         assert_eq!(second.session.lock().await.as_ref(), Some(&second_id));
         second.close().await;
+        owner.stop().await
+    }
+
+    /// An in-app update stops the owner and a replacement starts on a new
+    /// loopback port. The endpoint the adapter opened with is then dead, so a
+    /// long-lived MCP stdio client used to fail every request until the client
+    /// itself restarted. The adapter re-reads the published receipt instead.
+    #[tokio::test]
+    async fn a_restarted_owner_is_rebound_without_restarting_the_stdio_client() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let profile = ProfileHost::open(data.path())?;
+        let workspace = profile.state.register_workspace(workspace.path())?;
+        {
+            let database = profile.state.connection()?;
+            write_setting(
+                &database,
+                ACTIVE_WORKSPACES,
+                &serde_json::json!([workspace.id]).to_string(),
+            )?;
+        }
+        let owner = Broker::start(profile, None, false).await?;
+        let adapter = Adapter::open(data.path(), None).await?;
+        let before = adapter.call("workspace_list".to_owned(), Map::new()).await?;
+        assert!(!before.is_error.unwrap_or(false));
+
+        owner.stop().await?;
+        let replacement = ProfileHost::open(data.path())?;
+        let owner = Broker::start(replacement, None, false).await?;
+        let after = adapter.call("workspace_list".to_owned(), Map::new()).await?;
+        assert!(!after.is_error.unwrap_or(false));
+        assert!(!adapter.update_requested().await);
+
+        adapter.close().await;
+        owner.stop().await
+    }
+
+    /// The 403 used to carry no reason, so a client with no Active Project was
+    /// told its project was outside the configured STDIO roots — a remedy that
+    /// cannot work. Both refusals now stay distinguishable end to end.
+    #[tokio::test]
+    async fn a_refused_open_names_the_reason_so_the_client_can_act_on_it() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let profile = ProfileHost::open(data.path())?;
+        let owner = Broker::start(profile, None, false).await?;
+        let error = match Adapter::open(data.path(), None).await {
+            Ok(_) => panic!("an owner without an Active Project must refuse the session"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, RuntimeError::Denied(message) if message == NOT_ACTIVE_MESSAGE),
+            "{error}"
+        );
+        owner.stop().await?;
+
+        let workspace = tempfile::tempdir()?;
+        let elsewhere = tempfile::tempdir()?;
+        let profile = ProfileHost::open(data.path())?;
+        let registered = profile.state.register_workspace(workspace.path())?;
+        {
+            let database = profile.state.connection()?;
+            write_setting(
+                &database,
+                ACTIVE_WORKSPACES,
+                &serde_json::json!([registered.id]).to_string(),
+            )?;
+            write_setting(&database, STDIO_STRICT_ROOTS, "true")?;
+            write_setting(
+                &database,
+                STDIO_ALLOWED_ROOTS,
+                &dunce::canonicalize(elsewhere.path())?.to_string_lossy(),
+            )?;
+        }
+        let owner = Broker::start(profile, None, false).await?;
+        let error = match Adapter::open(data.path(), None).await {
+            Ok(_) => panic!("a project outside the STDIO roots must refuse the session"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, RuntimeError::Denied(message) if message == OUTSIDE_SCOPE_MESSAGE),
+            "{error}"
+        );
         owner.stop().await
     }
 }
@@ -859,81 +1295,115 @@ pub async fn serve_stdio(
     workspace: Option<&Path>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let requested = workspace.map(dunce::canonicalize).transpose()?;
-    match ProfileHost::open(profile) {
-        Ok(profile) => {
-            let workspace = match &requested {
-                Some(root) => {
-                    if root.parent().is_none()
-                        || root.starts_with(&profile.data)
-                        || profile.data.starts_with(root)
-                    {
-                        return Err(not_active().into());
+    let deadline = Instant::now() + STDIO_ATTACH_WINDOW;
+    loop {
+        match ProfileHost::open(profile) {
+            Ok(host) => return serve_owned(host, requested.as_deref()).await,
+            Err(RuntimeError::ProfileLocked) => {
+                match Adapter::open(profile, requested.clone()).await {
+                    Ok(adapter) => return serve_attached(adapter).await,
+                    // A refusal is the profile's answer, not a race: retrying
+                    // it would just repeat the same decision 200 times.
+                    Err(error @ (RuntimeError::Denied(_) | RuntimeError::Limit(_))) => {
+                        return Err(error.into());
                     }
-                    require_stdio_workspace_allowed(&profile.state, root)?;
-                    profile.state.register_workspace(root)?
+                    // The lock was released but no successor published a
+                    // receipt yet: the owner is between a shutdown and its
+                    // replacement, so pair both paths again.
+                    Err(_) if Instant::now() < deadline => {}
+                    Err(error) => return Err(error.into()),
                 }
-                None => stdio_active_workspace(
-                    &profile.state,
-                    None,
-                    read_stdio_scope(&profile.state)?.as_deref(),
-                )?,
-            };
-            let fixed = requested.as_ref().map(|_| workspace.clone());
-            let host = McpHost::new(
-                WorkspaceFiles::open(workspace.clone())?,
-                profile.state.clone(),
-                STDIO_ACTOR,
-            )
-            .with_profile_owner(profile.owner.clone());
-            let host = if fixed.is_none() {
-                host.with_active_project_only()
-            } else {
-                host
-            };
-            let mut shutdown = profile.state.update_shutdown.subscribe();
-            let broker = Broker::start(profile, fixed, true).await?;
-            let result: std::result::Result<(), Box<dyn std::error::Error>> =
-                match host.serve(stdio()).await {
-                    Ok(service) => {
-                        let cancellation = service.cancellation_token();
-                        let monitor = tokio::spawn(async move {
-                            if shutdown.wait_for(|requested| *requested).await.is_ok() {
-                                cancellation.cancel();
-                            }
-                        });
-                        let result = service.waiting().await.map(|_| ()).map_err(Into::into);
-                        monitor.abort();
-                        result
-                    }
-                    Err(error) => Err(error.into()),
-                };
-            let closed = broker.stop().await;
-            result?;
-            closed?;
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(RuntimeError::ProfileLocked) => {
-            let adapter = Adapter::open(profile, requested).await?;
-            let result: std::result::Result<(), Box<dyn std::error::Error>> =
-                match adapter.clone().serve(stdio()).await {
-                    Ok(service) => {
-                        let cancellation = service.cancellation_token();
-                        let shutdown = adapter.clone();
-                        let monitor = tokio::spawn(async move {
-                            shutdown.await_update_shutdown().await;
-                            cancellation.cancel();
-                        });
-                        let result = service.waiting().await.map(|_| ()).map_err(Into::into);
-                        monitor.abort();
-                        result
-                    }
-                    Err(error) => Err(error.into()),
-                };
-            adapter.close().await;
-            result?;
-        }
-        Err(error) => return Err(error.into()),
+        tokio::time::sleep(STDIO_ATTACH_RETRY).await;
     }
+}
+
+async fn serve_owned(
+    profile: ProfileHost,
+    requested: Option<&Path>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let workspace = match requested {
+        Some(root) => {
+            if root.parent().is_none()
+                || root.starts_with(&profile.data)
+                || profile.data.starts_with(root)
+            {
+                return Err(not_active().into());
+            }
+            require_stdio_workspace_allowed(&profile.state, root)?;
+            profile.state.register_workspace(root)?
+        }
+        None => stdio_active_workspace(
+            &profile.state,
+            None,
+            read_stdio_scope(&profile.state)?.as_deref(),
+        )?,
+    };
+    let fixed = requested.map(|_| workspace.clone());
+    let host = McpHost::new(
+        WorkspaceFiles::open(workspace.clone())?,
+        profile.state.clone(),
+        STDIO_ACTOR,
+    )
+    .with_profile_owner(profile.owner.clone());
+    let host = if fixed.is_none() {
+        host.with_active_project_only()
+    } else {
+        host
+    };
+    let mut shutdown = profile.state.update_shutdown.subscribe();
+    // Subscribed before the monitor takes the first receiver so the handover
+    // below still observes an update authorized while stdio was live.
+    let mut handover_shutdown = shutdown.clone();
+    let broker = Broker::start(profile, fixed, true).await?;
+    let result: std::result::Result<(), Box<dyn std::error::Error>> =
+        match host.serve(stdio()).await {
+            Ok(service) => {
+                let cancellation = service.cancellation_token();
+                let monitor = tokio::spawn(async move {
+                    if shutdown.wait_for(|requested| *requested).await.is_ok() {
+                        cancellation.cancel();
+                    }
+                });
+                let result = service.waiting().await.map(|_| ()).map_err(Into::into);
+                monitor.abort();
+                result
+            }
+            Err(error) => Err(error.into()),
+        };
+    // The stdio client's disconnect ends its MCP transport, not the profile: a
+    // Desktop window attached to this owner is still using it, so keep the
+    // marker, listener and approvals until that window leaves or a prepared
+    // update stops the owner.
+    if result.is_ok() {
+        broker.wait_for_handover(&mut handover_shutdown).await;
+    }
+    let closed = broker.stop().await;
+    result?;
+    closed?;
     Ok(())
+}
+
+async fn serve_attached(adapter: Adapter) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let result: std::result::Result<(), Box<dyn std::error::Error>> =
+        match adapter.clone().serve(stdio()).await {
+            Ok(service) => {
+                let cancellation = service.cancellation_token();
+                let shutdown = adapter.clone();
+                let monitor = tokio::spawn(async move {
+                    shutdown.await_update_shutdown().await;
+                    cancellation.cancel();
+                });
+                let result = service.waiting().await.map(|_| ()).map_err(Into::into);
+                monitor.abort();
+                result
+            }
+            Err(error) => Err(error.into()),
+        };
+    adapter.close().await;
+    result
 }
 
 fn read_marker(path: &Path) -> Result<Marker> {

@@ -18,7 +18,7 @@ pub(crate) async fn install(store: &Store) -> Result<Value> {
     let provider = &manifest["pdfProvider"];
     let platform = provider["platform"].as_str().unwrap_or_default();
     let arch = provider["arch"].as_str().unwrap_or_default();
-    if platform != std::env::consts::OS || arch != std::env::consts::ARCH {
+    if platform != node_platform() || arch != node_arch() {
         return Err(RuntimeError::Input(format!(
             "The bundled PDF provider installer supports only {platform}/{arch}; configure a native pdftotext provider on this host."
         )));
@@ -105,6 +105,38 @@ pub(crate) async fn install(store: &Store) -> Result<Value> {
     }))
 }
 
+/// The manifest is shared with the Electron build, which spells the host the
+/// way Node does (`process.platform`), while `std::env::consts` uses Rust's
+/// names. Comparing the two spellings directly rejected every supported host:
+/// Rust reports `windows`/`x86_64` where the manifest declares `win32`/`x64`.
+fn node_platform() -> &'static str {
+    node_platform_of(std::env::consts::OS)
+}
+
+fn node_platform_of(os: &'static str) -> &'static str {
+    match os {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+fn node_arch() -> &'static str {
+    node_arch_of(std::env::consts::ARCH)
+}
+
+fn node_arch_of(arch: &'static str) -> &'static str {
+    match arch {
+        "x86_64" => "x64",
+        "x86" => "ia32",
+        "aarch64" => "arm64",
+        "loongarch64" => "loong64",
+        "powerpc" => "ppc",
+        "powerpc64" => "ppc64",
+        other => other,
+    }
+}
+
 fn extract(bytes: &[u8], destination: &Path) -> Result<()> {
     let reader = std::io::Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(reader)
@@ -171,4 +203,34 @@ fn find_pdftotext(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `installPdfProvider` failed on every Windows x64 host because the bundled
+    /// manifest speaks Node's platform names and the installer compared them
+    /// with Rust's.
+    #[test]
+    fn the_bundled_manifest_platform_matches_the_node_spelling_of_this_host() {
+        assert_eq!(node_platform_of("windows"), "win32");
+        assert_eq!(node_platform_of("macos"), "darwin");
+        assert_eq!(node_platform_of("linux"), "linux");
+        assert_eq!(node_arch_of("x86_64"), "x64");
+        assert_eq!(node_arch_of("x86"), "ia32");
+        assert_eq!(node_arch_of("aarch64"), "arm64");
+        assert_eq!(node_platform(), node_platform_of(std::env::consts::OS));
+        assert_eq!(node_arch(), node_arch_of(std::env::consts::ARCH));
+
+        let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+        let provider = &manifest["pdfProvider"];
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            assert_eq!(provider["platform"].as_str(), Some(node_platform()));
+            assert_eq!(provider["arch"].as_str(), Some(node_arch()));
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        assert_ne!(provider["platform"].as_str(), Some(node_platform()));
+    }
 }

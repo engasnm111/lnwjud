@@ -98,22 +98,33 @@ impl LiveLogs {
         let entries = self.runtime_entries(store)?;
         self.record_work_log(entries);
         self.observe_tunnel(tunnel);
+        // IDs are handed out from 1 in each runtime process, so a cursor at or
+        // past the next ID cannot have come from this process: it was captured
+        // from a runtime that has since been replaced (desktop restart, crash
+        // recovery, staged-update handover). Answering it as a normal
+        // incremental read returned nothing at all and every line the new
+        // process went on to emit stayed below the cursor, so the client
+        // silently lost the whole stream from a replaced runtime.
+        let stale_cursor = after_id.is_some_and(|after| after >= self.next_id);
         let mut lines: Vec<&Line> = Vec::new();
-        if let Some(after) = after_id {
-            lines.extend(
+        match after_id {
+            Some(after) if !stale_cursor => lines.extend(
                 self.lines
                     .iter()
                     .filter(|line| line.id > after)
                     .take(MAX_LOG_EVENTS),
-            );
-        } else {
-            lines.extend(
+            ),
+            _ => lines.extend(
                 self.lines
                     .iter()
                     .skip(self.lines.len().saturating_sub(MAX_LOG_EVENTS)),
-            );
+            ),
         }
-        Ok(json!({ "lines": lines }))
+        let mut payload = json!({ "lines": lines });
+        if stale_cursor {
+            payload["reset"] = Value::Bool(true);
+        }
+        Ok(payload)
     }
 
     fn runtime_entries(&mut self, store: &Store) -> Result<Vec<Value>> {
@@ -159,7 +170,11 @@ impl LiveLogs {
             "lines": self.lines,
             "sessions": sessions,
             "tunnelLogPath": null,
-            "tunnelLogExists": false,
+            // The "waiting for the tunnel log" hint is only true until the
+            // first tunnel line exists. Snapshot consumers (App and the popped
+            // out viewer) hid the tunnel lines they had just received because
+            // this always answered `false`.
+            "tunnelLogExists": self.lines.iter().any(|line| line.source == Source::Tunnel),
         }))
     }
 
@@ -223,21 +238,24 @@ impl LiveLogs {
         }
         let mut output = String::new();
         let mut seen = HashSet::new();
+        let mut exported = 0usize;
         for id in lines {
             if !seen.insert(id) {
                 return Err(RuntimeError::Input(
                     "Log line references must be unique".to_owned(),
                 ));
             }
-            let line = self
+            // The desktop keeps up to 30 000 lines while this ring buffer keeps
+            // `MAX_LINES`, so a selection that spans more than a few minutes of
+            // traffic names IDs that were already dropped. Rejecting the whole
+            // request for one of them threw away the lines that still existed.
+            let Some(line) = self
                 .lines
                 .iter()
                 .find(|line| line.id == id && matches_scope(line, source, workspace, session))
-                .ok_or_else(|| {
-                    RuntimeError::NotFound(
-                        "A selected log line is no longer in this log scope".to_owned(),
-                    )
-                })?;
+            else {
+                continue;
+            };
             writeln!(
                 output,
                 "{} [{}] {} {}",
@@ -247,6 +265,12 @@ impl LiveLogs {
                 line.text
             )
             .map_err(|_| RuntimeError::Unavailable)?;
+            exported += 1;
+        }
+        if exported == 0 {
+            return Err(RuntimeError::NotFound(
+                "None of the selected log lines are still in this log scope".to_owned(),
+            ));
         }
         Ok(output)
     }
@@ -516,6 +540,92 @@ mod tests {
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0]["correlation"]["phase"], "started");
         assert_eq!(updates[1]["correlation"]["phase"], "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn export_keeps_the_lines_that_are_still_retained() -> Result<()> {
+        let mut logs = LiveLogs::default();
+        let entry = |id: &str, timestamp: &str| {
+            json!({
+                "id": id, "callId": id, "timestamp": timestamp,
+                "kind": "tool", "toolName": "read_file", "resultCode": "SUCCESS",
+                "workspaceId": "project",
+            })
+        };
+        // Push the first lines out of the ring buffer, exactly like a long
+        // desktop session does while the renderer still holds all 30 000.
+        let total = MAX_LINES + 5;
+        let entries = (0..total)
+            .map(|index| entry(&format!("call-{index}"), "2026-01-01T00:00:00Z"))
+            .collect();
+        logs.record_work_log(entries);
+        let newest = logs.next_id - 1;
+        assert_eq!(logs.lines.len(), MAX_LINES);
+
+        // The desktop kept the evicted lines too, so its selection names them.
+        // Rejecting the whole request discarded the evidence it still had.
+        let copy = logs.export(Source::Mcp, Some("project"), None, vec![1, 2, newest])?;
+        assert_eq!(copy.lines().count(), 1);
+        assert!(copy.contains("read_file SUCCESS"));
+
+        // Nothing in the selection survives, so the user still needs to know
+        // that the export produced nothing instead of writing an empty file.
+        let error = logs
+            .export(Source::Mcp, Some("project"), None, vec![1, 2])
+            .expect_err("no retained line");
+        assert!(matches!(error, RuntimeError::NotFound(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn log_snapshot_reports_retained_tunnel_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let mut logs = LiveLogs::default();
+        // A popped-out viewer reads this snapshot before any live event, and
+        // `false` told it to hide the tunnel lines it had just received.
+        assert_eq!(logs.snapshot(&store)?["tunnelLogExists"], false);
+        logs.observe(&store, Some(TunnelPhase::Connected))?;
+        let snapshot = logs.snapshot(&store)?;
+        assert_eq!(snapshot["tunnelLogExists"], true);
+        assert_eq!(snapshot["lines"][0]["source"], "tunnel");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_log_cursor_reports_a_reset_and_replays_the_current_epoch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let mut logs = LiveLogs::default();
+        let entry = |id: &str, timestamp: &str, kind: &str| {
+            json!({
+                "id": id, "callId": id, "timestamp": timestamp,
+                "kind": kind, "toolName": "read_file", "resultCode": "SUCCESS",
+                "workspaceId": "project",
+            })
+        };
+        logs.record_work_log(vec![
+            entry("first", "2026-01-01T00:00:00Z", "tool"),
+            entry("second", "2026-01-01T00:00:01Z", "tool"),
+        ]);
+        let last_id = logs.next_id - 1;
+
+        // The renderer that just polled is still up to date with this process.
+        let current = logs.events(&store, None, Some(last_id))?;
+        assert!(current.get("reset").is_none());
+        assert!(current["lines"].as_array().expect("log payload").is_empty());
+
+        // A cursor at or past the next ID cannot come from this process, whose
+        // IDs restart at 1. Treating it as a normal incremental read returned
+        // an empty page forever, so the client never saw another line.
+        for cursor in [logs.next_id, logs.next_id + 41] {
+            let payload = logs.events(&store, None, Some(cursor))?;
+            assert_eq!(payload["reset"], true, "cursor {cursor}");
+            let lines = payload["lines"].as_array().expect("reset payload");
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[1]["id"], last_id);
+        }
         Ok(())
     }
 }

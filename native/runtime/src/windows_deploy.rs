@@ -16,6 +16,7 @@ pub use desktop_payload::remove_desktop_payload;
 pub(crate) use desktop_payload::{UpdateSlotIdentity, verify_update_slot};
 mod service;
 pub use crate::windows_process_authority::bundled_service_pin;
+use crate::windows_process_authority::pin_directories;
 pub use service::{configure_service, verify_service_payload};
 
 use crate::{
@@ -63,7 +64,6 @@ pub fn install(
             "Choose a dedicated application installation folder".to_owned(),
         ));
     }
-    require_idle(&root)?;
     let native = checked_subdirectory(&root, "native")?;
     let releases = checked_subdirectory(&native, "releases")?;
     let lock = OpenOptions::new()
@@ -76,6 +76,11 @@ pub fn install(
         .map_err(|_| RuntimeError::Conflict("Another lnwjud Setup is in progress".to_owned()))?;
     let release_root = releases.join(release);
     let full_desktop = source.join(desktop_payload::MANIFEST).try_exists()?;
+    // The verified release is read-only, so an install that finds it already
+    // there has nothing to write. Portable re-runs the extractor before every
+    // launch, and demanding idleness first turned a click on
+    // `lnwjud-Portable-*.exe` beside a tray-minimized Desktop or a live STDIO
+    // adapter into a fatal error instead of activating the running window.
     if release_root.exists() {
         if dunce::canonicalize(&release_root)? != release_root {
             return Err(invalid_payload());
@@ -88,6 +93,9 @@ pub fn install(
         }
         return Ok(release_root);
     }
+    // Staging a new release writes only into its own temporary directory; the
+    // running application keeps its current slot until the rename below.
+    require_idle(&root)?;
 
     let staging = tempfile::Builder::new()
         .prefix("setup-")
@@ -106,6 +114,21 @@ pub fn install(
     require_idle(&root)?;
     fs::rename(staging.path(), &release_root)?;
     Ok(release_root)
+}
+
+/// Remove the payload of a release slot that is no longer active. A superseded
+/// slot keeps its own payload manifest, so every file is re-verified against
+/// that manifest instead of a digest the installer would have to supply. A slot
+/// without a manifest is left untouched for the sweep to handle.
+pub fn prune_release(root: &Path, release: &str) -> Result<()> {
+    if !safe_release(release) {
+        return Err(invalid_payload());
+    }
+    let root = dunce::canonicalize(root)?;
+    require_idle(&root)?;
+    let release = root.join("native").join("releases").join(release);
+    let _release = pin_directories(&release)?;
+    desktop_payload::remove_manifested_payload(&release)
 }
 
 pub fn stop_running(root: &Path) -> Result<u32> {
@@ -180,7 +203,6 @@ pub fn activate_stdio(root: &Path, release: &str) -> Result<()> {
         return Err(invalid_payload());
     }
     let root = dunce::canonicalize(root)?;
-    require_idle(&root)?;
     let native = checked_subdirectory(&root, "native")?;
     let releases = checked_subdirectory(&native, "releases")?;
     let payload = releases.join(release);
@@ -198,7 +220,25 @@ pub fn activate_stdio(root: &Path, release: &str) -> Result<()> {
     let receipt_path = rollback.join(STDIO_RECEIPT);
     let launcher = root.join(STDIO_LAUNCHER);
     let current = read_small_file(&launcher, LAUNCHER_LIMIT)?;
-    let mut receipt = match read_stdio_receipt(&receipt_path)? {
+    let existing = read_stdio_receipt(&receipt_path)?;
+    let next = if portable {
+        portable_stdio_launcher(release)
+    } else {
+        stdio_launcher(release, legacy_desktop)
+    };
+    // Portable runs this activation before every launch. When Setup already
+    // recorded this release and the launcher still names it, there is nothing
+    // left to write, so a running Desktop or STDIO adapter must not turn a
+    // relaunch into the "close the existing app" fatal error.
+    if current.as_deref() == Some(next.as_bytes())
+        && existing
+            .as_ref()
+            .is_some_and(|receipt| receipt.releases.iter().any(|known| known == release))
+    {
+        return Ok(());
+    }
+    require_idle(&root)?;
+    let mut receipt = match existing {
         Some(receipt) => {
             check_stdio_state(&receipt, current.as_deref(), portable)?;
             receipt
@@ -216,11 +256,6 @@ pub fn activate_stdio(root: &Path, release: &str) -> Result<()> {
         let bytes = serde_json::to_vec(&receipt).map_err(|_| invalid_payload())?;
         replace_small_file(&rollback, &receipt_path, &bytes)?;
     }
-    let next = if portable {
-        portable_stdio_launcher(release)
-    } else {
-        stdio_launcher(release, legacy_desktop)
-    };
     if current.as_deref() != Some(next.as_bytes()) {
         replace_small_file(&root, &launcher, next.as_bytes())?;
     }
@@ -466,6 +501,103 @@ mod tests {
         );
         restore_stdio(&root)?;
         assert!(!launcher.exists());
+        Ok(())
+    }
+
+    /// An image named like the runtime under `root` makes `require_idle`
+    /// refuse exactly the way a running tray app or STDIO adapter does.
+    struct BusyImage {
+        child: std::process::Child,
+    }
+
+    impl Drop for BusyImage {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn spawn_busy_image(root: &Path) -> Result<BusyImage> {
+        let system = std::env::var_os("SystemRoot").ok_or(RuntimeError::Unavailable)?;
+        let busy = root.join("busy");
+        fs::create_dir_all(&busy)?;
+        let image = busy.join(EXECUTABLES[0]);
+        fs::copy(PathBuf::from(system).join("System32").join("ping.exe"), &image)?;
+        let busy = BusyImage {
+            child: std::process::Command::new(&image)
+                .args(["-n", "120", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if require_idle(root).is_err() {
+                return Ok(busy);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err(RuntimeError::Conflict(
+            "The busy image never appeared in the process snapshot".to_owned(),
+        ))
+    }
+
+    fn wait_until_idle(root: &Path) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if require_idle(root).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        require_idle(root)
+    }
+
+    #[test]
+    fn a_recorded_release_reactivates_without_stopping_the_running_portable_app() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("payload");
+        let root = fixture.path().join("portable");
+        fs::create_dir(&source)?;
+        fs::create_dir(&root)?;
+        fs::write(source.join(EXECUTABLES[0]), b"runtime payload")?;
+        fs::write(source.join(EXECUTABLES[1]), b"desktop payload")?;
+        let runtime_sha = hex::encode(Sha256::digest(b"runtime payload"));
+        let desktop_sha = hex::encode(Sha256::digest(b"desktop payload"));
+        let release = "6.0.4";
+        let newer = "6.0.4-next";
+        fs::write(root.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
+        let installed = install(&source, &root, release, &runtime_sha, &desktop_sha)?;
+        activate_stdio(&root, release)?;
+        assert_eq!(
+            fs::read(root.join(STDIO_LAUNCHER))?,
+            portable_stdio_launcher(release).as_bytes()
+        );
+
+        let busy = spawn_busy_image(&root)?;
+        // Extractors re-run the payload installation before every launch, so
+        // the recorded release must not need a stopped app to activate again.
+        assert_eq!(
+            install(&source, &root, release, &runtime_sha, &desktop_sha)?,
+            installed
+        );
+        activate_stdio(&root, release)?;
+        assert_eq!(
+            fs::read(root.join(STDIO_LAUNCHER))?,
+            portable_stdio_launcher(release).as_bytes()
+        );
+        // A release that is not installed yet still needs the app to close
+        // before it may be staged and renamed into place.
+        assert!(install(&source, &root, newer, &runtime_sha, &desktop_sha).is_err());
+        assert!(!installed.with_file_name(newer).exists());
+
+        drop(busy);
+        wait_until_idle(&root)?;
+        assert_eq!(
+            install(&source, &root, newer, &runtime_sha, &desktop_sha)?,
+            installed.with_file_name(newer)
+        );
         Ok(())
     }
 }

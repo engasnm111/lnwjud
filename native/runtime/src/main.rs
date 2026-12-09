@@ -49,7 +49,7 @@ struct Args {
     #[arg(
         long = "data-path",
         env = "LNWJUD_DATA_PATH",
-        required_unless_present_any = ["discover_legacy_profiles", "discover_windows_installations", "initialize_desktop_profile", "install_windows_payload", "remove_windows_desktop_payload", "activate_windows_stdio", "restore_windows_stdio", "check_windows_install_idle", "stop_windows_install_processes", "clean_windows_legacy_update_cache", "describe_windows_containment", "verify_windows_containment", "install_windows_containment", "uninstall_windows_containment", "mcp_stdio"]
+        required_unless_present_any = ["discover_legacy_profiles", "discover_windows_installations", "initialize_desktop_profile", "install_windows_payload", "remove_windows_desktop_payload", "prune_windows_release", "activate_windows_stdio", "restore_windows_stdio", "check_windows_install_idle", "stop_windows_install_processes", "clean_windows_legacy_update_cache", "describe_windows_containment", "verify_windows_containment", "install_windows_containment", "uninstall_windows_containment", "mcp_stdio"]
     )]
     data_path: Option<PathBuf>,
     #[arg(long, env = "LNWJUD_WORKSPACE")]
@@ -95,6 +95,8 @@ struct Args {
     remove_windows_desktop_payload: Option<PathBuf>,
     #[arg(long, requires = "remove_windows_desktop_payload")]
     manifest_sha: Option<String>,
+    #[arg(long, requires = "release_id")]
+    prune_windows_release: Option<PathBuf>,
     #[arg(long, requires = "release_id")]
     activate_windows_stdio: Option<PathBuf>,
     #[arg(long)]
@@ -202,6 +204,21 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         {
             let _ = root;
             return Err("Removing an installed Windows desktop requires Windows".into());
+        }
+    }
+    if let Some(root) = args.prune_windows_release {
+        #[cfg(windows)]
+        {
+            lnwjud_runtime::windows_deploy::prune_release(
+                &root,
+                &args.release_id.ok_or("Missing release identity")?,
+            )?;
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = root;
+            return Err("Pruning an installed Windows release requires Windows".into());
         }
     }
     if let Some(payload) = args.install_windows_payload {

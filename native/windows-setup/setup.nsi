@@ -24,6 +24,9 @@ Unicode true
 !endif
 !define UNINSTALL_KEY "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_ID}"
 !define LOCATION_KEY "SOFTWARE\${PRODUCT_ID}"
+; Compared against `$INSTDIR` in `.onInit` to tell an explicit `/D=` target from
+; the profile NSIS would have used anyway.
+!define DEFAULT_INSTALL_DIR "$LOCALAPPDATA\Programs\lnwjud"
 !define RELEASE_SUBDIR "native\releases\${RELEASE_ID}"
 !define WEBVIEW2_KEY "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 !ifdef DESKTOP_PAYLOAD
@@ -54,7 +57,7 @@ VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "CompanyName" "lnwjud"
 VIAddVersionKey "LegalCopyright" "lnwjud contributors (MIT License)"
-InstallDir "$LOCALAPPDATA\Programs\lnwjud"
+InstallDir "${DEFAULT_INSTALL_DIR}"
 !ifdef FIXTURE_INSTALL_DIR
   SetCompressor /SOLID zlib
 !else
@@ -75,6 +78,7 @@ Var RegistryView
 Var LegacyPath
 Var LegacyVersion
 Var Receipt
+Var ReceiptCreated
 Var Programs
 Var DesktopFolder
 Var Mutex
@@ -201,6 +205,7 @@ Function .onInit
   !insertmacro OwnSetup
   StrCpy $Scope "user"
   StrCpy $RegistryView "64"
+  StrCpy $ReceiptCreated "no"
   ; Capture /D before either the fixture or registry can change $INSTDIR.
   StrCpy $UpdateRoot ""
   StrCpy $LegacyUpdaterRelaunch "no"
@@ -239,7 +244,11 @@ Function .onInit
       ${GetOptions} $0 "/allusers" $1
       ${IfNot} ${Errors}
         StrCpy $Scope "all"
-        StrCpy $INSTDIR "$PROGRAMFILES64\lnwjud"
+        ; `/D=` is an explicit target and must survive `/allusers`; only the
+        ; folder NSIS would have picked on its own moves to Program Files.
+        ${If} $INSTDIR == "${DEFAULT_INSTALL_DIR}"
+          StrCpy $INSTDIR "$PROGRAMFILES64\lnwjud"
+        ${EndIf}
       ${EndIf}
     ${EndIf}
     IfSilent skip_setup_language
@@ -390,6 +399,41 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; A release slot is installer-owned only where Setup itself wrote a file: the
+; runtime image, the legacy `lnwjud-native.exe` and the two license files.
+; Everything inside `desktop\` is proven by the slot's own payload manifest, and
+; only `--prune-windows-release` reads that manifest - so this sweep never
+; recurses into the tree. `RMDir /r` on the slot root or on `desktop\` deleted a
+; user file the fixture plants beside the payload, and a rollback then failed
+; its own "outside the package inventory" assertion; a non-recursive `RMDir`
+; leaves both the file and its folder in place. `desktop-manifest.json` stays
+; too: a sweep that could not delete a locked payload file must leave the
+; manifest for the next attempt to verify against.
+!macro RemoveSlotPayload slot
+  Delete "${slot}\lnwjud-runtime.exe"
+  Delete "${slot}\lnwjud-native.exe"
+  Delete "${slot}\LICENSE-lnwjud.txt"
+  Delete "${slot}\LICENSE-Prompt.txt"
+  RMDir "${slot}\desktop"
+  RMDir "${slot}"
+!macroend
+
+; A failed attempt that created the uninstall receipt must not leave it behind.
+; It describes an installation that does not exist, and `have_backup` refuses
+; every later retry that picks a different scope or registry view - so the
+; directory could never be installed again. The STDIO receipt goes with it:
+; `RestoreAttemptFile` already put the launcher back, so nothing references it.
+!macro DiscardAttemptReceipt
+  ${If} $ReceiptCreated == "yes"
+    ClearErrors
+    Delete "$Receipt"
+    Delete "$Receipt.new"
+    RMDir /r "$INSTDIR\native\rollback"
+    ClearErrors
+    StrCpy $ReceiptCreated "no"
+  ${EndIf}
+!macroend
+
 Section "Install lnwjud"
   StrCpy $FailureStep "initialization"
   StrCpy $SetupLog "$TEMP\lnwjud-setup.log"
@@ -484,6 +528,7 @@ Section "Install lnwjud"
 
   StrCpy $Receipt "$INSTDIR\native\rollback.ini"
   IfFileExists "$Receipt" have_backup
+  StrCpy $ReceiptCreated "yes"
   ClearErrors
   CreateDirectory "$INSTDIR\native\rollback"
   WriteINIStr "$Receipt.new" "Install" "Path" "$INSTDIR"
@@ -620,14 +665,30 @@ Section "Install lnwjud"
     !ifdef CONTAINMENT_EXE
       !ifndef FIXTURE_INSTALL_DIR
         ${If} $Scope == "all"
-          StrCpy $FailureStep "configure Windows containment service"
-          nsExec::ExecToStack '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --install-windows-containment "$INSTDIR" --containment-source "${CONTAINMENT_SOURCE}"'
-          Pop $0
-          Pop $1
-          StrCmp $0 "0" containment_installed
-          !insertmacro SetupTrace "install-windows-containment exit code $0: $1"
-          Goto revert_activation
-          containment_installed:
+          ; The bundled service refuses any root outside a protected Program
+          ; Files directory, and the directory page still lets a per-machine
+          ; install pick one. Skipping enrollment keeps that install working
+          ; without the service - the same posture a per-user install has -
+          ; instead of failing after every other activation step succeeded.
+          StrLen $6 "$PROGRAMFILES64\"
+          StrCpy $7 $INSTDIR $6
+          ${If} $7 == "$PROGRAMFILES64\"
+            StrCpy $FailureStep "configure Windows containment service"
+            nsExec::ExecToStack '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --install-windows-containment "$INSTDIR" --containment-source "${CONTAINMENT_SOURCE}"'
+            Pop $0
+            Pop $1
+            StrCmp $0 "0" containment_installed
+            !insertmacro SetupTrace "install-windows-containment exit code $0: $1"
+            Goto revert_activation
+            containment_installed:
+            ClearErrors
+            WriteINIStr "$Receipt" "Install" "Containment" "yes"
+          ${Else}
+            !insertmacro SetupTrace "Windows containment service skipped: $INSTDIR is outside $PROGRAMFILES64"
+            ClearErrors
+            WriteINIStr "$Receipt" "Install" "Containment" "no"
+          ${EndIf}
+          ClearErrors
         ${EndIf}
       !endif
     !endif
@@ -669,6 +730,7 @@ Section "Install lnwjud"
     ${EndIf}
     Delete "$Programs\lnwjud-native-pending.lnk"
     Delete "$DesktopFolder\lnwjud-native-pending.lnk"
+    !insertmacro DiscardAttemptReceipt
     !insertmacro SetupTrace "Previous activation restored"
     Goto setup_failed
   attempt_restore_failed:
@@ -678,6 +740,7 @@ Section "Install lnwjud"
     SetErrorLevel 6
     Abort
   setup_failed:
+    !insertmacro DiscardAttemptReceipt
     !insertmacro SetupTrace "Setup failed: $FailureStep"
     IfSilent +2
     MessageBox MB_ICONSTOP|MB_OK "$(SetupFailed)$\r$\n$FailureStep$\r$\n$SetupLog"
@@ -685,6 +748,37 @@ Section "Install lnwjud"
     Abort
   setup_done:
     !insertmacro SetupTrace "Activation completed: ${RELEASE_ID}"
+    ; Every step that can still refuse has passed, so superseded slots are now
+    ; dead weight: the MCP launcher, the shortcuts and the registered
+    ; uninstaller all belong to ${RELEASE_ID}. Keep exactly that slot, and the
+    ; staging directory a killed earlier Setup left behind goes with the rest.
+    FindFirst $4 $5 "$INSTDIR\native\releases\*.*"
+    prune_slots:
+      StrCmp $5 "" prune_slots_done
+      ; NSIS `FindFirst` returns `.` and `..`, and `RMDir /r
+      ; "$INSTDIR\native\releases\.."` deletes the whole `native\` tree -
+      ; including the setup log written one line above and the release that was
+      ; just activated - while Setup still exits 0.
+      StrCmp $5 "." prune_slots_next
+      StrCmp $5 ".." prune_slots_next
+      StrCmp $5 "${RELEASE_ID}" prune_slots_next
+      ; A superseded slot carries its own payload manifest, so the runtime
+      ; deletes exactly the files that manifest vouches for and leaves anything
+      ; a user kept in `desktop\` alone. A locked file only postpones the
+      ; cleanup: the listing below still removes what it owns, and the next
+      ; activation retries the payload.
+      nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --prune-windows-release "$INSTDIR" --release-id $5'
+      Pop $0
+      Pop $1
+      StrCmp $0 "0" prune_slots_pruned
+        !insertmacro SetupTrace "prune-windows-release $5 exit code $0: $1"
+      prune_slots_pruned:
+      !insertmacro RemoveSlotPayload "$INSTDIR\native\releases\$5"
+      prune_slots_next:
+      FindNext $4 $5
+      Goto prune_slots
+    prune_slots_done:
+    FindClose $4
     !ifndef FIXTURE_INSTALL_DIR
       StrCpy $0 $LegacyVersion 2
       ${If} $0 == "5."
@@ -756,24 +850,25 @@ Section "Uninstall"
     IfFileExists "$INSTDIR\native\rollback\desktop\lnwjud.lnk" +2
     Goto rollback_failed
   ${EndIf}
+  ; Every step that can still refuse - a running writer, a locked payload
+  ; file - runs while the registration and the Autostart value exist, so the
+  ; user can close the application and retry from Apps & Features.
   ClearErrors
-  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "lnwjud"
-  ${IfNot} ${Errors}
-    StrLen $1 '$\"$INSTDIR\'
-    StrCpy $2 $0 $1
-    ${If} $2 == '$\"$INSTDIR\'
-      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "lnwjud"
-    ${EndIf}
-  ${EndIf}
-  ClearErrors
+  nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --check-windows-install-idle "$INSTDIR"'
+  Pop $0
+  StrCmp $0 "0" 0 rollback_failed
   nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --restore-windows-stdio "$INSTDIR"'
   Pop $0
   StrCmp $0 "0" 0 rollback_failed
   !ifdef CONTAINMENT_EXE
     !ifndef FIXTURE_INSTALL_DIR
       ReadINIStr $0 "$Receipt" "Install" "Legacy"
+      ; A per-machine install outside Program Files never enrolled the service,
+      ; so `configure_service` would refuse this root and block the uninstall.
+      ReadINIStr $3 "$Receipt" "Install" "Containment"
       ${If} $Scope == "all"
       ${AndIf} $0 == "no"
+      ${AndIf} $3 != "no"
         nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --uninstall-windows-containment "$INSTDIR"'
         Pop $0
         ${If} $0 != "0"
@@ -784,29 +879,79 @@ Section "Uninstall"
       ${EndIf}
     !endif
   !endif
-  ClearErrors
-  !insertmacro Rollback
-  IfErrors rollback_failed
   !ifdef DESKTOP_PAYLOAD
+    ; `lnwjud-runtime.exe` sits outside `desktop\`, so removing the payload is
+    ; safe before Rollback drops the Apps & Features entry. A locked file must
+    ; abort with the registration still present.
     IfFileExists "$INSTDIR\${RELEASE_SUBDIR}\desktop-manifest.json" 0 desktop_cleanup_done
     nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --remove-windows-desktop-payload "$INSTDIR" --release-id ${RELEASE_ID} --manifest-sha ${DESKTOP_SHA}'
     Pop $0
     StrCmp $0 "0" 0 rollback_failed
     desktop_cleanup_done:
+    ; Superseded slots keep their own payload manifests, and the active runtime
+    ; is still on disk, so each one is verified before the sweep deletes that
+    ; runtime image. A locked file aborts here, while Apps & Features still
+    ; lists the product and the user can close the application and retry.
+    FindFirst $4 $5 "$INSTDIR\native\releases\*.*"
+    desktop_cleanup_slots:
+      StrCmp $5 "" desktop_cleanup_slots_done
+      StrCmp $5 "." desktop_cleanup_slots_next
+      StrCmp $5 ".." desktop_cleanup_slots_next
+      StrCmp $5 "${RELEASE_ID}" desktop_cleanup_slots_next
+      nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --prune-windows-release "$INSTDIR" --release-id $5'
+      Pop $0
+      Pop $1
+      StrCmp $0 "0" 0 rollback_failed
+      desktop_cleanup_slots_next:
+      FindNext $4 $5
+      Goto desktop_cleanup_slots
+    desktop_cleanup_slots_done:
+    FindClose $4
   !else
     Delete "$INSTDIR\${RELEASE_SUBDIR}\lnwjud-native.exe"
   !endif
-  Delete "$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe"
-  Delete "$INSTDIR\${RELEASE_SUBDIR}\LICENSE-lnwjud.txt"
-  Delete "$INSTDIR\${RELEASE_SUBDIR}\LICENSE-Prompt.txt"
-  RMDir "$INSTDIR\${RELEASE_SUBDIR}"
+  ; Nothing below can be refused by a running payload, so only now drop the
+  ; startup entry and the registration/shortcuts.
+  ClearErrors
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "lnwjud"
+  ${IfNot} ${Errors}
+    StrLen $1 '$\"$INSTDIR\'
+    StrCpy $2 $0 $1
+    ${If} $2 == '$\"$INSTDIR\'
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "lnwjud"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+  !insertmacro Rollback
+  IfErrors rollback_failed
+  ; A 6.0.x upgrade leaves the slot it replaced on disk, so deleting only
+  ; ${RELEASE_SUBDIR} would orphan ~100 MB per upgrade plus `native\` itself.
+  FindFirst $4 $5 "$INSTDIR\native\releases\*.*"
+  remove_slots:
+    StrCmp $5 "" remove_slots_done
+    StrCmp $5 "." remove_slots_next
+    StrCmp $5 ".." remove_slots_next
+    !insertmacro RemoveSlotPayload "$INSTDIR\native\releases\$5"
+    remove_slots_next:
+    FindNext $4 $5
+    Goto remove_slots
+  remove_slots_done:
+  FindClose $4
   Delete "$INSTDIR\native\rollback\lnwjud.lnk"
   Delete "$INSTDIR\native\rollback\desktop\lnwjud.lnk"
   RMDir "$INSTDIR\native\rollback\desktop"
   Delete "$INSTDIR\native\rollback\stdio-launcher.json"
   Delete "$Receipt"
   RMDir "$INSTDIR\native\rollback"
+  Delete "$INSTDIR\native\setup.lock"
+  Delete "$INSTDIR\native\setup-last.log"
+  RMDir "$INSTDIR\native\releases"
+  RMDir "$INSTDIR\native"
   Delete "$INSTDIR\uninstall-native.exe"
+  ; `lnwjud-mcp-stdio.cmd` stays: `--restore-windows-stdio` already put back the
+  ; launcher this installation replaced, and a legacy 5.x directory still owns
+  ; its files. `RMDir` only succeeds once nothing else is left inside.
+  RMDir "$INSTDIR"
   Goto rollback_done
 
   rollback_failed:

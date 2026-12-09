@@ -1,0 +1,192 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+const read = (relative: string): string => readFileSync(new URL(`../../${relative}`, import.meta.url), 'utf8');
+
+/** Slice one NSIS section so an ordering assertion cannot be satisfied by the installer half. */
+function section(source: string, header: string): string {
+  const start = source.indexOf(header);
+  expect(start, `${header} is missing`).toBeGreaterThanOrEqual(0);
+  const end = source.indexOf('SectionEnd', start);
+  expect(end, `${header} is unterminated`).toBeGreaterThan(start);
+  return source.slice(start, end);
+}
+
+function between(source: string, start: string, end: string): string {
+  const from = source.indexOf(start);
+  expect(from, `${start} is missing`).toBeGreaterThanOrEqual(0);
+  const to = source.indexOf(end, from + start.length);
+  expect(to, `${end} is missing after ${start}`).toBeGreaterThan(from);
+  return source.slice(from, to);
+}
+
+function ordered(block: string, markers: string[]): void {
+  let previous = -1;
+  for (const marker of markers) {
+    const index = block.indexOf(marker);
+    expect(index, `${marker} is missing`).toBeGreaterThanOrEqual(0);
+    expect(index, `${marker} must run after the preceding step`).toBeGreaterThan(previous);
+    previous = index;
+  }
+}
+
+describe('Windows Setup uninstall', () => {
+  const setup = read('native/windows-setup/setup.nsi');
+  const install = section(setup, 'Section "Install lnwjud"');
+  const uninstall = section(setup, 'Section "Uninstall"');
+
+  it('keeps the registration and Autostart value until every refusing step has passed', () => {
+    // A live writer (idle check, STDIO restore) or a locked payload file used to
+    // abort the uninstall after the Run value and the Apps & Features entry were
+    // already gone, leaving no way to close the application and retry.
+    ordered(uninstall, [
+      '--check-windows-install-idle',
+      '--restore-windows-stdio',
+      '--remove-windows-desktop-payload',
+      '--prune-windows-release',
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "lnwjud"',
+      '!insertmacro Rollback',
+    ]);
+    const refusal = uninstall.indexOf('--remove-windows-desktop-payload');
+    const rollback = uninstall.indexOf('!insertmacro Rollback');
+    expect(uninstall.slice(refusal, rollback)).toContain('rollback_failed');
+  });
+
+  it('removes every release slot instead of only the one this uninstaller was built for', () => {
+    // Each upgrade stages a new `native\releases\<id>\` slot next to the old
+    // one, and Uninstall only deleted ${RELEASE_SUBDIR}, so every superseded
+    // slot survived forever along with `native\setup.lock` and `native\`.
+    expect(uninstall).not.toContain('RMDir "$INSTDIR\\${RELEASE_SUBDIR}"');
+    ordered(uninstall, [
+      'FindFirst $4 $5 "$INSTDIR\\native\\releases\\*.*"',
+      '!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"',
+      'Delete "$INSTDIR\\native\\setup.lock"',
+      'Delete "$INSTDIR\\native\\setup-last.log"',
+      'RMDir "$INSTDIR\\native\\releases"',
+      'RMDir "$INSTDIR\\native"',
+      'RMDir "$INSTDIR"',
+    ]);
+    // The restored STDIO launcher and any legacy 5.x file must survive, so the
+    // removal of the installation folder cannot be recursive.
+    expect(uninstall).not.toContain('RMDir /r "$INSTDIR"');
+  });
+
+  it('skips the `.` and `..` entries that FindFirst returns in every release-slot sweep', () => {
+    // NSIS `FindFirst` returns `.` and `..`. The prune step deleted
+    // "$INSTDIR\native\releases\.." - the entire `native\` tree, including the
+    // setup log written one line earlier - and the installer still exited 0, so
+    // verify-native-windows-setup.ps1 failed on a successful installation.
+    const sweeps = [
+      ...setup.matchAll(/FindFirst \$4 \$5 "\$INSTDIR\\native\\releases\\\*\.\*"/g),
+    ]
+      .map((match) => match.index)
+      .filter((index): index is number => index !== undefined);
+    expect(sweeps.length, 'no release-slot sweep found').toBeGreaterThanOrEqual(3);
+    for (const start of sweeps) {
+      const findNext = setup.indexOf('FindNext $4 $5', start);
+      expect(findNext, 'the sweep never advances').toBeGreaterThan(start);
+      const body = setup.slice(start, findNext);
+      const destructive = [
+        body.indexOf('!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"'),
+        body.indexOf('--prune-windows-release'),
+      ].filter((index) => index >= 0);
+      expect(destructive.length, 'the sweep neither prunes nor deletes a slot').toBeGreaterThan(0);
+      const first = Math.min(...destructive);
+      expect(body.indexOf('StrCmp $5 "."'), 'the sweep deletes `.`').toBeGreaterThanOrEqual(0);
+      expect(body.indexOf('StrCmp $5 ".."'), 'the sweep deletes `..`').toBeGreaterThanOrEqual(0);
+      expect(body.indexOf('StrCmp $5 "."')).toBeLessThan(first);
+      expect(body.indexOf('StrCmp $5 ".."')).toBeLessThan(first);
+    }
+  });
+
+  it('deletes only the package-owned paths of a slot instead of recursing into the slot root', () => {
+    // `RMDir /r` on the slot root also deleted a user file that lived beside the
+    // payload, so a rollback failed its own "outside the package inventory"
+    // assertion. A slot may only lose exactly what Setup wrote into it, and the
+    // `desktop\` payload is owned by the runtime that verifies its manifest.
+    const remove = between(setup, '!macro RemoveSlotPayload', '!macroend');
+    expect([...remove.matchAll(/RMDir \/r /g)]).toEqual([]);
+    for (const owned of [
+      'Delete "${slot}\\lnwjud-runtime.exe"',
+      'Delete "${slot}\\lnwjud-native.exe"',
+      'Delete "${slot}\\LICENSE-lnwjud.txt"',
+      'Delete "${slot}\\LICENSE-Prompt.txt"',
+      // Non-recursive: a surviving user file keeps the folder, and that is fine.
+      'RMDir "${slot}\\desktop"',
+      'RMDir "${slot}"',
+    ]) {
+      expect(remove, `${owned} is missing`).toContain(owned);
+    }
+    // The manifest is the inventory itself: if a file could not be deleted, it
+    // has to survive so the next attempt can still verify against it.
+    expect(remove).not.toContain('desktop-manifest.json');
+    // A slot with a payload tree is only swept after the runtime proves its
+    // files, in both the installer prune and the uninstaller cleanup.
+    expect(setup).not.toContain('RMDir /r "$INSTDIR\\native\\releases\\$5"');
+    expect([...setup.matchAll(/!insertmacro RemoveSlotPayload /g)].length).toBe(2);
+    ordered(uninstall, ['--prune-windows-release', '!insertmacro RemoveSlotPayload']);
+  });
+
+  it('prunes superseded slots only once the activated release can no longer be reverted', () => {
+    ordered(install, [
+      '--install-windows-containment',
+      'revert_activation:',
+      'setup_done:',
+      'StrCmp $5 "${RELEASE_ID}" prune_slots_next',
+      '--prune-windows-release',
+      '!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"',
+    ]);
+  });
+
+  it('discards a receipt it created itself when the attempt is reverted', () => {
+    // The receipt records the scope and registry view of an installation that
+    // was never created, and `have_backup` then refuses every retry that picks
+    // different ones - so the folder could never be installed again.
+    const discard = between(setup, '!macro DiscardAttemptReceipt', '!macroend');
+    expect(discard).toContain('${If} $ReceiptCreated == "yes"');
+    expect(discard).toContain('Delete "$Receipt"');
+    expect(discard).toContain('RMDir /r "$INSTDIR\\native\\rollback"');
+
+    // Marked only on the branch that had to create the receipt.
+    ordered(install, [
+      'IfFileExists "$Receipt" have_backup',
+      'StrCpy $ReceiptCreated "yes"',
+      'WriteINIStr "$Receipt.new" "Install" "Path" "$INSTDIR"',
+    ]);
+    expect(between(install, 'revert_activation:', 'setup_failed:')).toContain(
+      '!insertmacro DiscardAttemptReceipt',
+    );
+    expect(between(install, 'setup_failed:', 'setup_done:')).toContain(
+      '!insertmacro DiscardAttemptReceipt',
+    );
+  });
+
+  it('keeps an explicit /D= target for /allusers and skips the service outside Program Files', () => {
+    // `/allusers` used to overwrite `$INSTDIR` unconditionally, discarding /D=.
+    expect(setup).toContain('!define DEFAULT_INSTALL_DIR "$LOCALAPPDATA\\Programs\\lnwjud"');
+    expect(setup).toContain('InstallDir "${DEFAULT_INSTALL_DIR}"');
+    ordered(between(setup, 'Function .onInit', 'FunctionEnd'), [
+      '${GetOptions} $0 "/allusers" $1',
+      '${If} $INSTDIR == "${DEFAULT_INSTALL_DIR}"',
+      'StrCpy $INSTDIR "$PROGRAMFILES64\\lnwjud"',
+    ]);
+
+    // `configure_service` refuses any root outside Program Files, so enrollment
+    // has to skip that directory instead of aborting the whole activation.
+    ordered(install, [
+      'StrCpy $7 $INSTDIR $6',
+      '${If} $7 == "$PROGRAMFILES64\\"',
+      '--install-windows-containment',
+      'WriteINIStr "$Receipt" "Install" "Containment" "yes"',
+      'WriteINIStr "$Receipt" "Install" "Containment" "no"',
+    ]);
+
+    // Uninstall has to match: `--uninstall-windows-containment` calls the same
+    // `configure_service`, which would refuse the root and block the uninstall.
+    ordered(uninstall, [
+      'ReadINIStr $3 "$Receipt" "Install" "Containment"',
+      '${AndIf} $3 != "no"',
+      '--uninstall-windows-containment',
+    ]);
+  });
+});

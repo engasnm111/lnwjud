@@ -18,6 +18,7 @@ use crate::{
 use super::backup;
 
 const PENDING: &str = "native-restore-pending.json";
+const REJECTED: &str = "native-restore-pending.rejected.json";
 const APPLIED: &str = "native_completed_backup_restore";
 const MARKER_LIMIT: u64 = 4096;
 
@@ -118,8 +119,13 @@ pub(super) fn schedule(
 
 pub(super) fn apply_pending(profile: &Path) -> Result<()> {
     let marker = profile.join(PENDING);
-    let Some(restore) = pending(&marker)? else {
-        return Ok(());
+    let restore = match pending(&marker) {
+        Ok(Some(restore)) => restore,
+        Ok(None) => return Ok(()),
+        // A marker that cannot be read or parsed can never become valid, and
+        // leaving it in place would block every future inspect()/schedule().
+        Err(error) if unsalvageable(&error) => return quarantine(profile),
+        Err(error) => return Err(error),
     };
     // The profile owner lock does not cover independent Engineering CLI
     // processes. Hold the same exclusive fence used by application updates.
@@ -127,25 +133,33 @@ pub(super) fn apply_pending(profile: &Path) -> Result<()> {
     let database_path = profile.join(DATABASE_NAME);
     let mut live = open_database(&database_path, false)?;
     let id = restore.id.to_string();
-    let staged_path = stage_path(profile, restore.id);
-    if setting_from(&live, APPLIED)?.as_deref() != Some(id.as_str()) {
+    let applied = setting_from(&live, APPLIED)?.as_deref() == Some(id.as_str());
+    let staged_path = if applied {
+        stage_path(profile, restore.id)
+    } else {
+        // Active goals, jobs and writers can settle, so their conflict keeps the
+        // marker for the next start instead of discarding the scheduled restore.
         ensure_quiescent(&live)?;
-        if digest(&mut open_regular(&staged_path)?)? != restore.sha256 {
-            return Err(invalid_marker());
-        }
-        let profile_id = setting_from(&live, backup::ORIGIN)?.ok_or_else(invalid_marker)?;
-        let snapshot = open_database(&staged_path, true)?;
-        verify_source(&snapshot, &profile_id)?;
-        if setting_from(&snapshot, APPLIED)?.as_deref() != Some(id.as_str()) {
-            return Err(invalid_marker());
-        }
+        let (staged_path, snapshot) = match verified_staged(profile, &live, &restore) {
+            Ok(verified) => verified,
+            // The staged copy is a fixed property of the files on disk; a copy
+            // that is missing, changed or foreign never becomes applicable.
+            Err(error) if unsalvageable(&error) => return quarantine(profile),
+            Err(error) => return Err(error),
+        };
         let candidate = NamedTempFile::new_in(profile)?;
         let mut target = Connection::open(candidate.path())?;
         migration::snapshot(&snapshot, &mut target)?;
         migration::verify_backup(&target)?;
-        // The OS credential store is outside SQLite and may have changed since the backup.
+        // The OS credential store is outside SQLite and may have changed since
+        // the backup. The watcher token locator must keep pointing at the live
+        // credential, not at one the snapshot no longer has.
         let settings = target.transaction()?;
-        for key in [crate::tunnel_credentials::ID, "native_openai_tunnel_key"] {
+        for key in [
+            crate::tunnel_credentials::ID,
+            "native_openai_tunnel_key",
+            crate::watcher::TOKEN_SETTING,
+        ] {
             if let Some(value) = setting_from(&live, key)? {
                 write_setting(&settings, key, &value)?;
             } else {
@@ -158,14 +172,38 @@ pub(super) fn apply_pending(profile: &Path) -> Result<()> {
         if setting_from(&live, APPLIED)?.as_deref() != Some(id.as_str()) {
             return Err(invalid_marker());
         }
-    }
-    match fs::remove_file(staged_path) {
+        staged_path
+    };
+    match fs::remove_file(&staged_path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     fs::remove_file(marker)?;
     Ok(())
+}
+
+/// Verifies the staged copy against the scheduled restore.
+///
+/// Returns the staged path with its verified snapshot so `apply_pending` has a
+/// single place that decides when the staged file and the marker are removed.
+fn verified_staged(
+    profile: &Path,
+    live: &Connection,
+    restore: &PendingRestore,
+) -> Result<(PathBuf, Connection)> {
+    let staged_path = stage_path(profile, restore.id);
+    if digest(&mut open_regular(&staged_path)?)? != restore.sha256 {
+        return Err(invalid_marker());
+    }
+    let id = restore.id.to_string();
+    let profile_id = setting_from(live, backup::ORIGIN)?.ok_or_else(invalid_marker)?;
+    let snapshot = open_database(&staged_path, true)?;
+    verify_source(&snapshot, &profile_id)?;
+    if setting_from(&snapshot, APPLIED)?.as_deref() != Some(id.as_str()) {
+        return Err(invalid_marker());
+    }
+    Ok((staged_path, snapshot))
 }
 
 fn current_origin(store: &Store) -> Result<String> {
@@ -302,12 +340,56 @@ fn valid_digest(value: &str) -> bool {
 }
 
 fn reject_pending(profile: &Path) -> Result<()> {
-    match fs::symlink_metadata(profile.join(PENDING)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+    let marker = profile.join(PENDING);
+    let restore = match pending(&marker) {
+        Ok(Some(restore)) => restore,
+        Ok(None) => return Ok(()),
+        // An unreadable marker can never be applied, so it must not block new
+        // restores for the lifetime of the profile.
+        Err(error) if unsalvageable(&error) => return quarantine(profile),
+        Err(error) => return Err(error),
+    };
+    match fs::symlink_metadata(stage_path(profile, restore.id)) {
         Ok(_) => Err(RuntimeError::Conflict(
             "A backup restore is already scheduled".to_owned(),
         )),
+        // Without its staged copy the marker is only a permanent lock.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => quarantine(profile),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Moves an unusable pending marker aside instead of leaving it in place.
+///
+/// The marker is kept next to the profile as evidence, but no longer blocks
+/// `inspect()` or `schedule()`. A previously quarantined marker is replaced so
+/// repeated rejections stay deterministic on Windows, where renaming onto an
+/// existing file fails.
+fn quarantine(profile: &Path) -> Result<()> {
+    let rejected = profile.join(REJECTED);
+    match fs::remove_file(&rejected) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    match fs::rename(profile.join(PENDING), &rejected) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Reports whether a failure can never be repaired by a later startup.
+///
+/// `ensure_quiescent` and the mutation gate report conflicts that settle once
+/// goals, jobs and writers finish, so callers check them before reaching this
+/// predicate. Everything else this module can observe about a staged restore is
+/// a fixed property of the bytes on disk.
+fn unsalvageable(error: &RuntimeError) -> bool {
+    match error {
+        RuntimeError::Conflict(_) => true,
+        RuntimeError::Io(error) => error.kind() == io::ErrorKind::NotFound,
+        _ => false,
     }
 }
 
@@ -363,6 +445,13 @@ mod tests {
             let database = host.state.connection()?;
             write_setting(&database, "restore-fixture", "after backup")?;
             write_setting(&database, crate::tunnel_credentials::ID, "current-identity")?;
+            // The watcher credential itself lives in the OS store; the setting
+            // only locates it, and the snapshot predates this token.
+            write_setting(
+                &database,
+                crate::watcher::TOKEN_SETTING,
+                "current-watcher-locator",
+            )?;
         }
         let choice = inspect(&host.state, backup.id.clone())?;
         assert!(matches!(
@@ -392,6 +481,14 @@ mod tests {
                 .setting(crate::tunnel_credentials::ID)?
                 .as_deref(),
             Some("current-identity")
+        );
+        // Restoring the snapshot must not revive a watcher token locator that
+        // no longer matches the credential in the OS store.
+        assert_eq!(
+            host.state
+                .setting(crate::watcher::TOKEN_SETTING)?
+                .as_deref(),
+            Some("current-watcher-locator")
         );
         let recovery = backup::list(&host.state)?
             .into_iter()
@@ -488,13 +585,13 @@ mod tests {
     }
 
     #[test]
-    fn changed_staging_leaves_the_current_profile_available() -> Result<()> {
+    fn changed_staging_is_quarantined_so_future_restores_still_work() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let profile = dunce::canonicalize(fixture.path())?;
         let host = ProfileHost::open(&profile)?;
         let backup = backup::create(&host.state)?;
         let choice = inspect(&host.state, backup.id.clone())?;
-        schedule(&host.state, backup.id, &choice.sha256, true)?;
+        schedule(&host.state, backup.id.clone(), &choice.sha256, true)?;
         let restore = pending(&profile.join(PENDING))?.unwrap();
         drop(host);
         fs::OpenOptions::new()
@@ -503,10 +600,80 @@ mod tests {
             .write_all(b"changed")?;
 
         let host = ProfileHost::open(&profile)?;
-        assert!(host.backup_restore_error.is_some());
+        // A staged copy that no longer matches its marker can never be applied.
+        // Leaving the marker behind used to fail every later start and made
+        // reject_pending() refuse every future restore.
+        assert!(host.backup_restore_error.is_none());
         assert!(host.state.setting(APPLIED)?.is_none());
-        assert!(profile.join(PENDING).exists());
-        assert_eq!(backup::list(&host.state)?.len(), 1);
+        assert!(!profile.join(PENDING).exists());
+        assert!(profile.join(REJECTED).exists());
+        let choice = inspect(&host.state, backup.id.clone())?;
+        schedule(&host.state, backup.id, &choice.sha256, true)?;
+        drop(host);
+
+        let host = ProfileHost::open(&profile)?;
+        assert!(host.backup_restore_error.is_none());
+        assert!(host.state.setting(APPLIED)?.is_some());
+        assert!(!profile.join(PENDING).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_staged_copy_removed_while_running_is_quarantined_before_the_next_restore() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let profile = dunce::canonicalize(fixture.path())?;
+        let host = ProfileHost::open(&profile)?;
+        let backup = backup::create(&host.state)?;
+        let choice = inspect(&host.state, backup.id.clone())?;
+        schedule(&host.state, backup.id.clone(), &choice.sha256, true)?;
+        let restore = pending(&profile.join(PENDING))?.unwrap();
+        fs::remove_file(stage_path(&profile, restore.id))?;
+
+        // `inspect`/`schedule` run on a live host, so they must not report
+        // "already scheduled" forever for a marker whose staged copy is gone.
+        let choice = inspect(&host.state, backup.id.clone())?;
+        schedule(&host.state, backup.id, &choice.sha256, true)?;
+        assert!(profile.join(REJECTED).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_pending_marker_is_quarantined_and_does_not_block_restores() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let profile = dunce::canonicalize(fixture.path())?;
+        let host = ProfileHost::open(&profile)?;
+        let backup = backup::create(&host.state)?;
+        drop(host);
+        fs::write(profile.join(PENDING), b"{not json")?;
+
+        let host = ProfileHost::open(&profile)?;
+        assert!(host.backup_restore_error.is_none());
+        assert!(!profile.join(PENDING).exists());
+        assert_eq!(fs::read(profile.join(REJECTED))?, b"{not json");
+        let choice = inspect(&host.state, backup.id.clone())?;
+        schedule(&host.state, backup.id, &choice.sha256, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_staged_copy_is_quarantined_and_does_not_block_restores() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let profile = dunce::canonicalize(fixture.path())?;
+        let host = ProfileHost::open(&profile)?;
+        let backup = backup::create(&host.state)?;
+        let choice = inspect(&host.state, backup.id.clone())?;
+        schedule(&host.state, backup.id.clone(), &choice.sha256, true)?;
+        let restore = pending(&profile.join(PENDING))?.unwrap();
+        drop(host);
+        fs::remove_file(stage_path(&profile, restore.id))?;
+
+        let host = ProfileHost::open(&profile)?;
+        assert!(host.backup_restore_error.is_none());
+        assert!(host.state.setting(APPLIED)?.is_none());
+        assert!(!profile.join(PENDING).exists());
+        assert!(profile.join(REJECTED).exists());
+        let choice = inspect(&host.state, backup.id.clone())?;
+        schedule(&host.state, backup.id, &choice.sha256, true)?;
         Ok(())
     }
 }

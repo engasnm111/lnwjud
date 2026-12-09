@@ -446,7 +446,12 @@ async fn replace_and_start(
     profile_root: &Path,
     replaced: &mut bool,
 ) -> Result<()> {
-    let profile = AppUpdateProfile::prepare(profile_root)?;
+    // Preparing the candidate waits (bounded) for the outgoing STDIO broker to
+    // release `profile-host.lock`, so it must not run on a runtime worker.
+    let profile_root = profile_root.to_path_buf();
+    let profile = tokio::task::spawn_blocking(move || AppUpdateProfile::prepare(&profile_root))
+        .await
+        .map_err(|_| RuntimeError::Unavailable)??;
     verified_file(&directory.join(PREVIOUS), &manifest.previous)?;
     replace_appimage(
         &manifest.launcher,

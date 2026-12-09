@@ -43,8 +43,13 @@ impl SystemTray {
             .tooltip("lnwjud — ทำงานเบื้องหลัง")
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id().as_ref() {
-                TRAY_OPEN => show_main_window(app),
+                TRAY_OPEN => request_show(app),
                 TRAY_LOGS => {
+                    // Opening Live Logs during the preview would read a runtime
+                    // that has deliberately not started its services yet.
+                    if staged_preview_pending(app) {
+                        return;
+                    }
                     let app = app.clone();
                     async_runtime::spawn(async move {
                         if let Err(error) = crate::open_log_viewer(&app).await {
@@ -52,7 +57,15 @@ impl SystemTray {
                         }
                     });
                 }
-                TRAY_QUIT => crate::quit(app, 0),
+                TRAY_QUIT => {
+                    // The update worker is waiting for this process to promote
+                    // the copied profile; quitting now fails the update and
+                    // rolls the installation back.
+                    if staged_preview_pending(app) {
+                        return;
+                    }
+                    crate::quit(app, 0)
+                }
                 _ => {}
             })
             .on_tray_icon_event(|tray, event| {
@@ -64,7 +77,7 @@ impl SystemTray {
                         ..
                     }
                 ) {
-                    show_main_window(tray.app_handle());
+                    request_show(tray.app_handle());
                 }
             })
             .build(app)?;
@@ -83,11 +96,47 @@ impl SystemTray {
     }
 }
 
+/// Whether a staged app update is previewing a copied profile that has not been
+/// promoted yet.
+fn staged_preview_pending(app: &AppHandle) -> bool {
+    app.try_state::<crate::Desktop>()
+        .is_some_and(|desktop| desktop.staged_preview_pending())
+}
+
+/// Show the main window for a tray click or a second launch.
+///
+/// A staged update builds its window hidden and only reveals it after the copied
+/// profile is promoted; exposing it earlier would render panels whose services
+/// are intentionally not running yet. The click is not lost:
+/// `show_after_update` records it, and the renderer's activation loop reveals
+/// the window as soon as promotion completes.
+fn request_show(app: &AppHandle) {
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(desktop) = app.try_state::<crate::Desktop>()
+        && !crate::request_window_show(&desktop.show_after_update, || {
+            desktop.staged_preview_pending()
+        })
+    {
+        return;
+    }
+    show_main_window(app);
+}
+
 pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        #[cfg(target_os = "linux")]
+        {
+            // GTK only honours focus once the compositor has processed the map
+            // request, so the call above is dropped for a window that was
+            // hidden. Queue another one behind the current loop iteration.
+            let focus = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                let _ = focus.set_focus();
+            });
+        }
     }
 }
 

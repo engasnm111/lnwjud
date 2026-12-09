@@ -269,6 +269,30 @@ pub fn remove_desktop_payload(root: &Path, release: &str, expected: &str) -> Res
     let release = root.join("native").join("releases").join(release);
     let _release = pin_directories(&release)?;
     let (manifest, bytes) = manifest(&release, expected)?;
+    remove_manifested_entries(&release, &manifest, &bytes, expected)
+}
+
+/// Remove the payload a release slot's own manifest lists. No caller-supplied
+/// digest is available for a superseded slot, so the manifest is read from the
+/// slot itself; `parse_manifest` confines every entry to `desktop\`, and
+/// `remove_verified` deletes a file only after its bytes match the entry's size
+/// and SHA-256. Anything the manifest does not list - including a user file
+/// beside the payload - survives.
+pub(super) fn remove_manifested_payload(release: &Path) -> Result<()> {
+    let Some(bytes) = read_small_file(&release.join(MANIFEST), MANIFEST_LIMIT)? else {
+        return Ok(());
+    };
+    let content = parse_manifest(&bytes)?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    remove_manifested_entries(release, &content, &bytes, &digest)
+}
+
+fn remove_manifested_entries(
+    release: &Path,
+    manifest: &Manifest,
+    bytes: &[u8],
+    expected: &str,
+) -> Result<()> {
     let mut directories = BTreeSet::<PathBuf>::new();
     for entry in &manifest.files {
         let path = release.join(&entry.path);
@@ -430,6 +454,48 @@ mod tests {
         assert!(!installed.join(ENTRY_POINT).exists());
         assert!(!installed.join(MANIFEST).exists());
         assert_eq!(fs::read(note)?, b"Keep");
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_a_superseded_slot_deletes_only_what_its_manifest_lists() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("install");
+        let release = "6.0.0-a1b2c3d4e5f6-0fedcba98765";
+        let slot = root.join("native/releases").join(release);
+        fs::create_dir_all(slot.join("desktop/assets"))?;
+        let files = [
+            (ENTRY_POINT, b"desktop".as_slice()),
+            (BUILD_INFO, b"{}".as_slice()),
+            ("desktop/assets/app.js", b"app".as_slice()),
+        ];
+        for (path, bytes) in files {
+            fs::write(slot.join(path), bytes)?;
+        }
+        fs::write(slot.join(MANIFEST), manifest_bytes(2, &files))?;
+        fs::write(slot.join("lnwjud-runtime.exe"), b"runtime")?;
+        let note = slot.join("desktop/assets/user-note.txt");
+        fs::write(&note, b"Keep")?;
+
+        // A locked payload file must leave the manifest behind, otherwise the
+        // next attempt has no inventory to verify against.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(slot.join(ENTRY_POINT))?;
+        assert!(crate::windows_deploy::prune_release(&root, release).is_err());
+        assert!(slot.join(MANIFEST).is_file());
+        assert!(note.is_file());
+        drop(lock);
+
+        crate::windows_deploy::prune_release(&root, release)?;
+        for (path, _) in files {
+            assert!(!slot.join(path).exists(), "kept {path}");
+        }
+        assert!(!slot.join(MANIFEST).exists());
+        assert_eq!(fs::read(&note)?, b"Keep");
+        assert!(note.parent().expect("payload folder").is_dir());
+        assert!(slot.is_dir());
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ import { workspaceScopeMatches, type DashboardSnapshot, type LiveLogExportRefere
 import { createTranslator } from '../../i18n/index.js';
 import { nativeLogViewerAppearance } from '../../native-desktop-api.js';
 import { tunnelAuthPresentation } from '../../tunnel-auth-presentation.js';
-import { appendLogBatch, applyLogSnapshot, rememberLogId } from './log-buffer.js';
+import { appendLogBatch, applyLogSnapshot, hasTunnelLogLines, rememberLogId } from './log-buffer.js';
 import { LogStreamPanel, type LogScopeSelection } from './LogStreamPanel.js';
 
 const MAX_CLIENT_LOG_LINES = 30_000;
@@ -56,7 +56,7 @@ export function StandaloneLogViewer(): ReactElement {
         return merged.lines;
       });
       setTunnelLogPath(snapshot.tunnelLogPath);
-      setTunnelLogExists(snapshot.tunnelLogExists);
+      setTunnelLogExists(hasTunnelLogLines(snapshot.lines, snapshot.tunnelLogExists));
       setTunnelAuth(snapshot.tunnelAuth);
     }).catch(() => undefined);
     void window.lnwjud.listWorkspaces().then((nextWorkspaces) => {

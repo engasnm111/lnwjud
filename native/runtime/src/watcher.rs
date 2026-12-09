@@ -5,7 +5,8 @@ mod credentials;
 mod projection;
 
 pub(crate) use control::{WatcherControl, WatcherStatus};
-#[cfg(windows)]
+// The key is platform-neutral: the Windows credential store and the backup
+// restore both have to keep pointing at the live token locator.
 pub(crate) use credentials::TOKEN_SETTING;
 pub(crate) use projection::{date, public_text};
 

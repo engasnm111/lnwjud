@@ -92,17 +92,75 @@ impl Desktop {
             .await
             .copied()
     }
+
+    /// A staged app update launched this process, and the profile copy it
+    /// started with has not been promoted yet.
+    ///
+    /// Every mutation that could move the profile out from under the update
+    /// worker — another install, a Portable import, a factory reset, a scheduled
+    /// restore — has to be refused until this is false.
+    fn staged_preview_pending(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            preview_pending(
+                self.staged_update_profile.as_deref(),
+                cli::staged_app_profile_activated(),
+            )
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            false
+        }
+    }
+}
+
+/// Whether a staged app update is still waiting for its profile promotion.
+///
+/// The activation latch — not `app_update_profile_is_active` — is the source of
+/// truth. During a Portable import the profile pointer is already active while
+/// the runtime is being rebound to a different generation, so asking the
+/// pointer alone reports "the update landed" for a live profile switch.
+#[cfg(any(windows, target_os = "linux"))]
+fn preview_pending(staged_update_profile: Option<&std::path::Path>, activated: bool) -> bool {
+    staged_update_profile.is_some() && !activated
+}
+
+/// Record that the window must be shown once the update is activated, then
+/// report whether a pending preview may reveal it now.
+///
+/// The store has to happen before `preview_pending` is evaluated. The update
+/// worker can promote the profile between that evaluation and the decision to
+/// stay hidden, and the activation loop only reveals the window when this flag
+/// was already set when it observed the promotion — so checking first swallowed
+/// a second-launch or tray click entirely. Taking the check as a closure makes
+/// the order impossible to get wrong at the call sites.
+#[cfg(any(windows, target_os = "linux"))]
+fn request_window_show(
+    show_after_update: &AtomicBool,
+    preview_pending: impl FnOnce() -> bool,
+) -> bool {
+    show_after_update.store(true, Ordering::Release);
+    !preview_pending()
+}
+
+#[cfg(windows)]
+fn windows_release_flavor(portable: bool) -> app_updates::ReleaseFlavor {
+    if portable {
+        app_updates::ReleaseFlavor::WindowsPortable
+    } else {
+        app_updates::ReleaseFlavor::WindowsSetup
+    }
 }
 
 #[allow(unused_variables)]
 fn current_release_flavor(desktop: &Desktop) -> app_updates::ReleaseFlavor {
     #[cfg(windows)]
     {
-        if desktop.portable_update_executable.is_some() {
-            app_updates::ReleaseFlavor::WindowsPortable
-        } else {
-            app_updates::ReleaseFlavor::WindowsSetup
-        }
+        // The flavor describes the installation, not how this process was
+        // launched. A Portable install reopened from its own EXE carries
+        // `--portable-root` but no update launcher, and it must still be offered
+        // the Portable asset instead of the Setup installer.
+        windows_release_flavor(desktop.profile.portable_root.is_some())
     }
     #[cfg(target_os = "macos")]
     {
@@ -296,13 +354,13 @@ impl ShellCommand {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
                     loop {
                         if lnwjud_runtime::desktop_profile::app_update_profile_is_active(path)? {
+                            cli::mark_staged_app_profile_activated();
                             if desktop.show_after_update.load(Ordering::Acquire) {
-                                window.show().map_err(|_| {
-                                    IpcError::new(
-                                        "INTERNAL_ERROR",
-                                        "Could not show the updated Desktop",
-                                    )
-                                })?;
+                                // The renderer is live, so this is the same
+                                // show/unminimize/focus a tray click performs —
+                                // not a bare `show()` that leaves the window
+                                // behind whatever the user is looking at.
+                                shell::show_main_window(window.app_handle());
                             }
                             break;
                         }
@@ -337,9 +395,7 @@ impl ShellCommand {
                             "Silent update is unavailable for this desktop package",
                         ));
                     }
-                    if let Some(path) = &desktop.staged_update_profile
-                        && !lnwjud_runtime::desktop_profile::app_update_profile_is_active(path)?
-                    {
+                    if desktop.staged_preview_pending() {
                         return Err(IpcError::new(
                             "CONFLICT",
                             "The previous app update has not finished",
@@ -440,6 +496,18 @@ impl ShellCommand {
                 return Ok(serde_json::json!({ "opened": true }));
             }
             Self::ScheduleRestoreBackup(id) => {
+                if desktop.staged_preview_pending() {
+                    return Err(IpcError::new(
+                        "CONFLICT",
+                        "The previous app update has not finished",
+                    ));
+                }
+                if desktop.installing_update.load(Ordering::Acquire) {
+                    return Err(IpcError::new(
+                        "CONFLICT",
+                        "An update is already in progress",
+                    ));
+                }
                 let _dialog = desktop
                     .picking_file
                     .try_acquire()
@@ -454,6 +522,18 @@ impl ShellCommand {
                 return shell::confirm_recovery_restore(window, &desktop.runtime, request).await;
             }
             Self::FactoryReset => {
+                if desktop.staged_preview_pending() {
+                    return Err(IpcError::new(
+                        "CONFLICT",
+                        "The previous app update has not finished",
+                    ));
+                }
+                if desktop.installing_update.load(Ordering::Acquire) {
+                    return Err(IpcError::new(
+                        "CONFLICT",
+                        "An update is already in progress",
+                    ));
+                }
                 let _dialog = desktop
                     .picking_file
                     .try_acquire()
@@ -522,6 +602,15 @@ impl ShellCommand {
                             "Portable profile import is only available in Windows Portable mode",
                         ));
                     };
+                    // The update worker is holding the profile pointer for the
+                    // copy it staged; importing another generation now would be
+                    // overwritten when that copy is promoted.
+                    if desktop.staged_preview_pending() {
+                        return Err(IpcError::new(
+                            "CONFLICT",
+                            "The previous app update has not finished",
+                        ));
+                    }
                     if desktop.installing_update.load(Ordering::Acquire) {
                         return Err(IpcError::new(
                             "CONFLICT",
@@ -694,6 +783,16 @@ async fn open_log_viewer(app: &AppHandle) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window(LOG_WINDOW) {
         window.show()?;
         window.unminimize()?;
+        #[cfg(target_os = "linux")]
+        {
+            // Same GTK map-then-focus ordering as the main window: focusing in
+            // the same tick as `show()` leaves the log viewer behind.
+            let focus = window.clone();
+            return window.run_on_main_thread(move || {
+                let _ = focus.set_focus();
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
         return window.set_focus();
     }
     let window = packaged_window(app, LOG_WINDOW, "index.html#log-viewer")
@@ -722,7 +821,39 @@ fn quit_for_update(app: &AppHandle, marker: PathBuf) {
     quit_with_marker(app, 0, Some(marker));
 }
 
+const OCCUPIED: &str = "Another lnwjud instance is already running this profile";
+
+/// Report a launch that lost the profile race to the instance that owns it.
+///
+/// An update-launched candidate is handed a ready file and the worker waits for
+/// it. The worker only surfaces "the restarted Desktop exited before readiness
+/// was verified" and keeps the receipt directory, so the reason has to be
+/// written next to the receipt: otherwise the failed update leaves nothing to
+/// diagnose. A staged launch has the same contract even without a ready file.
+fn report_occupied(
+    ready_file: Option<&std::path::Path>,
+    staged_launch: bool,
+) -> Option<&'static str> {
+    if let Some(ready) = ready_file {
+        let _ = cli::write_new(&ready.with_extension("error"), OCCUPIED.as_bytes());
+    }
+    (ready_file.is_some() || staged_launch).then_some(OCCUPIED)
+}
+
 fn quit_with_marker(app: &AppHandle, code: i32, marker: Option<PathBuf>) {
+    // Tell a relaunch that races this shutdown to promote itself to primary.
+    // The marker is removed but the instance lock is kept, so the new window
+    // retries and eventually takes over instead of asking a dying window to
+    // show itself and then exiting as if a live window had answered.
+    if let Some(guard) = app
+        .state::<Desktop>()
+        .instance_guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        guard.begin_shutdown();
+    }
     let Some(task) = app.state::<Desktop>().runtime.begin_shutdown() else {
         return;
     };
@@ -863,6 +994,31 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         .build()?;
     async_runtime::set(executor.handle().clone());
 
+    let lock_dir = args.profile.instance_lock_dir()?;
+    // A staged launch shares the update-launch contract: its worker is waiting
+    // for this candidate to take over the profile.
+    #[cfg(any(windows, target_os = "linux"))]
+    let staged_launch = args.profile.staged_app_profile.is_some();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let staged_launch = false;
+    let mut instance_guard = match executor.block_on(
+        lnwjud_runtime::profile_ipc::acquire_or_activate_desktop(&lock_dir),
+    )? {
+        lnwjud_runtime::profile_ipc::DesktopInstanceOutcome::ActivatedExisting => {
+            // A silent success told the waiting worker that this launch worked
+            // and the activation simply never came; report the real reason and
+            // fail, whatever the exit code convention for a plain relaunch is.
+            if let Some(reason) = report_occupied(args.ready_file.as_deref(), staged_launch) {
+                return Err(reason.into());
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        lnwjud_runtime::profile_ipc::DesktopInstanceOutcome::Primary(guard) => guard,
+    };
+
+    // Only the instance that owns the profile may choose or create its
+    // generation: prompting before the lock let two launches migrate the same
+    // root at the same time.
     if args.ready_file.is_none()
         && args.profile.can_prompt_legacy_choice()
         && let Ok(root) = lnwjud_runtime::desktop_profile::default_root()
@@ -881,16 +1037,6 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             }
         }
     }
-
-    let lock_dir = args.profile.instance_lock_dir()?;
-    let mut instance_guard = match executor.block_on(
-        lnwjud_runtime::profile_ipc::acquire_or_activate_desktop(&lock_dir),
-    )? {
-        lnwjud_runtime::profile_ipc::DesktopInstanceOutcome::ActivatedExisting => {
-            return Ok(ExitCode::SUCCESS);
-        }
-        lnwjud_runtime::profile_ipc::DesktopInstanceOutcome::Primary(guard) => guard,
-    };
 
     let app = tauri::Builder::default()
         .setup(move |app| {
@@ -926,7 +1072,12 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 #[cfg(any(windows, target_os = "linux"))]
                 staged_update_profile,
                 #[cfg(any(windows, target_os = "linux"))]
-                show_after_update: AtomicBool::new(!hide_on_start),
+                // An interactive update must not vanish into the tray: the
+                // window was built hidden so the preview never flashes a
+                // half-initialized profile, and this flag is what brings it
+                // back once the copy is promoted — even when the user had
+                // `start_minimized` enabled.
+                show_after_update: AtomicBool::new(staged_start || !hide_on_start),
                 picking_file: Semaphore::new(1),
                 log_window: Mutex::new(()),
                 maximized: AtomicBool::new(false),
@@ -949,18 +1100,27 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 let app_handle = app.handle().clone();
                 async_runtime::spawn(async move {
                     while rx.recv().await.is_some() {
+                        // A second launch asks to see the window. Record that
+                        // request first: the update worker can promote the
+                        // profile between the preview check and the decision to
+                        // stay hidden, and the renderer's activation loop only
+                        // reveals the window when this flag was already set.
                         #[cfg(any(windows, target_os = "linux"))]
-                        if let Some(path) = &staged_for_activation
-                            && !lnwjud_runtime::desktop_profile::app_update_profile_is_active(path)
-                                .unwrap_or(false)
-                        {
-                            app_handle
-                                .state::<Desktop>()
-                                .show_after_update
-                                .store(true, Ordering::Release);
-                            continue;
+                        let reveal = {
+                            let desktop = app_handle.state::<Desktop>();
+                            request_window_show(&desktop.show_after_update, || {
+                                preview_pending(
+                                    staged_for_activation.as_deref(),
+                                    cli::staged_app_profile_activated(),
+                                )
+                            })
+                        };
+                        // No staged preview exists off Windows and Linux.
+                        #[cfg(not(any(windows, target_os = "linux")))]
+                        let reveal = true;
+                        if reveal {
+                            shell::show_main_window(&app_handle);
                         }
-                        shell::show_main_window(&app_handle);
                     }
                 });
             }
@@ -997,13 +1157,19 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         .invoke_handler(tauri::generate_handler![desktop_request])
         .build(context)?;
 
-    let code = app.run_return(|app, event| {
-        if let RunEvent::ExitRequested { api, code, .. } = event
-            && !app.state::<Desktop>().cleaned_up.load(Ordering::Acquire)
+    let code = app.run_return(|app, event| match event {
+        // Clicking the Dock icon of a window that was closed to the tray asks
+        // the app to reopen it; macOS never emits `ExitRequested` for that, so
+        // without this arm the app looks unresponsive.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => shell::show_main_window(app),
+        RunEvent::ExitRequested { api, code, .. }
+            if !app.state::<Desktop>().cleaned_up.load(Ordering::Acquire) =>
         {
             api.prevent_exit();
             quit(app, code.unwrap_or(0));
         }
+        _ => {}
     });
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }
@@ -1164,6 +1330,50 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The staged preview must be driven by the activation latch, and a click
+    /// that arrives while the preview is still pending has to be remembered.
+    /// The old code checked activation first and only then stored the request,
+    /// so a promotion that landed in that window left the window hidden with no
+    /// pending flag to reveal it.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_click_during_an_unactivated_staged_preview_survives_the_promotion() {
+        let candidate = std::path::Path::new("/lnwjud/profiles/profile-candidate/data");
+        assert!(!preview_pending(None, false));
+        assert!(!preview_pending(Some(candidate), true));
+        assert!(preview_pending(Some(candidate), false));
+
+        let show = AtomicBool::new(false);
+        let recorded_first = AtomicBool::new(false);
+        assert!(!request_window_show(&show, || {
+            recorded_first.store(show.load(Ordering::Acquire), Ordering::Release);
+            true
+        }));
+        assert!(
+            recorded_first.load(Ordering::Acquire),
+            "the show request must be recorded before the preview is inspected"
+        );
+        assert!(show.load(Ordering::Acquire));
+        assert!(request_window_show(&show, || false));
+    }
+
+    /// A Portable install reopened from its own EXE carries `--portable-root`
+    /// but no update-launcher executable. Reading the flavor from the launcher
+    /// made every such install offer the Setup installer, which cannot update
+    /// the portable layout.
+    #[cfg(windows)]
+    #[test]
+    fn a_portable_install_reports_the_portable_flavor_without_an_update_launcher() {
+        assert_eq!(
+            windows_release_flavor(true),
+            app_updates::ReleaseFlavor::WindowsPortable
+        );
+        assert_eq!(
+            windows_release_flavor(false),
+            app_updates::ReleaseFlavor::WindowsSetup
+        );
+    }
+
     #[test]
     fn only_the_packaged_entry_may_navigate() {
         let (scheme, host) = APP_ORIGIN;
@@ -1248,6 +1458,27 @@ mod tests {
             ready_file_from_args([OsString::from("lnwjud")]),
             std::env::var_os("LNWJUD_DESKTOP_READY").map(PathBuf::from)
         );
+    }
+
+    /// Losing the profile race to a live instance used to exit successfully,
+    /// which told the update worker its launch had worked. The worker then
+    /// reported only that readiness never arrived, and the receipt directory it
+    /// keeps held no reason. Every launch that a worker is waiting on must
+    /// therefore fail with a written diagnosis; a plain relaunch still exits 0.
+    #[test]
+    fn a_launch_that_lost_the_profile_race_reports_why_beside_the_ready_file() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let ready = sandbox.path().join("renderer-ready");
+        assert_eq!(report_occupied(Some(&ready), false), Some(OCCUPIED));
+        assert_eq!(
+            std::fs::read(ready.with_extension("error")).unwrap(),
+            OCCUPIED.as_bytes()
+        );
+        // A staged candidate shares the contract even when the caller supplied
+        // no ready file, because its worker is still waiting on the promotion.
+        assert_eq!(report_occupied(None, true), Some(OCCUPIED));
+        // A second launch of a running profile is not an update handoff.
+        assert_eq!(report_occupied(None, false), None);
     }
 
     #[test]

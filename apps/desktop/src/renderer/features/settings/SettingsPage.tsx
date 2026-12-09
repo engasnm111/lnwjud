@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement, type UIEvent } from 'react';
+import { useEffect, useRef, useState, type ReactElement, type UIEvent } from 'react';
 import { EMPTY_REMOTE_MCP_STATUS, type DashboardSnapshot, type DestructiveDeletePolicy, type ExternalSetupTarget, type PdfProviderInstallResult, type PermissionProfileName, type PortableMigrationStatus, type PortableProfileImportResult, type RemoteMcpTransport, type TunnelClientVersions, type TunnelOAuthLoginStatus, type TunnelStatus, type UiLocale, type UserSettings } from '@lnwjud/ipc-contracts';
 import { parseDelimitedList } from '@lnwjud/shared/text-list';
 import { formatDateTime } from '../../date-time.js';
@@ -10,8 +10,11 @@ import { isTunnelRunning, tunnelControlAvailability } from '../onboarding/guided
 import { EmptyState, PageHeading, SettingsCardHeading, StatusMessage , ActionButton, FormInput, FormTextarea } from '../ui/UiPrimitives.js';
 import { SettingsSelect as FormSelect } from '../ui/SettingsSelect.js';
 import { confirmAction } from '../../confirm-action.js';
+import { copyTextToClipboard } from '../../clipboard.js';
 import { nativeWindow } from '../../native-desktop-api.js';
 import { SettingSwitch } from './SettingSwitch.js';
+import { adoptRemoteMcpOrigin } from './remote-mcp-origin-draft.js';
+import { restoreScheduleOutcome } from './restore-schedule.js';
 import { UserConfigPanel, type UserConfigSection } from './UserConfigPanel.js';
 
 interface SettingsPageProps {
@@ -24,7 +27,7 @@ interface SettingsPageProps {
   readonly onDestructiveDeletePolicyChange: (policy: DestructiveDeletePolicy) => Promise<void>;
   readonly onStdioPolicyChange: (profile: PermissionProfileName, strictRoots: boolean, allowedRoots: readonly string[]) => Promise<boolean>;
   readonly onCreateBackup: () => Promise<void>;
-  readonly onScheduleRestoreBackup: (backupId: string) => Promise<boolean>;
+  readonly onScheduleRestoreBackup: (backupId: string) => Promise<{ readonly scheduled: boolean; readonly restartRequired: boolean }>;
   readonly onRestoreRecoveryItem: (workspaceId: string, recoveryId: string) => Promise<void>;
   readonly onRestoreCheckpoint: (workspaceId: string, checkpointId: string) => Promise<void>;
   readonly onSaveTunnelApiKey: (apiKey: string) => Promise<void>;
@@ -107,6 +110,14 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   const [remoteMcpMessage, setRemoteMcpMessage] = useState<string | null>(null);
   const [oauthLogin, setOauthLogin] = useState<TunnelOAuthLoginStatus | null>(null);
   const [oauthBusy, setOauthBusy] = useState(false);
+  // The OAuth poll runs for as long as one login state lasts, not once per
+  // parent render. A ref keeps it on the newest callbacks without turning them
+  // into effect dependencies that tear down and recreate the interval.
+  const oauthPollRef = useRef({ poll: props.onGetTunnelOAuthLoginStatus, refresh: props.onRefresh });
+  oauthPollRef.current = { poll: props.onGetTunnelOAuthLoginStatus, refresh: props.onRefresh };
+  // Last origin received from the host. The draft adopts a new host value only
+  // while it still matches this one, so typing is never overwritten.
+  const remoteMcpOriginSyncedRef = useRef(remoteMcp.configuredPublicOrigin ?? '');
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [stdioProfile, setStdioProfile] = useState<PermissionProfileName>(props.dashboard.stdioPermissionProfile);
   const [strictRoots, setStrictRoots] = useState(props.dashboard.stdioStrictRoots);
@@ -200,17 +211,25 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   }, [props.dashboard.selectedWorkspace?.id]);
 
   useEffect(() => {
+    const hostOrigin = remoteMcp.configuredPublicOrigin ?? null;
+    const synced = remoteMcpOriginSyncedRef.current;
+    if ((hostOrigin ?? '') === synced) return;
+    remoteMcpOriginSyncedRef.current = hostOrigin ?? '';
+    setRemoteMcpPublicOrigin((draft) => adoptRemoteMcpOrigin(draft, synced, hostOrigin));
+  }, [remoteMcp.configuredPublicOrigin]);
+
+  useEffect(() => {
     if (oauthLogin?.state !== 'waiting_for_browser' && oauthLogin?.state !== 'exchanging') return;
     let cancelled = false;
     const poll = window.setInterval(() => {
-      void props.onGetTunnelOAuthLoginStatus().then(async (status) => {
+      void oauthPollRef.current.poll().then(async (status) => {
         if (cancelled) return;
         setOauthLogin(status);
-        if (status.state === 'completed') await props.onRefresh();
+        if (status.state === 'completed') await oauthPollRef.current.refresh();
       }).catch(() => undefined);
     }, 1_000);
     return (): void => { cancelled = true; window.clearInterval(poll); };
-  }, [oauthLogin?.state, props]);
+  }, [oauthLogin?.state]);
 
   function updateDestructivePolicy(next: DestructiveDeletePolicy): void {
     void props.onDestructiveDeletePolicyChange(next);
@@ -435,13 +454,18 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   }
 
   async function scheduleRestore(backupId: string): Promise<void> {
-    const confirmed = await confirmAction(t('settingsPage.restoreDatabaseConfirm'), props.locale);
-    if (!confirmed) return;
     setBackupBusy(true);
     setBackupError(null);
     try {
-      const restartRequired = await props.onScheduleRestoreBackup(backupId);
-      setBackupMessage(restartRequired ? t('settingsPage.restoreScheduledRestart') : t('settingsPage.restoreScheduled'));
+      // The host shows its own restore confirmation, so this path must not add
+      // a second one. A declined dialog resolves here instead of rejecting, and
+      // `restoreScheduleOutcome` is what keeps it from reading as success.
+      const outcome = restoreScheduleOutcome(await props.onScheduleRestoreBackup(backupId));
+      if (outcome === 'not-scheduled') {
+        setBackupError(t('settingsPage.restoreNotScheduled'));
+        return;
+      }
+      setBackupMessage(t(outcome === 'scheduled-restart' ? 'settingsPage.restoreScheduledRestart' : 'settingsPage.restoreScheduled'));
     } catch (cause: unknown) {
       setBackupError(cause instanceof Error ? cause.message : 'Could not schedule restore');
     } finally {
@@ -464,7 +488,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
       }
       if (action === 'domain') {
         const status = await window.lnwjud.setRemoteMcpPublicOrigin({ publicOrigin: remoteMcpPublicOrigin });
-        setRemoteMcpPublicOrigin(status.configuredPublicOrigin ?? '');
+        applyRemoteMcpOrigin(status.configuredPublicOrigin);
       }
       if (action === 'start') await window.lnwjud.startRemoteMcp();
       if (action === 'stop') await window.lnwjud.stopRemoteMcp();
@@ -483,7 +507,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
     setRemoteMcpMessage(null);
     try {
       const status = await window.lnwjud.setRemoteMcpTransport({ transport });
-      setRemoteMcpPublicOrigin(status.configuredPublicOrigin ?? '');
+      applyRemoteMcpOrigin(status.configuredPublicOrigin);
       await props.onRefresh();
       setRemoteMcpMessage(t('settingsPage.remoteTransportUpdated'));
     } catch (cause: unknown) {
@@ -493,10 +517,58 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
     }
   }
 
+  /** Values the host returned for the origin field; keeps the draft in sync. */
+  function applyRemoteMcpOrigin(origin: string | null): void {
+    remoteMcpOriginSyncedRef.current = origin ?? '';
+    setRemoteMcpPublicOrigin(origin ?? '');
+  }
+
+  function failureMessage(cause: unknown, fallback: string): string {
+    return cause instanceof Error && cause.message.trim().length > 0 ? cause.message : fallback;
+  }
+
+  async function openExternalSetupPage(target: ExternalSetupTarget, report: (message: string) => void): Promise<void> {
+    try {
+      await props.onOpenExternalSetupPage(target);
+    } catch (cause: unknown) {
+      report(failureMessage(cause, t('error.openExternalPage')));
+    }
+  }
+
+  async function startTunnel(): Promise<void> {
+    setTunnelMessage(null);
+    try {
+      await props.onStartTunnel();
+    } catch (cause: unknown) {
+      setTunnelMessage(failureMessage(cause, t('error.tunnelStart')));
+    }
+  }
+
+  async function cancelOAuthLogin(): Promise<void> {
+    try {
+      setOauthLogin(await props.onCancelTunnelOAuthLogin());
+    } catch (cause: unknown) {
+      setTunnelMessage(failureMessage(cause, t('error.desktopService')));
+    }
+  }
+
+  async function saveTunnelApiKey(): Promise<void> {
+    try {
+      await props.onSaveTunnelApiKey(apiKey);
+      setApiKey('');
+      setSavedMessage(t('settings.saved'));
+    } catch (cause: unknown) {
+      setTunnelMessage(failureMessage(cause, t('error.desktopService')));
+    }
+  }
+
   async function copyRemoteMcpUrl(): Promise<void> {
     const value = remoteMcpCopyUrl;
     if (value === null) return;
-    await navigator.clipboard.writeText(value);
+    if (!(await copyTextToClipboard(value))) {
+      setRemoteMcpMessage(t('error.copyFailed'));
+      return;
+    }
     setRemoteMcpMessage(t('settingsPage.remoteUrlCopied'));
   }
 
@@ -805,7 +877,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                                 : t('settingsPage.ngrokInstall')}
                       </ActionButton>
                     ) : null}
-                    {!ngrokReady && !ngrokAutoInstallAvailable ? <ActionButton type="button" disabled={remoteMcpBusy} onClick={() => { void props.onOpenExternalSetupPage('ngrok_download'); }}>{t('settingsPage.ngrokDownload')}</ActionButton> : null}
+                    {!ngrokReady && !ngrokAutoInstallAvailable ? <ActionButton type="button" disabled={remoteMcpBusy} onClick={() => { void openExternalSetupPage('ngrok_download', setRemoteMcpMessage); }}>{t('settingsPage.ngrokDownload')}</ActionButton> : null}
                     <ActionButton type="button" disabled={remoteMcpBusy} onClick={() => { void openNgrokAuthtokenPage(); }}>{t('settingsPage.ngrokAuthtokenPage')}</ActionButton>
                   </div>
                   <label className="field-label" htmlFor="remote-mcp-domain">{t('settingsPage.ngrokDomainLabel')}</label>
@@ -841,7 +913,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     <ActionButton type="button" disabled={remoteMcpBusy || remoteMcp.state !== 'running'} onClick={() => { void runRemoteMcpAction('stop'); }}>{t('settingsPage.stop')}</ActionButton>
                     <ActionButton type="button" disabled={remoteMcpCopyUrl === null} onClick={() => { void copyRemoteMcpUrl(); }}>{t('settingsPage.copyMcpUrl')}</ActionButton>
                     {remoteMcp.transport === 'local' ? null : <ActionButton type="button" disabled={remoteMcpBusy || !remoteMcp.oauthConnected} onClick={() => { void runRemoteMcpAction('resetOauth'); }}>{t('settingsPage.reconnectChatgpt')}</ActionButton>}
-                    {remoteMcp.transport === 'local' ? null : <ActionButton type="button" onClick={() => { void props.onOpenExternalSetupPage('chatgpt_plugins'); }}>{t('settingsPage.openChatgptPlugins')}</ActionButton>}
+                    {remoteMcp.transport === 'local' ? null : <ActionButton type="button" onClick={() => { void openExternalSetupPage('chatgpt_plugins', setRemoteMcpMessage); }}>{t('settingsPage.openChatgptPlugins')}</ActionButton>}
                   </div>
                   {remoteMcp.transport !== 'local' && remoteMcp.oauthConnected ? (
                     <StatusMessage tone="success" className="remote-mcp-auth-banner">
@@ -923,7 +995,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                       {oauthBusy ? t('settingsPage.oauthStarting') : t('settingsPage.signInOauth')}
                     </ActionButton>
                   )}
-                  {oauthLogin?.state === 'waiting_for_browser' || oauthLogin?.state === 'exchanging' ? <ActionButton type="button" onClick={() => { void props.onCancelTunnelOAuthLogin().then(setOauthLogin); }}>{t('settingsPage.cancelSignIn')}</ActionButton> : null}
+                  {oauthLogin?.state === 'waiting_for_browser' || oauthLogin?.state === 'exchanging' ? <ActionButton type="button" onClick={() => { void cancelOAuthLogin(); }}>{t('settingsPage.cancelSignIn')}</ActionButton> : null}
                 </div>
                 {oauthLogin === null ? null : <p className="hint" role="status">OAuth: {oauthLogin.state}{oauthLogin.message === null ? '' : ` — ${oauthLogin.message}`}</p>}
               </section>
@@ -935,7 +1007,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   {props.dashboard.tunnel.auth?.message === null || props.dashboard.tunnel.auth?.message === undefined ? null : <p className="hint">{props.dashboard.tunnel.auth.message}</p>}
                   <div className="inline-actions">
                     {!props.dashboard.tunnel.auth?.authReady ? <ActionButton type="button" className="btn-save-gold" disabled={oauthBusy || props.dashboard.tunnel.oauth?.available !== true} onClick={() => { void beginOAuthLogin(); }}>{t('settingsPage.signInOauth')}</ActionButton> : null}
-                    <ActionButton type="button" disabled={tunnelControlsLocked || !guidedTunnelConfigured || tunnelAvailability.startDisabled} onClick={() => { void props.onStartTunnel(); }}>{props.tunnelClientUpdating === true ? t('settingsPage.tunnelClientUpdating') : t(tunnelPresentation.startKey)}</ActionButton>
+                    <ActionButton type="button" disabled={tunnelControlsLocked || !guidedTunnelConfigured || tunnelAvailability.startDisabled} onClick={() => { void startTunnel(); }}>{props.tunnelClientUpdating === true ? t('settingsPage.tunnelClientUpdating') : t(tunnelPresentation.startKey)}</ActionButton>
                     <ActionButton type="button" disabled={tunnelAvailability.stopDisabled} onClick={() => { void props.onStopTunnel().catch(() => undefined); }}>{t(tunnelPresentation.stopKey)}</ActionButton>
                   </div>
                 </section>
@@ -946,8 +1018,8 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     <p className="hint">{guidedTunnelRunning ? t('guidedTunnel.localComplete') : guidedTunnelConfigured ? t('guidedTunnel.configured') : t('guidedTunnel.dismissedHint')}</p>
                     <div className="inline-actions">
                       <ActionButton type="button" className="btn-save-gold" onClick={() => props.onGuidedTunnelSetupOpenChange(true)}>{t('guidedTunnel.openGuide')}</ActionButton>
-                      <ActionButton type="button" onClick={() => { void props.onOpenExternalSetupPage('openai_tunnels'); }}>{t('guidedTunnel.openTunnelSettings')}</ActionButton>
-                      <ActionButton type="button" onClick={() => { void props.onOpenExternalSetupPage('openai_api_keys'); }}>{t('guidedTunnel.openApiKeys')}</ActionButton>
+                      <ActionButton type="button" onClick={() => { void openExternalSetupPage('openai_tunnels', setTunnelMessage); }}>{t('guidedTunnel.openTunnelSettings')}</ActionButton>
+                      <ActionButton type="button" onClick={() => { void openExternalSetupPage('openai_api_keys', setTunnelMessage); }}>{t('guidedTunnel.openApiKeys')}</ActionButton>
                     </div>
                   </section>
 
@@ -974,7 +1046,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
               <div className="setting-grid two-col">
                 <div className="setting-field">
                   <label className="field-label" htmlFor="tunnel-key">{t('settings.tunnelKey')}</label>
-                  <div className="form-row"><div className="password-input-wrapper"><FormInput id="tunnel-key" type={showApiKey ? 'text' : 'password'} placeholder={props.dashboard.tunnel.hasApiKey ? '••••••••••••••••' : 'sk-...'} value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="off" /><ActionButton type="button" className="toggle-pw-btn" onClick={() => setShowApiKey((value) => !value)}>{showApiKey ? t('common.hide') : t('common.show')}</ActionButton></div><ActionButton type="button" className="btn-save-gold" onClick={() => { void props.onSaveTunnelApiKey(apiKey).then(() => { setApiKey(''); setSavedMessage(t('settings.saved')); }); }}>{t('settings.saveKey')}</ActionButton></div>
+                  <div className="form-row"><div className="password-input-wrapper"><FormInput id="tunnel-key" type={showApiKey ? 'text' : 'password'} placeholder={props.dashboard.tunnel.hasApiKey ? '••••••••••••••••' : 'sk-...'} value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="off" /><ActionButton type="button" className="toggle-pw-btn" onClick={() => setShowApiKey((value) => !value)}>{showApiKey ? t('common.hide') : t('common.show')}</ActionButton></div><ActionButton type="button" className="btn-save-gold" onClick={() => { void saveTunnelApiKey(); }}>{t('settings.saveKey')}</ActionButton></div>
                   <p className="hint">{props.dashboard.tunnel.hasApiKey ? t('settingsPage.secureStorageProtected') : t('tunnel.needKey')}</p>
                 </div>
                 <div className="setting-field">
