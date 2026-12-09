@@ -28,7 +28,7 @@ Version 6 uses a self-extracting native EXE, `lnwjud-Portable-<version>.exe`. Ru
 
 The native in-app Portable update uses the verified Portable asset for the next release. The worker waits for the original Desktop and MCP to shut down, extracts the verified candidate beside the launcher, and observes renderer readiness using a staged copy of the profile. It replaces the same outer EXE and selects the staged profile after that check. On failure before selection it can restore the previous verified launcher and reopen the unchanged profile. Production requires its own installed Portable update and rollback evidence.
 
-`scripts/package-windows.ps1` builds Setup and Portable from the same exact production parity evidence. For a local development build, use the command below with `-PortableOnly` added. `scripts/verify-native-windows-portable.ps1` exercises the isolated extraction, payload identity, profile preservation, actual Desktop launch and rejection of running or damaged releases. The fixture never authorizes public release.
+`scripts/package-windows.ps1` builds Setup and Portable from the same exact production parity evidence. For a local development build, use the command below with `-PortableOnly` added. `scripts/verify-native-windows-portable.ps1` exercises the isolated extraction, payload identity, profile preservation, actual Desktop launch, a same-release relaunch while the app runs, the refusal of a not-yet-installed release while it runs, and rejection of unrelated directories or damaged release bytes. The fixture never authorizes public release.
 
 ### Build a normal local Setup before parity is complete
 
