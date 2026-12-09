@@ -85,7 +85,53 @@ try {
     if ((Get-FileHash -LiteralPath (Join-Path $data 'lnwjud.sqlite') -Algorithm SHA256).Hash -cne $originalDatabase) {
         throw 'Portable initial migration changed the original user database.'
     }
-    Invoke-Portable $exe -ExtractOnly -ExpectSuccess $false
+    # The installed release is immutable, so extracting the same Portable while
+    # its Desktop runs is a verified no-op: it must not stop the app or change
+    # the selected profile, and it lets a second launch activate the window.
+    $activeProfile = Get-Content -LiteralPath (Join-Path $profiles 'active-profile.json') -Raw
+    Invoke-Portable $exe -ExtractOnly
+    if ((Get-Content -LiteralPath (Join-Path $profiles 'active-profile.json') -Raw) -cne $activeProfile) {
+        throw 'Re-extracting the running Portable release changed the selected profile.'
+    }
+    if ((Get-Content -LiteralPath (Join-Path $selected.dataPath 'fixture-data.txt')) -cne 'preserve portable profile') {
+        throw 'Re-extracting the running Portable release changed the selected profile data.'
+    }
+    $desktopProcess.Refresh()
+    if ($desktopProcess.HasExited -or $desktopProcess.MainWindowHandle -eq 0) {
+        throw 'Re-extracting the running Portable release stopped its Desktop.'
+    }
+    # A release that is not installed yet still waits for the application to
+    # close, so the extractor must refuse to stage one over a running Desktop.
+    $probeRelease = "$($receipt.releaseId)-next"
+    $probeSlot = Join-Path $root ('native/releases/' + $probeRelease)
+    $probeRuntimeSha = ($receipt.installedExecutables | Where-Object { $_.path -ceq 'lnwjud-runtime.exe' }).sha256
+    # Windows PowerShell 5.1 turns a native command's stderr into a terminating
+    # error under $ErrorActionPreference, so capture the refusal through
+    # Start-Process instead of the pipeline.
+    $probeStdout = Join-Path $fixture 'probe-stdout.txt'
+    $probeStderr = Join-Path $fixture 'probe-stderr.txt'
+    $probeArguments = @(
+        '--install-windows-payload', $slot,
+        '--install-root', $root,
+        '--release-id', $probeRelease,
+        '--runtime-sha', $probeRuntimeSha,
+        '--desktop-sha', $receipt.desktopManifestSha256
+    ) | ForEach-Object { '"{0}"' -f $_ }
+    $probeProcess = Start-Process -FilePath $runtime -ArgumentList $probeArguments -PassThru -RedirectStandardOutput $probeStdout -RedirectStandardError $probeStderr
+    if (-not $probeProcess.WaitForExit(120000)) {
+        $probeProcess.Kill()
+        throw 'The Portable running guard exceeded its deadline.'
+    }
+    if ($probeProcess.ExitCode -eq 0) {
+        throw 'A new release was staged while the Portable Desktop was running.'
+    }
+    $probeOutput = Get-Content -LiteralPath $probeStderr -Raw
+    if ($probeOutput -notmatch 'Close the existing lnwjud application') {
+        throw "The Portable running guard refused for an unexpected reason: $probeOutput"
+    }
+    if (Test-Path -LiteralPath $probeSlot) {
+        throw 'A refused Portable release left a staged slot behind.'
+    }
     $desktopProcess.Refresh()
     # Get-Process does not retain a process handle by default. Open it while
     # the process is still alive so ExitCode is available after it exits.
