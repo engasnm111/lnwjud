@@ -16,6 +16,7 @@ pub use desktop_payload::remove_desktop_payload;
 pub(crate) use desktop_payload::{UpdateSlotIdentity, verify_update_slot};
 mod service;
 pub use crate::windows_process_authority::bundled_service_pin;
+use crate::windows_process_authority::pin_directories;
 pub use service::{configure_service, verify_service_payload};
 
 use crate::{
@@ -113,6 +114,21 @@ pub fn install(
     require_idle(&root)?;
     fs::rename(staging.path(), &release_root)?;
     Ok(release_root)
+}
+
+/// Remove the payload of a release slot that is no longer active. A superseded
+/// slot keeps its own payload manifest, so every file is re-verified against
+/// that manifest instead of a digest the installer would have to supply. A slot
+/// without a manifest is left untouched for the sweep to handle.
+pub fn prune_release(root: &Path, release: &str) -> Result<()> {
+    if !safe_release(release) {
+        return Err(invalid_payload());
+    }
+    let root = dunce::canonicalize(root)?;
+    require_idle(&root)?;
+    let release = root.join("native").join("releases").join(release);
+    let _release = pin_directories(&release)?;
+    desktop_payload::remove_manifested_payload(&release)
 }
 
 pub fn stop_running(root: &Path) -> Result<u32> {

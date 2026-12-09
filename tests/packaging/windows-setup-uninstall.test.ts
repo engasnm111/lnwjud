@@ -43,6 +43,7 @@ describe('Windows Setup uninstall', () => {
       '--check-windows-install-idle',
       '--restore-windows-stdio',
       '--remove-windows-desktop-payload',
+      '--prune-windows-release',
       'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "lnwjud"',
       '!insertmacro Rollback',
     ]);
@@ -80,41 +81,50 @@ describe('Windows Setup uninstall', () => {
     ]
       .map((match) => match.index)
       .filter((index): index is number => index !== undefined);
-    expect(sweeps.length, 'no release-slot sweep found').toBeGreaterThanOrEqual(2);
+    expect(sweeps.length, 'no release-slot sweep found').toBeGreaterThanOrEqual(3);
     for (const start of sweeps) {
       const findNext = setup.indexOf('FindNext $4 $5', start);
       expect(findNext, 'the sweep never advances').toBeGreaterThan(start);
       const body = setup.slice(start, findNext);
-      const removal = body.indexOf('!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"');
-      expect(removal, 'the sweep no longer deletes a slot').toBeGreaterThanOrEqual(0);
+      const destructive = [
+        body.indexOf('!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"'),
+        body.indexOf('--prune-windows-release'),
+      ].filter((index) => index >= 0);
+      expect(destructive.length, 'the sweep neither prunes nor deletes a slot').toBeGreaterThan(0);
+      const first = Math.min(...destructive);
       expect(body.indexOf('StrCmp $5 "."'), 'the sweep deletes `.`').toBeGreaterThanOrEqual(0);
       expect(body.indexOf('StrCmp $5 ".."'), 'the sweep deletes `..`').toBeGreaterThanOrEqual(0);
-      expect(body.indexOf('StrCmp $5 "."')).toBeLessThan(removal);
-      expect(body.indexOf('StrCmp $5 ".."')).toBeLessThan(removal);
+      expect(body.indexOf('StrCmp $5 "."')).toBeLessThan(first);
+      expect(body.indexOf('StrCmp $5 ".."')).toBeLessThan(first);
     }
   });
 
   it('deletes only the package-owned paths of a slot instead of recursing into the slot root', () => {
     // `RMDir /r` on the slot root also deleted a user file that lived beside the
     // payload, so a rollback failed its own "outside the package inventory"
-    // assertion. A slot may only lose exactly what Setup wrote into it.
+    // assertion. A slot may only lose exactly what Setup wrote into it, and the
+    // `desktop\` payload is owned by the runtime that verifies its manifest.
     const remove = between(setup, '!macro RemoveSlotPayload', '!macroend');
-    const recursive = [...remove.matchAll(/RMDir \/r "([^"]*)"/g)].map((match) => match[1]);
-    expect(recursive).toEqual(['${slot}\\desktop']);
+    expect([...remove.matchAll(/RMDir \/r /g)]).toEqual([]);
     for (const owned of [
       'Delete "${slot}\\lnwjud-runtime.exe"',
       'Delete "${slot}\\lnwjud-native.exe"',
-      'Delete "${slot}\\desktop-manifest.json"',
       'Delete "${slot}\\LICENSE-lnwjud.txt"',
       'Delete "${slot}\\LICENSE-Prompt.txt"',
       // Non-recursive: a surviving user file keeps the folder, and that is fine.
+      'RMDir "${slot}\\desktop"',
       'RMDir "${slot}"',
     ]) {
       expect(remove, `${owned} is missing`).toContain(owned);
     }
-    // Both sweeps share it, and neither may go back to deleting the slot root.
+    // The manifest is the inventory itself: if a file could not be deleted, it
+    // has to survive so the next attempt can still verify against it.
+    expect(remove).not.toContain('desktop-manifest.json');
+    // A slot with a payload tree is only swept after the runtime proves its
+    // files, in both the installer prune and the uninstaller cleanup.
     expect(setup).not.toContain('RMDir /r "$INSTDIR\\native\\releases\\$5"');
     expect([...setup.matchAll(/!insertmacro RemoveSlotPayload /g)].length).toBe(2);
+    ordered(uninstall, ['--prune-windows-release', '!insertmacro RemoveSlotPayload']);
   });
 
   it('prunes superseded slots only once the activated release can no longer be reverted', () => {
@@ -123,6 +133,7 @@ describe('Windows Setup uninstall', () => {
       'revert_activation:',
       'setup_done:',
       'StrCmp $5 "${RELEASE_ID}" prune_slots_next',
+      '--prune-windows-release',
       '!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"',
     ]);
   });

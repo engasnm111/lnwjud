@@ -399,20 +399,22 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-; A release slot is installer-owned only where the payload was actually written:
-; the runtime image, the desktop manifest with its `desktop\` tree, the legacy
-; `lnwjud-native.exe`, and the two license files Setup copies beside them.
-; `RMDir /r` on the slot root also deleted everything else a user kept in that
-; folder - the upgrade fixture plants `local-user-note.txt` beside the payload
-; and requires a rollback to preserve it - so the sweep removes exactly those
-; package paths and then drops the directory only when nothing else survived.
+; A release slot is installer-owned only where Setup itself wrote a file: the
+; runtime image, the legacy `lnwjud-native.exe` and the two license files.
+; Everything inside `desktop\` is proven by the slot's own payload manifest, and
+; only `--prune-windows-release` reads that manifest - so this sweep never
+; recurses into the tree. `RMDir /r` on the slot root or on `desktop\` deleted a
+; user file the fixture plants beside the payload, and a rollback then failed
+; its own "outside the package inventory" assertion; a non-recursive `RMDir`
+; leaves both the file and its folder in place. `desktop-manifest.json` stays
+; too: a sweep that could not delete a locked payload file must leave the
+; manifest for the next attempt to verify against.
 !macro RemoveSlotPayload slot
   Delete "${slot}\lnwjud-runtime.exe"
   Delete "${slot}\lnwjud-native.exe"
-  Delete "${slot}\desktop-manifest.json"
   Delete "${slot}\LICENSE-lnwjud.txt"
   Delete "${slot}\LICENSE-Prompt.txt"
-  RMDir /r "${slot}\desktop"
+  RMDir "${slot}\desktop"
   RMDir "${slot}"
 !macroend
 
@@ -760,6 +762,17 @@ Section "Install lnwjud"
       StrCmp $5 "." prune_slots_next
       StrCmp $5 ".." prune_slots_next
       StrCmp $5 "${RELEASE_ID}" prune_slots_next
+      ; A superseded slot carries its own payload manifest, so the runtime
+      ; deletes exactly the files that manifest vouches for and leaves anything
+      ; a user kept in `desktop\` alone. A locked file only postpones the
+      ; cleanup: the listing below still removes what it owns, and the next
+      ; activation retries the payload.
+      nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --prune-windows-release "$INSTDIR" --release-id $5'
+      Pop $0
+      Pop $1
+      StrCmp $0 "0" prune_slots_pruned
+        !insertmacro SetupTrace "prune-windows-release $5 exit code $0: $1"
+      prune_slots_pruned:
       !insertmacro RemoveSlotPayload "$INSTDIR\native\releases\$5"
       prune_slots_next:
       FindNext $4 $5
@@ -875,6 +888,25 @@ Section "Uninstall"
     Pop $0
     StrCmp $0 "0" 0 rollback_failed
     desktop_cleanup_done:
+    ; Superseded slots keep their own payload manifests, and the active runtime
+    ; is still on disk, so each one is verified before the sweep deletes that
+    ; runtime image. A locked file aborts here, while Apps & Features still
+    ; lists the product and the user can close the application and retry.
+    FindFirst $4 $5 "$INSTDIR\native\releases\*.*"
+    desktop_cleanup_slots:
+      StrCmp $5 "" desktop_cleanup_slots_done
+      StrCmp $5 "." desktop_cleanup_slots_next
+      StrCmp $5 ".." desktop_cleanup_slots_next
+      StrCmp $5 "${RELEASE_ID}" desktop_cleanup_slots_next
+      nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --prune-windows-release "$INSTDIR" --release-id $5'
+      Pop $0
+      Pop $1
+      StrCmp $0 "0" 0 rollback_failed
+      desktop_cleanup_slots_next:
+      FindNext $4 $5
+      Goto desktop_cleanup_slots
+    desktop_cleanup_slots_done:
+    FindClose $4
   !else
     Delete "$INSTDIR\${RELEASE_SUBDIR}\lnwjud-native.exe"
   !endif
