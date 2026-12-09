@@ -126,6 +126,36 @@ describe('native release asset collector contract', () => {
     } finally { await rm(f.root, { recursive: true, force: true }); }
   });
 
+  it('accepts a target produced by an earlier attempt of the same successful CI run', async () => {
+    const f = await fixture();
+    try {
+      // A partial re-run regenerates artifacts only for the re-run jobs; the
+      // untouched jobs keep the attempt that produced them. The aggregate must
+      // still bind the exact run and commit without demanding one attempt.
+      const dir = join(f.staging, 'win32-x64');
+      const parityPath = join(dir, 'native-parity.json');
+      const acceptancePath = join(dir, 'native-acceptance.json');
+      const provenancePath = join(dir, 'NATIVE-PROVENANCE.json');
+      const parityText = JSON.stringify({ ...JSON.parse(await readFile(parityPath, 'utf8')), ciRunAttempt: '1' });
+      const acceptanceText = JSON.stringify({ ...JSON.parse(await readFile(acceptancePath, 'utf8')), ciRunAttempt: '1' });
+      await writeFile(parityPath, parityText);
+      await writeFile(acceptancePath, acceptanceText);
+      const provenance = JSON.parse(await readFile(provenancePath, 'utf8'));
+      await writeFile(provenancePath, JSON.stringify({
+        ...provenance, ciRunAttempt: '1',
+        parity: { sha256: hash(parityText), sizeBytes: Buffer.byteLength(parityText) },
+        acceptance: { sha256: hash(acceptanceText), sizeBytes: Buffer.byteLength(acceptanceText) },
+      }));
+      const manifest = await collectNativeReleaseAssets({ ...f, expected, contracts });
+      expect(manifest.ciRunAttempt).toBe(expected.runAttempt);
+      expect(manifest.targets.find(entry => entry.target === 'win32-x64')).toMatchObject({
+        ciRunAttempt: '1', assets: expect.arrayContaining(['latest.yml', 'portable.yml']),
+      });
+      expect(manifest.targets.find(entry => entry.target === 'darwin-arm64')?.ciRunAttempt).toBe(expected.runAttempt);
+      expect(manifest.assets).toHaveLength(29);
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
+
   it('publishes the exact Setup the legacy Windows updater can resolve and digest', async () => {
     const f = await fixture();
     try {
@@ -232,7 +262,7 @@ describe('native release asset collector contract', () => {
       .toThrow('Published digest changed');
   });
 
-  it.each(['candidate', 'electron', 'wrong-run', 'wrong-commit', 'partial-parity', 'missing-acceptance', 'tampered-package', 'acceptance-wrong-package', 'same-version-updater', 'missing-rollback', 'portable-no-rollback', 'portable-bound-to-setup', 'wrong-signing', 'tampered-legacy-feed', 'tampered-portable-feed', 'unobserved-legacy-feed', 'legacy-restart-failed'])(
+  it.each(['candidate', 'electron', 'wrong-run', 'future-attempt', 'wrong-commit', 'partial-parity', 'missing-acceptance', 'tampered-package', 'acceptance-wrong-package', 'same-version-updater', 'missing-rollback', 'portable-no-rollback', 'portable-bound-to-setup', 'wrong-signing', 'tampered-legacy-feed', 'tampered-portable-feed', 'unobserved-legacy-feed', 'legacy-restart-failed'])(
     'refuses %s before creating publication output', async (scenario) => {
       const f = await fixture();
       try {
@@ -241,7 +271,8 @@ describe('native release asset collector contract', () => {
         const receipt = JSON.parse(await readFile(path, 'utf8'));
         if (scenario === 'candidate') receipt.mode = 'local-trial';
         if (scenario === 'electron') receipt.desktopBuild.host = 'electron';
-        if (scenario === 'wrong-run') receipt.ciRunAttempt = '1';
+        if (scenario === 'wrong-run') receipt.ciRunId = '9999';
+        if (scenario === 'future-attempt') receipt.ciRunAttempt = String(Number(expected.runAttempt) + 1);
         if (scenario === 'wrong-commit') receipt.sourceCommit = 'e'.repeat(40);
         if (scenario === 'partial-parity') receipt.releaseParity = false;
         const acceptancePath = join(dir, 'native-acceptance.json');
