@@ -399,6 +399,23 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; A release slot is installer-owned only where the payload was actually written:
+; the runtime image, the desktop manifest with its `desktop\` tree, the legacy
+; `lnwjud-native.exe`, and the two license files Setup copies beside them.
+; `RMDir /r` on the slot root also deleted everything else a user kept in that
+; folder - the upgrade fixture plants `local-user-note.txt` beside the payload
+; and requires a rollback to preserve it - so the sweep removes exactly those
+; package paths and then drops the directory only when nothing else survived.
+!macro RemoveSlotPayload slot
+  Delete "${slot}\lnwjud-runtime.exe"
+  Delete "${slot}\lnwjud-native.exe"
+  Delete "${slot}\desktop-manifest.json"
+  Delete "${slot}\LICENSE-lnwjud.txt"
+  Delete "${slot}\LICENSE-Prompt.txt"
+  RMDir /r "${slot}\desktop"
+  RMDir "${slot}"
+!macroend
+
 ; A failed attempt that created the uninstall receipt must not leave it behind.
 ; It describes an installation that does not exist, and `have_backup` refuses
 ; every later retry that picks a different scope or registry view - so the
@@ -743,7 +760,7 @@ Section "Install lnwjud"
       StrCmp $5 "." prune_slots_next
       StrCmp $5 ".." prune_slots_next
       StrCmp $5 "${RELEASE_ID}" prune_slots_next
-      RMDir /r "$INSTDIR\native\releases\$5"
+      !insertmacro RemoveSlotPayload "$INSTDIR\native\releases\$5"
       prune_slots_next:
       FindNext $4 $5
       Goto prune_slots
@@ -882,7 +899,7 @@ Section "Uninstall"
     StrCmp $5 "" remove_slots_done
     StrCmp $5 "." remove_slots_next
     StrCmp $5 ".." remove_slots_next
-    RMDir /r "$INSTDIR\native\releases\$5"
+    !insertmacro RemoveSlotPayload "$INSTDIR\native\releases\$5"
     remove_slots_next:
     FindNext $4 $5
     Goto remove_slots

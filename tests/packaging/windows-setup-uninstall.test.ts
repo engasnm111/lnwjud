@@ -58,7 +58,7 @@ describe('Windows Setup uninstall', () => {
     expect(uninstall).not.toContain('RMDir "$INSTDIR\\${RELEASE_SUBDIR}"');
     ordered(uninstall, [
       'FindFirst $4 $5 "$INSTDIR\\native\\releases\\*.*"',
-      'RMDir /r "$INSTDIR\\native\\releases\\$5"',
+      '!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"',
       'Delete "$INSTDIR\\native\\setup.lock"',
       'Delete "$INSTDIR\\native\\setup-last.log"',
       'RMDir "$INSTDIR\\native\\releases"',
@@ -85,7 +85,7 @@ describe('Windows Setup uninstall', () => {
       const findNext = setup.indexOf('FindNext $4 $5', start);
       expect(findNext, 'the sweep never advances').toBeGreaterThan(start);
       const body = setup.slice(start, findNext);
-      const removal = body.indexOf('RMDir /r "$INSTDIR\\native\\releases\\$5"');
+      const removal = body.indexOf('!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"');
       expect(removal, 'the sweep no longer deletes a slot').toBeGreaterThanOrEqual(0);
       expect(body.indexOf('StrCmp $5 "."'), 'the sweep deletes `.`').toBeGreaterThanOrEqual(0);
       expect(body.indexOf('StrCmp $5 ".."'), 'the sweep deletes `..`').toBeGreaterThanOrEqual(0);
@@ -94,13 +94,36 @@ describe('Windows Setup uninstall', () => {
     }
   });
 
+  it('deletes only the package-owned paths of a slot instead of recursing into the slot root', () => {
+    // `RMDir /r` on the slot root also deleted a user file that lived beside the
+    // payload, so a rollback failed its own "outside the package inventory"
+    // assertion. A slot may only lose exactly what Setup wrote into it.
+    const remove = between(setup, '!macro RemoveSlotPayload', '!macroend');
+    const recursive = [...remove.matchAll(/RMDir \/r "([^"]*)"/g)].map((match) => match[1]);
+    expect(recursive).toEqual(['${slot}\\desktop']);
+    for (const owned of [
+      'Delete "${slot}\\lnwjud-runtime.exe"',
+      'Delete "${slot}\\lnwjud-native.exe"',
+      'Delete "${slot}\\desktop-manifest.json"',
+      'Delete "${slot}\\LICENSE-lnwjud.txt"',
+      'Delete "${slot}\\LICENSE-Prompt.txt"',
+      // Non-recursive: a surviving user file keeps the folder, and that is fine.
+      'RMDir "${slot}"',
+    ]) {
+      expect(remove, `${owned} is missing`).toContain(owned);
+    }
+    // Both sweeps share it, and neither may go back to deleting the slot root.
+    expect(setup).not.toContain('RMDir /r "$INSTDIR\\native\\releases\\$5"');
+    expect([...setup.matchAll(/!insertmacro RemoveSlotPayload /g)].length).toBe(2);
+  });
+
   it('prunes superseded slots only once the activated release can no longer be reverted', () => {
     ordered(install, [
       '--install-windows-containment',
       'revert_activation:',
       'setup_done:',
       'StrCmp $5 "${RELEASE_ID}" prune_slots_next',
-      'RMDir /r "$INSTDIR\\native\\releases\\$5"',
+      '!insertmacro RemoveSlotPayload "$INSTDIR\\native\\releases\\$5"',
     ]);
   });
 
