@@ -736,6 +736,12 @@ Section "Install lnwjud"
     FindFirst $4 $5 "$INSTDIR\native\releases\*.*"
     prune_slots:
       StrCmp $5 "" prune_slots_done
+      ; NSIS `FindFirst` returns `.` and `..`, and `RMDir /r
+      ; "$INSTDIR\native\releases\.."` deletes the whole `native\` tree -
+      ; including the setup log written one line above and the release that was
+      ; just activated - while Setup still exits 0.
+      StrCmp $5 "." prune_slots_next
+      StrCmp $5 ".." prune_slots_next
       StrCmp $5 "${RELEASE_ID}" prune_slots_next
       RMDir /r "$INSTDIR\native\releases\$5"
       prune_slots_next:
@@ -874,7 +880,10 @@ Section "Uninstall"
   FindFirst $4 $5 "$INSTDIR\native\releases\*.*"
   remove_slots:
     StrCmp $5 "" remove_slots_done
+    StrCmp $5 "." remove_slots_next
+    StrCmp $5 ".." remove_slots_next
     RMDir /r "$INSTDIR\native\releases\$5"
+    remove_slots_next:
     FindNext $4 $5
     Goto remove_slots
   remove_slots_done:

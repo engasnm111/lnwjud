@@ -260,7 +260,15 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
       await host.close();
       host = await startFixture(resolve(executable!), profile);
       const restarted = await host.api.getDashboard();
-      expect(await host.api.getRemoteMcpStatus()).toMatchObject({
+      // The restarted owner now detaches its automatic Remote MCP start so the
+      // dashboard reply is not held by provider I/O. Poll the state the panel
+      // would show until the start settles instead of assuming it already ran.
+      let remoteMcp = await host.api.getRemoteMcpStatus();
+      for (let attempt = 0; attempt < 100 && remoteMcp.state !== 'running'; attempt++) {
+        await delay(100);
+        remoteMcp = await host.api.getRemoteMcpStatus();
+      }
+      expect(remoteMcp).toMatchObject({
         state: 'running', transport: 'local', autoStartEnabled: true, publicMcpUrl: null,
         localMcpUrl: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/),
       });

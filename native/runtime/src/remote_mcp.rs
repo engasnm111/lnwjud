@@ -693,6 +693,20 @@ impl RemoteMcp {
         }
     }
 
+    /// Publishes an authorized start before its provider I/O begins.
+    ///
+    /// The caller detaches [`RemoteMcpWork`] so the desktop lock stays free
+    /// while ngrok and the gateway come up. A status poll in that window must
+    /// not read `stopped`: it reads `starting`, and an explicit start is
+    /// refused instead of racing a second attempt.
+    pub(crate) async fn reserve_start(&self) {
+        let mut inner = self.inner.lock().await;
+        if matches!(inner.state, None | Some("stopped" | "error")) {
+            inner.state = Some("starting");
+            inner.message = Some("Starting Remote MCP…".to_owned());
+        }
+    }
+
     // The profile owner invokes this periodically. Reserving the retry before
     // attempting it also backs off failures in the local MCP host startup.
     pub(crate) async fn reserve_reconnect(

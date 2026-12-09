@@ -1,7 +1,9 @@
 use super::{
-    ActiveProfile, POINTER, POINTER_LIMIT, PROFILE_HOST_LOCK, invalid_pointer, lock_profile_host,
+    ActiveProfile, POINTER, PROFILE_HOST_LOCK, invalid_pointer, lock_profile_host,
     lock_profile_preparation, read_active, validate_active,
 };
+#[cfg(any(windows, target_os = "linux"))]
+use super::POINTER_LIMIT;
 #[cfg(any(windows, test))]
 use super::read_portable_active;
 #[cfg(any(windows, test))]

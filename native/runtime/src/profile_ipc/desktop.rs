@@ -78,6 +78,19 @@ impl DesktopControl {
             _ => false,
         }
     }
+
+    /// Wait for the attached window to release its session, without a deadline.
+    ///
+    /// The stdio handover needs this opposite wait: the window is the profile's
+    /// live client once its MCP transport disconnected, so the owner keeps
+    /// serving it until it leaves. `stop()` uses the bounded
+    /// [`Self::wait_for_detach`] instead, because an update must not be held
+    /// open by a window that never leaves.
+    pub(super) async fn wait_for_session_release(&self) {
+        if let Ok(permit) = self.session.acquire().await {
+            drop(permit);
+        }
+    }
 }
 
 pub(super) async fn authorize_peer(

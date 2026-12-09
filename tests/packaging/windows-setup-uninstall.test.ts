@@ -70,6 +70,30 @@ describe('Windows Setup uninstall', () => {
     expect(uninstall).not.toContain('RMDir /r "$INSTDIR"');
   });
 
+  it('skips the `.` and `..` entries that FindFirst returns in every release-slot sweep', () => {
+    // NSIS `FindFirst` returns `.` and `..`. The prune step deleted
+    // "$INSTDIR\native\releases\.." - the entire `native\` tree, including the
+    // setup log written one line earlier - and the installer still exited 0, so
+    // verify-native-windows-setup.ps1 failed on a successful installation.
+    const sweeps = [
+      ...setup.matchAll(/FindFirst \$4 \$5 "\$INSTDIR\\native\\releases\\\*\.\*"/g),
+    ]
+      .map((match) => match.index)
+      .filter((index): index is number => index !== undefined);
+    expect(sweeps.length, 'no release-slot sweep found').toBeGreaterThanOrEqual(2);
+    for (const start of sweeps) {
+      const findNext = setup.indexOf('FindNext $4 $5', start);
+      expect(findNext, 'the sweep never advances').toBeGreaterThan(start);
+      const body = setup.slice(start, findNext);
+      const removal = body.indexOf('RMDir /r "$INSTDIR\\native\\releases\\$5"');
+      expect(removal, 'the sweep no longer deletes a slot').toBeGreaterThanOrEqual(0);
+      expect(body.indexOf('StrCmp $5 "."'), 'the sweep deletes `.`').toBeGreaterThanOrEqual(0);
+      expect(body.indexOf('StrCmp $5 ".."'), 'the sweep deletes `..`').toBeGreaterThanOrEqual(0);
+      expect(body.indexOf('StrCmp $5 "."')).toBeLessThan(removal);
+      expect(body.indexOf('StrCmp $5 ".."')).toBeLessThan(removal);
+    }
+  });
+
   it('prunes superseded slots only once the activated release can no longer be reverted', () => {
     ordered(install, [
       '--install-windows-containment',

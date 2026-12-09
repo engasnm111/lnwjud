@@ -313,6 +313,23 @@ impl Broker {
         result
     }
 
+    /// Keeps serving an attached Desktop window after its stdio client leaves.
+    ///
+    /// The stdio client's disconnect ends its MCP transport, not the profile.
+    /// An attached window still uses this owner, so stopping here detached it,
+    /// removed `profile-stdio-v1.json` and closed the listener while the panel
+    /// was mid-session. `stop()` still detaches on its own path, because an
+    /// authorized update or an explicit shutdown must not wait for a window.
+    pub(crate) async fn wait_for_handover(&self, shutdown: &mut watch::Receiver<bool>) {
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            () = self.desktop.wait_for_session_release() => {}
+            _ = shutdown.wait_for(|requested| *requested) => {}
+        }
+    }
+
     /// Release the loopback listener and every adapter session.
     ///
     /// `profile-host.lock` is what a relaunch, an update worker or a Portable
@@ -1051,6 +1068,95 @@ mod adapter_tests {
         Ok(())
     }
 
+    /// Opens an owner with one registered workspace, attaches a live Desktop
+    /// bridge, and returns the update-shutdown receiver the handover watches.
+    async fn owner_with_attached_desktop<'a>(
+        data: &'a Path,
+        workspace: &Path,
+    ) -> Result<(Broker, desktop::DesktopBridge<'a>, watch::Receiver<bool>)> {
+        let profile = ProfileHost::open(data)?;
+        let workspace = profile.state.register_workspace(workspace)?;
+        write_setting(
+            &*profile.state.connection()?,
+            ACTIVE_WORKSPACES,
+            &serde_json::json!([workspace.id]).to_string(),
+        )?;
+        let shutdown = profile.state.update_shutdown.subscribe();
+        let owner = Broker::start(profile, None, true).await?;
+        let mut bridge = desktop::DesktopBridge::new(data);
+        let bytes = br#"{"command":"snapshot","requestId":1}"#;
+        let (reply, _) = bridge
+            .request(crate::host::DesktopRequest::decode(bytes)?, bytes)
+            .await?;
+        assert!(
+            reply["value"]["version"].as_str().is_some(),
+            "the Desktop bridge did not attach"
+        );
+        Ok((owner, bridge, shutdown))
+    }
+
+    /// The stdio client's disconnect hands the profile to its attached Desktop
+    /// window instead of stopping it. `serve_owned` used to call `stop()` here,
+    /// which detached the window, removed the marker and closed the listener
+    /// while the panel was still using that same owner.
+    #[tokio::test]
+    async fn an_attached_desktop_keeps_the_profile_after_its_stdio_client_leaves() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let (owner, mut bridge, mut shutdown) =
+            owner_with_attached_desktop(data.path(), workspace.path()).await?;
+        let marker = data.path().join(RUNTIME_MARKER);
+        let original = fs::read(&marker)?;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                owner.wait_for_handover(&mut shutdown)
+            )
+            .await
+            .is_err(),
+            "the handover returned while the Desktop window was still attached"
+        );
+        // Still serving: the window gets a normal answer and the marker holds.
+        let bytes = br#"{"command":"snapshot","requestId":2}"#;
+        let (reply, _) = bridge
+            .request(crate::host::DesktopRequest::decode(bytes)?, bytes)
+            .await?;
+        assert!(reply["value"]["version"].as_str().is_some());
+        assert_eq!(fs::read(&marker)?, original);
+
+        drop(bridge);
+        tokio::time::timeout(Duration::from_secs(10), owner.wait_for_handover(&mut shutdown))
+            .await
+            .expect("the handover never completed after the last window left");
+        owner.stop().await?;
+        assert!(!marker.exists());
+        Ok(())
+    }
+
+    /// The one handover that must not wait for the window: an authorized update
+    /// stops the owner, and `stop()` detaches the attached window itself.
+    #[tokio::test]
+    async fn an_authorized_update_releases_the_stdio_handover() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let (owner, bridge, mut shutdown) =
+            owner_with_attached_desktop(data.path(), workspace.path()).await?;
+        owner
+            .desktop
+            .host
+            .lock()
+            .await
+            .state
+            .update_shutdown
+            .send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), owner.wait_for_handover(&mut shutdown))
+            .await
+            .expect("an authorized update left the handover waiting on the window");
+        owner.stop().await?;
+        drop(bridge);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn authenticated_adapters_receive_independent_sessions_and_close_one_at_a_time()
     -> Result<()> {
@@ -1248,6 +1354,9 @@ async fn serve_owned(
         host
     };
     let mut shutdown = profile.state.update_shutdown.subscribe();
+    // Subscribed before the monitor takes the first receiver so the handover
+    // below still observes an update authorized while stdio was live.
+    let mut handover_shutdown = shutdown.clone();
     let broker = Broker::start(profile, fixed, true).await?;
     let result: std::result::Result<(), Box<dyn std::error::Error>> =
         match host.serve(stdio()).await {
@@ -1264,6 +1373,13 @@ async fn serve_owned(
             }
             Err(error) => Err(error.into()),
         };
+    // The stdio client's disconnect ends its MCP transport, not the profile: a
+    // Desktop window attached to this owner is still using it, so keep the
+    // marker, listener and approvals until that window leaves or a prepared
+    // update stops the owner.
+    if result.is_ok() {
+        broker.wait_for_handover(&mut handover_shutdown).await;
+    }
     let closed = broker.stop().await;
     result?;
     closed?;

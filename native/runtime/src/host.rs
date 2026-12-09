@@ -900,6 +900,12 @@ impl ProfileHost {
             self.start_mcp(&workspace).await?;
         }
         let running = self.mcp.as_ref().ok_or(RuntimeError::Unavailable)?;
+        // Publish the pending start before the caller detaches the provider I/O.
+        // `resume_tunnel` replies to the snapshot first, so the panel's next
+        // status poll lands in this window: reporting `stopped` there looked
+        // like auto-start had failed and let an explicit start race a second
+        // attempt against the same provider.
+        self.remote_mcp.reserve_start().await;
         Ok(RemoteMcpWork {
             remote: Arc::clone(&self.remote_mcp),
             store: Arc::clone(&self.state),
@@ -2086,6 +2092,7 @@ impl ProfileHost {
     /// post-promotion request can observe `pending_app_update_profile` still
     /// set. Clearing it here stops the maintenance tick from resuming the
     /// tunnel a second time and re-running startup restoration.
+    #[cfg(any(windows, target_os = "linux"))]
     fn finish_app_update_activation(&mut self) -> bool {
         if !self.pending_app_update_profile {
             return false;
@@ -2128,7 +2135,12 @@ impl ProfileHost {
         }
         // Activation completes on the first post-promotion request of any
         // variant so the IPC caller never waits for the 5s maintenance tick.
+        #[cfg(any(windows, target_os = "linux"))]
         let activated_preview = !update_preview && self.finish_app_update_activation();
+        // Only Windows and Linux stage an app update, so no activation can be
+        // pending anywhere else.
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let activated_preview = false;
         if !update_preview && let Err(error) = self.initialize_desktop() {
             return (desktop_reply(frame.id(), Err(error)), false);
         }
@@ -3744,6 +3756,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_automatic_start_is_visible_before_the_work_runs() -> Result<()> {
+        // `resume_tunnel` answers the snapshot before the detached start runs,
+        // so the panel's next status poll lands between the spawn and the
+        // provider I/O. It must read `starting`; reporting `stopped` there made
+        // a healthy auto-start look failed and let an explicit start race a
+        // second attempt against the same provider.
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(data.path())?;
+        let workspace = host.state.register_workspace(project.path())?;
+        host.state.connection()?.execute(
+            "INSERT INTO settings VALUES (?1, ?2)",
+            (ACTIVE_WORKSPACES, json!([&workspace.id]).to_string()),
+        )?;
+        host.remote_mcp
+            .set_transport(&host.state, None, "local")
+            .await?;
+        host.start_remote_mcp().await?;
+        host.stop_mcp().await?;
+        host.desktop_initialized = true;
+        host.desktop_startup = true;
+        let work = host
+            .resume_desktop_tunnel()
+            .await
+            .ok_or(RuntimeError::Unavailable)?;
+        let local = host.active_mcp_url();
+        assert_eq!(
+            host.remote_mcp.status(&host.state, local.clone()).await?["state"],
+            "starting"
+        );
+        work.run().await?;
+        assert_eq!(
+            host.remote_mcp.status(&host.state, local).await?["state"],
+            "running"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn provider_readiness_never_holds_the_desktop_lock() -> Result<()> {
         // The maintenance tick and every IPC request share `desktop.host`.
         // `RemoteMcp::start` used to run its provider I/O in that guard, so a
@@ -3863,10 +3914,16 @@ mod tests {
         )?;
         let hanging = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let origin = format!("http://{}", hanging.local_addr()?);
+        // `prepare_remote_mcp` reserves `starting` before the detached work
+        // runs, so the state alone no longer proves the attempt reached the
+        // provider. The readiness probe does: once it connects, the attempt is
+        // waiting on provider I/O and a stop has something to interrupt.
+        let (probed, mut probed_seen) = tokio::sync::watch::channel(0u32);
         let leftovers = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((socket, _)) = hanging.accept().await {
                 held.push(socket);
+                probed.send_modify(|count| *count += 1);
             }
             std::future::pending::<()>().await;
         });
@@ -3891,19 +3948,22 @@ mod tests {
             .await
             .ok_or(RuntimeError::Unavailable)?;
         let running = tokio::spawn(work.run());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while host
-            .remote_mcp
-            .status(&host.state, host.active_mcp_url())
-            .await?["state"]
-            != "starting"
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Remote MCP never reported a starting state"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // Wait for the attempt to reach provider I/O rather than for the
+        // `starting` state, which `prepare_remote_mcp` already published before
+        // the detached work ran.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            probed_seen.wait_for(|count| *count > 0),
+        )
+        .await
+        .map_err(|_| RuntimeError::Unavailable)?
+        .map_err(|_| RuntimeError::Unavailable)?;
+        assert_eq!(
+            host.remote_mcp
+                .status(&host.state, host.active_mcp_url())
+                .await?["state"],
+            "starting"
+        );
         let stopped = tokio::time::Instant::now();
         host.remote_mcp
             .stop(&host.state, host.active_mcp_url())
