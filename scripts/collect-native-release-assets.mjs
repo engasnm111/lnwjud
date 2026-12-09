@@ -129,6 +129,17 @@ async function json(path) {
   return (await readReceipt(path)).value;
 }
 
+// A partial GitHub re-run regenerates artifacts only for the jobs it re-runs.
+// Artifacts from jobs that already passed keep the attempt that produced them,
+// so a receipt may legitimately name any earlier attempt of the exact same run.
+// The run ID and source commit bind identity; the attempt must not be newer
+// than the run's current attempt.
+function verifyAttempt(receipt, expected, label) {
+  assert.match(String(receipt.ciRunAttempt), /^[1-9][0-9]*$/, `${label} has no valid CI run attempt`);
+  assert.ok(Number(receipt.ciRunAttempt) <= Number(expected.runAttempt),
+    `${label} came from CI run ${expected.runId} attempt ${receipt.ciRunAttempt}, but that run has only reached attempt ${expected.runAttempt}`);
+}
+
 function identity(receipt, expected, target, kind, mode) {
   assert.equal(receipt?.schemaVersion, 1);
   assert.equal(receipt.kind, kind);
@@ -137,7 +148,7 @@ function identity(receipt, expected, target, kind, mode) {
   assert.equal(receipt.sourceCommit, expected.commit);
   assert.equal(receipt.sourceDirty, false);
   assert.equal(receipt.ciRunId, expected.runId);
-  assert.equal(receipt.ciRunAttempt, expected.runAttempt);
+  verifyAttempt(receipt, expected, `${kind} for ${target}`);
   assert.equal(receipt.mode, mode);
   assert.equal(receipt.releaseParity, true);
 }
@@ -157,7 +168,7 @@ function verifyParity(parity, expected, target, build, contracts) {
   assert.equal(parity.sourceDirty, false);
   assert.equal(parity.target, target);
   assert.equal(parity.ciRunId, expected.runId);
-  assert.equal(parity.ciRunAttempt, expected.runAttempt);
+  verifyAttempt(parity, expected, 'Parity receipt for ' + target);
   verifyParityEvidence(parity, build, build, contracts);
 }
 
@@ -339,7 +350,7 @@ export async function collectNativeReleaseAssets({ staging, output, expected, co
       [`NATIVE-PARITY-${target}.json`, parityPath, parityDigest], [`NATIVE-ACCEPTANCE-${target}.json`, acceptancePath, acceptanceDigest]]) {
       files.push({ name, path, ...evidence });
     }
-    verified.push({ target, files });
+    verified.push({ target, ciRunAttempt: provenance.ciRunAttempt, files });
   }
   // Validate every target before touching the publication directory.
   await mkdir(output, { recursive: true });
@@ -356,7 +367,7 @@ export async function collectNativeReleaseAssets({ staging, output, expected, co
   payload.sort((a, b) => a.name.localeCompare(b.name));
   const manifest = { schemaVersion: 1, product: 'lnwjud', host: 'tauri', version: expected.version,
     sourceCommit: expected.commit, ciRunId: expected.runId, ciRunAttempt: expected.runAttempt,
-    targets: verified.map(({ target, files }) => ({ target, assets: files.map(({ name }) => name) })), assets: payload };
+    targets: verified.map(({ target, ciRunAttempt, files }) => ({ target, ciRunAttempt, assets: files.map(({ name }) => name) })), assets: payload };
   const manifestPath = join(output, 'RELEASE_MANIFEST.json');
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' });
   const files = [...payload, { name: 'RELEASE_MANIFEST.json', ...await digest(manifestPath) }].sort((a, b) => a.name.localeCompare(b.name));
