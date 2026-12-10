@@ -79,6 +79,36 @@ describe('Backup settings UI', () => {
     expect(markup).toContain('Restore</button>');
   });
 
+  it.each([null, 'NOT_FOUND: backup listing unavailable'])('allows backup creation but gates purge on a usable backup list (%s)', (backupListError) => {
+    const markup = renderToStaticMarkup(createElement(SettingsPage, {
+      locale: 'en',
+      initialSection: 'backup',
+      dashboard: { ...dashboard, backups: [], backupListError },
+      onLocaleChange: noop,
+      onPermissionProfileChange: noop,
+      onUnrestrictedChange: async (): Promise<boolean> => false,
+      onDestructiveDeletePolicyChange: noop,
+      onStdioPolicyChange: async (): Promise<boolean> => false,
+      onCreateBackup: noop,
+      onScheduleRestoreBackup: async (): Promise<{ readonly scheduled: boolean; readonly restartRequired: boolean }> => ({ scheduled: true, restartRequired: true }),
+      onRestoreRecoveryItem: noop,
+      onRestoreCheckpoint: noop,
+      onSaveTunnelApiKey: noop,
+      onSetTunnelClientPath: noop,
+      onUserSettingsChange: async (): Promise<boolean> => false,
+      onChooseTunnelClientPath: async (): Promise<string | null> => null,
+      onConfigureTunnelProfile: async (): Promise<string> => '',
+      onStartTunnel: noop,
+      onStopTunnel: noop,
+    }));
+    const purge = markup.match(/<button[^>]*>Delete all backups<\/button>/)?.[0];
+    const create = markup.match(/<button[^>]*>Backup Now<\/button>/)?.[0];
+    expect(purge).toBeDefined();
+    expect(create).toBeDefined();
+    expect(purge?.includes('disabled=""')).toBe(backupListError !== null);
+    expect(create?.includes('disabled=""')).toBe(false);
+  });
+
   it('keeps the Settings persistent Stop available while a Start is pending', () => {
     const tunnel = {
       ...EMPTY_TUNNEL_STATUS,

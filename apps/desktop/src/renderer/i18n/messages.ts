@@ -3,6 +3,7 @@ import patch602Release from '../features/release-notes/v6.0.2.json' with { type:
 import patch603Release from '../features/release-notes/v6.0.3.json' with { type: 'json' };
 import patch604Release from '../features/release-notes/v6.0.4.json' with { type: 'json' };
 import patch605Release from '../features/release-notes/v6.0.5.json' with { type: 'json' };
+import patch606Release from '../features/release-notes/v6.0.6.json' with { type: 'json' };
 
 export type MessageKey = keyof typeof th;
 
@@ -880,6 +881,7 @@ export const th = {
   'error.logViewerOpen': 'ไม่สามารถเปิดหน้าต่างดู log ได้',
   'error.openExternalPage': 'ไม่สามารถเปิดลิงก์ภายนอกได้',
   'error.desktopService': 'การเชื่อมต่อเซอร์วิส Desktop ล้มเหลว',
+  'error.backupListing': 'อ่านรายการสำรองข้อมูลไม่ได้ ข้อมูลเดิมยังอยู่ กรุณาลองอีกครั้งหรือเปิดการตั้งค่ากู้คืนข้อมูล',
   'error.workspaceAdd': 'ไม่สามารถเพิ่ม workspace ได้',
   'error.workspaceSelect': 'ไม่สามารถเลือก workspace ได้',
   'error.workspaceArchive': 'ไม่สามารถเปลี่ยนสถานะเก็บถาวรของ workspace ได้',
@@ -956,6 +958,12 @@ export const th = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.th.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.th.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.th.description,
+  'whatsNew.606.startup.title': patch606Release.entries.startup.th.title,
+  'whatsNew.606.startup.description': patch606Release.entries.startup.th.description,
+  'whatsNew.606.profiles.title': patch606Release.entries.profiles.th.title,
+  'whatsNew.606.profiles.description': patch606Release.entries.profiles.th.description,
+  'whatsNew.606.installer.title': patch606Release.entries.installer.th.title,
+  'whatsNew.606.installer.description': patch606Release.entries.installer.th.description,
   'whatsNew.605.gitStatus.title': patch605Release.entries.gitStatus.th.title,
   'whatsNew.605.gitStatus.description': patch605Release.entries.gitStatus.th.description,
   'whatsNew.605.startupDiagnostics.title': patch605Release.entries.startupDiagnostics.th.title,
@@ -2184,6 +2192,7 @@ export const en = {
   'error.logViewerOpen': 'Log viewer could not be opened',
   'error.openExternalPage': 'The external link could not be opened',
   'error.desktopService': 'Desktop service request failed',
+  'error.backupListing': 'Backup list is unavailable. Existing data was not changed. Retry or open Recovery settings.',
   'error.workspaceAdd': 'Workspace could not be added',
   'error.workspaceSelect': 'Workspace could not be selected',
   'error.workspaceArchive': 'Workspace archive state could not be changed',
@@ -2260,6 +2269,12 @@ export const en = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.en.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.en.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.en.description,
+  'whatsNew.606.startup.title': patch606Release.entries.startup.en.title,
+  'whatsNew.606.startup.description': patch606Release.entries.startup.en.description,
+  'whatsNew.606.profiles.title': patch606Release.entries.profiles.en.title,
+  'whatsNew.606.profiles.description': patch606Release.entries.profiles.en.description,
+  'whatsNew.606.installer.title': patch606Release.entries.installer.en.title,
+  'whatsNew.606.installer.description': patch606Release.entries.installer.en.description,
   'whatsNew.605.gitStatus.title': patch605Release.entries.gitStatus.en.title,
   'whatsNew.605.gitStatus.description': patch605Release.entries.gitStatus.en.description,
   'whatsNew.605.startupDiagnostics.title': patch605Release.entries.startupDiagnostics.en.title,

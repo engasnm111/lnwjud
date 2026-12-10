@@ -8,6 +8,7 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+$')][string] $LegacyVersion = '5.9.7',
     [switch] $FlatLegacy,
     [switch] $CleanInstall,
+    [ValidateSet('CurrentUser', 'AllUsers')][string] $InstallScope = 'CurrentUser',
     [switch] $ExerciseRunningGuard,
     [switch] $ExerciseLegacyUpdater,
     [string] $ReceiptFile
@@ -34,7 +35,15 @@ $output = Join-Path $evidence 'package'
 $environmentKey = 'LNWJUD_SETUP_TEST_ROOT'
 New-Item -ItemType Directory -Path $install,$programs,$desktopFolder,$legacyProfile,$project,$output -Force | Out-Null
 
-$registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
+if ($InstallScope -eq 'AllUsers') {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'The isolated AllUsers fixture requires an already elevated test runner.'
+    }
+}
+$registryHive = if ($InstallScope -eq 'AllUsers') { 'LocalMachine' } else { 'CurrentUser' }
+$registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey($registryHive, 'Registry64')
 $uninstallKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$fixtureId"
 $locationKey = "SOFTWARE\$fixtureId"
 $legacyLauncher = Join-Path $install 'lnwjud.exe'
@@ -48,9 +57,28 @@ function Require([bool] $Condition, [string] $Reason) {
     if (-not $Condition) { throw $Reason }
 }
 
-function Run-Installer([string] $Executable) {
-    $run = Start-Process -FilePath $Executable -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
+function Run-Installer([string] $Executable, [string] $Arguments = '/S') {
+    $run = Start-Process -FilePath $Executable -WindowStyle Hidden -ArgumentList $Arguments -Wait -PassThru
     Require ($run.ExitCode -eq 0) "Installer exited $($run.ExitCode): $Executable"
+}
+
+
+function Run-Uninstaller {
+    # NSIS normally starts a temporary copy and the initial process can report
+    # success before that copy fails. Use our own fixture-local copy plus _?=
+    # to wait for the actual uninstall and observe its real exit code.
+    $original = Join-Path $install 'uninstall-native.exe'
+    $copy = Join-Path $evidence ("uninstall-observer-" + [guid]::NewGuid().ToString('N') + '.exe')
+    Copy-Item -LiteralPath $original -Destination $copy
+    $run = $null
+    try {
+        # _?= must be last and unquoted, including a fixture path with spaces.
+        $run = Start-Process -FilePath $copy -WindowStyle Hidden -ArgumentList "/S _?=$install" -Wait -PassThru
+        Require ($run.ExitCode -eq 0) "Uninstaller exited $($run.ExitCode): $original"
+    } finally {
+        if ($run) { $run.Dispose() }
+        Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+    }
 }
 
 function Verify-LegacyUpdaterLaunch([string] $Setup, [string] $Desktop) {
@@ -172,7 +200,7 @@ function Build-FixturePackage {
     $containmentArgs = @{}
     if ($ContainmentDirectory) { $containmentArgs.ContainmentDirectory = $ContainmentDirectory }
     & (Join-Path $PSScriptRoot 'build-native-windows-setup.ps1') -RuntimeExe $runtime `
-        -OutputDirectory $output -FixtureId $fixtureId -FixtureInstallFolder $install @containmentArgs @desktopArguments | Out-Null
+        -OutputDirectory $output -FixtureId $fixtureId -FixtureInstallFolder $install -FixtureScope $InstallScope @containmentArgs @desktopArguments | Out-Null
     Get-Content -LiteralPath (Join-Path $output 'native-windows-setup.json') -Raw | ConvertFrom-Json
 }
 
@@ -300,6 +328,50 @@ try {
         $installedRuntime = Join-Path $release 'lnwjud-runtime.exe'
         $installedDesktop = Join-Path $release $desktopEntry
         Verify-InstalledPayload $package $release
+        $shell = New-Object -ComObject WScript.Shell
+        Require (Test-Path -LiteralPath $desktopShortcut -PathType Leaf) 'Fresh install omitted the default Desktop shortcut.'
+        Require (Test-Path -LiteralPath $shortcut -PathType Leaf) 'Fresh install omitted the default Start Menu shortcut.'
+        foreach ($path in @($desktopShortcut, $shortcut)) {
+            $link = $shell.CreateShortcut($path)
+            Require ($link.TargetPath -ieq $installedDesktop) "Fresh shortcut targets the wrong executable: $path"
+            Require ($link.WorkingDirectory -ieq $release) "Fresh shortcut has the wrong working directory: $path"
+        }
+        $selected = $registry.OpenSubKey($uninstallKey)
+        Require ($selected.GetValue('CreateDesktopShortcut') -ceq '1') 'Desktop shortcut preference was not registered.'
+        Require ($selected.GetValue('CreateStartMenuShortcut') -ceq '1') 'Start Menu shortcut preference was not registered.'
+        $selected.Dispose()
+        $receiptScope = Get-Content -LiteralPath (Join-Path $install 'native/rollback.ini') -Raw
+        $expectedScope = if ($InstallScope -eq 'AllUsers') { 'all' } else { 'user' }
+        Require ($receiptScope -match "(?m)^Scope=$expectedScope\s*$") 'Setup saved the wrong installation scope.'
+
+        # The same installer must preserve an explicit opt-out on later silent
+        # updates, even when an earlier interrupted attempt left staging links.
+        Run-Installer $package.setup '/S /desktopshortcut=0 /startmenushortcut=0'
+        Require (-not (Test-Path -LiteralPath $desktopShortcut)) 'Desktop opt-out did not remove its installed shortcut.'
+        Require (-not (Test-Path -LiteralPath $shortcut)) 'Start Menu opt-out did not remove its installed shortcut.'
+        Set-Content -LiteralPath (Join-Path $desktopFolder 'lnwjud-native-pending.lnk') -Value 'stale Setup staging link' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $programs 'lnwjud-native-pending.lnk') -Value 'stale Setup staging link' -Encoding ascii
+        Run-Installer $package.setup
+        Require (-not (Test-Path -LiteralPath $desktopShortcut)) 'A silent update forgot the Desktop opt-out.'
+        Require (-not (Test-Path -LiteralPath $shortcut)) 'A silent update forgot the Start Menu opt-out.'
+        Require (-not (Test-Path -LiteralPath (Join-Path $desktopFolder 'lnwjud-native-pending.lnk'))) 'Setup left an old Desktop staging link.'
+
+        # Failure after activation must restore both absent shortcuts and the
+        # previous intent, not silently turn a failed repair into an opt-in.
+        $failed = Start-Process -FilePath $package.setup -WindowStyle Hidden -ArgumentList '/S /desktopshortcut=1 /startmenushortcut=1 /fixture-fail-activation' -Wait -PassThru
+        Require ($failed.ExitCode -eq 5) "Injected shortcut activation failure returned $($failed.ExitCode)."
+        Require (-not (Test-Path -LiteralPath $desktopShortcut)) 'Failed repair retained a new Desktop shortcut.'
+        Require (-not (Test-Path -LiteralPath $shortcut)) 'Failed repair retained a new Start Menu shortcut.'
+        $selected = $registry.OpenSubKey($uninstallKey)
+        Require ($selected.GetValue('CreateDesktopShortcut') -ceq '0') 'Failed repair changed the Desktop preference.'
+        Require ($selected.GetValue('CreateStartMenuShortcut') -ceq '0') 'Failed repair changed the Start Menu preference.'
+        $selected.Dispose()
+
+        Run-Installer $package.setup '/S /desktopshortcut=1 /startmenushortcut=1'
+        Remove-Item -LiteralPath $desktopShortcut
+        Run-Installer $package.setup
+        Require ($shell.CreateShortcut($desktopShortcut).TargetPath -ieq $installedDesktop) 'Reinstall did not repair the missing Desktop shortcut.'
+        Require ($shell.CreateShortcut($shortcut).TargetPath -ieq $installedDesktop) 'Reinstall did not preserve the Start Menu shortcut.'
         $fresh = Join-Path $evidence 'fresh user profile'
         Require (Test-Path -LiteralPath $stdioLauncher -PathType Leaf) 'The clean installer omitted the stable MCP launcher.'
         Require ((Get-ChildItem -LiteralPath $release -File -Filter '*.exe').Count -eq $package.installedExecutables.Where({ $_.path -notmatch '/' }).Count) 'Setup included unexpected executable files.'
@@ -331,11 +403,32 @@ process.stdout.write(result.stdout);
         Require ($LASTEXITCODE -eq 0 -and $snapshot.value.version -ceq $package.version) 'The clean runtime version does not match.'
         Require ($snapshot.value.workspaces.Count -eq 0) 'A clean launch imported a workspace without selecting a profile.'
         Require (@($snapshot.value.optionalProviders | Where-Object enabled).Count -eq 0) 'Fresh setup enabled an optional provider.'
-        Run-Installer (Join-Path $install 'uninstall-native.exe')
+        Run-Uninstaller
         $staleRegistration = $registry.OpenSubKey($uninstallKey)
         Require ($null -eq $staleRegistration) 'Clean uninstall left a Windows registration.'
         Require (-not (Test-Path -LiteralPath $stdioLauncher)) 'Clean uninstall left the MCP launcher.'
+        Require (-not (Test-Path -LiteralPath $desktopShortcut)) 'Clean uninstall left the Desktop shortcut.'
+        Require (-not (Test-Path -LiteralPath $shortcut)) 'Clean uninstall left the Start Menu shortcut.'
         Require (Test-Path -LiteralPath (Join-Path $fresh 'lnwjud.sqlite')) 'Clean uninstall deleted the user profile.'
+        # A fresh install opting out must not remove a same-named shortcut
+        # that existed independently of this installation.
+        New-Item -ItemType Directory -Path $desktopFolder,$programs -Force | Out-Null
+        $externalHashes = @{}
+        foreach ($path in @($desktopShortcut, $shortcut)) {
+            $external = $shell.CreateShortcut($path)
+            $external.TargetPath = Join-Path $env:SystemRoot 'System32/notepad.exe'
+            $external.Arguments = 'unrelated shortcut fixture'
+            $external.Save()
+            $externalHashes[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        }
+        Run-Installer $package.setup '/S /desktopshortcut=0 /startmenushortcut=0'
+        foreach ($path in @($desktopShortcut, $shortcut)) {
+            Require ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $externalHashes[$path]) 'Fresh opt-out changed a pre-existing shortcut.'
+        }
+        Run-Uninstaller
+        foreach ($path in @($desktopShortcut, $shortcut)) {
+            Require ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $externalHashes[$path]) 'Opt-out uninstall changed a pre-existing shortcut.'
+        }
         $verifiedJson = [ordered]@{
             fixture = $evidence
             releaseId = $package.releaseId
@@ -345,6 +438,11 @@ process.stdout.write(result.stdout);
             runtimeSha256 = ($package.installedExecutables | Where-Object { $_.path -ceq 'lnwjud-runtime.exe' } | Select-Object -First 1).sha256
             desktopManifestSha256 = $package.desktopManifestSha256
             cleanInstall = $true
+            installScope = $InstallScope
+            defaultShortcutsCreated = $true
+            shortcutOptOutPreserved = $true
+            shortcutRepairVerified = $true
+            shortcutRollbackVerified = $true
             separateUserProfile = $true
             optionalProvidersOff = $true
             cleanUninstall = $true
@@ -570,15 +668,7 @@ try {
 
     $unknownFile = Join-Path (Split-Path -Parent $installedDesktop) 'local-user-note.txt'
     Set-Content -LiteralPath $unknownFile -Value 'Preserve locally added file' -Encoding ascii
-    $rollback = Join-Path $install 'uninstall-native.exe'
-    Run-Installer $rollback
-    # NSIS relaunches its uninstaller from a temporary copy, so the process
-    # can outlive Start-Process. Wait for the rollback to finish before reading
-    # the restored registration and payload.
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
-    while ((Test-Path -LiteralPath $installedDesktop -PathType Leaf) -and [DateTimeOffset]::UtcNow -lt $deadline) {
-        Start-Sleep -Milliseconds 200
-    }
+    Run-Uninstaller
     $restored = $registry.OpenSubKey($uninstallKey)
     Require ($restored.GetValue('DisplayVersion') -ceq $LegacyVersion) 'Rollback did not restore the legacy registry version.'
     Require ($restored.GetValue('UninstallString') -ceq $legacyUninstall) 'Rollback did not restore the legacy uninstaller.'

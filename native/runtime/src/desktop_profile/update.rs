@@ -195,6 +195,9 @@ pub fn initialize_windows_portable(root: &Path) -> Result<ActiveProfile> {
     if let Some(selected) = read_portable_active(&profiles)? {
         return Ok(selected);
     }
+    if let Some(selected) = super::recover_missing_pointer(&profiles, None)? {
+        return Ok(selected);
+    }
 
     let staging = tempfile::Builder::new()
         .prefix("profile-")
@@ -1263,6 +1266,36 @@ mod tests {
                 .as_deref(),
             Some("original")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn portable_missing_profile_pointer_retains_the_latest_data_generation() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = dunce::canonicalize(sandbox.path())?.join("lnwjud-portable");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
+        let original = root.join("data");
+        set_value(&original, "before-first-migration")?;
+        let first = initialize_windows_portable(&root)?;
+        set_value(&first.data_path, "latest-settings")?;
+        fs::remove_file(root.join("profiles").join(POINTER))?;
+
+        let recovered = initialize_windows_portable(&root)?;
+        assert_eq!(recovered, first);
+        assert_eq!(
+            Store::open(&recovered.data_path)?
+                .setting("profile-update-test")?
+                .as_deref(),
+            Some("latest-settings")
+        );
+        assert_eq!(
+            Store::open(&original)?
+                .setting("profile-update-test")?
+                .as_deref(),
+            Some("before-first-migration")
+        );
+        assert_eq!(initialize_windows_portable(&root)?, first);
         Ok(())
     }
 

@@ -2,6 +2,13 @@
 
 Release history is maintained here for release authoring; the [README](README.md) contains installation and product documentation, while each [GitHub Release](https://github.com/engasnm111/lnwjud/releases) provides the public Highlights, Features, Fixes and downloads.
 
+### What's new in v6.0.6
+
+- **Backup errors no longer block startup.** An unavailable backup listing leaves the dashboard and Settings usable, displays a retryable warning, and records only safe diagnostic metadata. Backup availability is no longer mistaken for an empty list.
+- **Recover a missing profile pointer without replacing existing data.** Setup and Windows Portable reuse only an unambiguous, verified native generation. Running owners, incomplete migrations, pending update candidates and damaged databases are preserved with a contextual error instead of silently creating a new empty profile.
+- **Windows installation scope and shortcuts.** Setup offers Current User and All Users selection, requests administrator permission for machine-wide changes, and enables Desktop and Start Menu shortcuts by default for new installations. Upgrades retain their scope, location and recorded shortcut preferences; failed activation restores the prior shortcut state.
+- **ไทย** เปิดหน้าหลักต่อได้เมื่ออ่านรายการ Backup ไม่สำเร็จ พร้อมคำเตือนที่ลองใหม่ได้และไม่แสดงข้อมูลที่อ่านไม่ได้ว่าเป็นรายการว่าง กู้คืนตัวชี้โปรไฟล์ที่หายโดยรักษาฐานข้อมูลเดิมและไม่เลือกข้อมูลที่ย้ายค้างหรือกำลังใช้งาน พร้อมหน้าเลือก Current User / All Users และตัวเลือกสร้างทางลัดบน Desktop และ Start Menu ในตัวติดตั้ง Windows
+
 ### What's new in v6.0.5
 
 - **Git status respects Windows directory junction ignores.** Ignored junctions no longer appear as untracked changes in the native Git status, and the MCP project snapshot no longer counts untracked entries as staged. Unignored entries and tracked changes remain visible.

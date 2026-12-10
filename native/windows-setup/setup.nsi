@@ -2,6 +2,7 @@ Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "nsDialogs.nsh"
 
 !ifdef DESKTOP_PAYLOAD
   !addplugindir /x86-unicode "${SHELL_PLUGIN_DIRECTORY}"
@@ -67,11 +68,9 @@ ShowInstDetails show
 ShowUninstDetails show
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
-!ifdef FIXTURE_INSTALL_DIR
-  RequestExecutionLevel user
-!else
-  RequestExecutionLevel highest
-!endif
+; Current-user installs keep the initiating Windows identity. Only a selected
+; machine installation is relaunched with runas, after its scope/path are fixed.
+RequestExecutionLevel user
 
 Var Scope
 Var RegistryView
@@ -87,10 +86,24 @@ Var FailureStep
 Var SetupLog
 Var UpdateRoot
 Var LegacyUpdaterRelaunch
+Var ScopeElevation
+Var ElevationArguments
+Var CreateDesktop
+Var CreateStartMenu
+Var OptionsDialog
+Var CurrentUserRadio
+Var AllUsersRadio
+Var DesktopCheckbox
+Var StartMenuCheckbox
 
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipElevatedPage
 !insertmacro MUI_PAGE_WELCOME
+Page custom ScopePageCreate ScopePageLeave
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipElevatedPage
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom TasksPageCreate TasksPageLeave
 !insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
@@ -106,6 +119,27 @@ LangString WrongPath ${LANG_ENGLISH} "Select the existing lnwjud installation fo
 LangString WrongPath ${LANG_THAI} "เลือกโฟลเดอร์ที่ติดตั้ง lnwjud เดิมเพื่อลงทับ"
 LangString MissingWebView ${LANG_ENGLISH} "Install the Microsoft Edge WebView2 Runtime and run lnwjud Setup again. An all-users installation requires the machine-wide runtime."
 LangString MissingWebView ${LANG_THAI} "ติดตั้ง Microsoft Edge WebView2 Runtime แล้วเปิดตัวติดตั้ง lnwjud อีกครั้ง การติดตั้งสำหรับผู้ใช้ทุกคนต้องใช้ Runtime สำหรับทั้งเครื่อง"
+
+LangString ScopeTitle ${LANG_ENGLISH} "Choose who can use lnwjud"
+LangString ScopeTitle ${LANG_THAI} "เลือกผู้ใช้ที่สามารถใช้งาน lnwjud"
+LangString ScopeDescription ${LANG_ENGLISH} "Choose the installation scope for this computer."
+LangString ScopeDescription ${LANG_THAI} "เลือกขอบเขตการติดตั้งบนคอมพิวเตอร์เครื่องนี้"
+LangString CurrentUserOption ${LANG_ENGLISH} "Install for me only (Current User)"
+LangString CurrentUserOption ${LANG_THAI} "ติดตั้งสำหรับฉันเท่านั้น (Current User)"
+LangString AllUsersOption ${LANG_ENGLISH} "Install for all users (requires administrator permission)"
+LangString AllUsersOption ${LANG_THAI} "ติดตั้งสำหรับผู้ใช้ทุกคน (ต้องใช้สิทธิ์ผู้ดูแลระบบ)"
+LangString ExistingScope ${LANG_ENGLISH} "This upgrade keeps the existing installation scope and folder. To change scope, uninstall first while keeping your application data."
+LangString ExistingScope ${LANG_THAI} "การอัปเกรดจะใช้ขอบเขตและโฟลเดอร์เดิม หากต้องการเปลี่ยนขอบเขต ให้ถอนการติดตั้งโดยเก็บข้อมูลแอปไว้ก่อน"
+LangString TasksTitle ${LANG_ENGLISH} "Choose shortcuts"
+LangString TasksTitle ${LANG_THAI} "เลือกทางลัด"
+LangString TasksDescription ${LANG_ENGLISH} "Setup saves these choices for future updates."
+LangString TasksDescription ${LANG_THAI} "โปรแกรมติดตั้งจะจดจำตัวเลือกเหล่านี้สำหรับการอัปเดตครั้งต่อไป"
+LangString DesktopOption ${LANG_ENGLISH} "Create a desktop shortcut"
+LangString DesktopOption ${LANG_THAI} "สร้างทางลัดบนเดสก์ท็อป"
+LangString StartMenuOption ${LANG_ENGLISH} "Create a Start Menu shortcut"
+LangString StartMenuOption ${LANG_THAI} "สร้างทางลัดในเมนู Start"
+LangString ElevationFailed ${LANG_ENGLISH} "Administrator permission was not granted. No installation changes were made. Run Setup again to retry or choose Current User for a new installation."
+LangString ElevationFailed ${LANG_THAI} "ไม่ได้รับสิทธิ์ผู้ดูแลระบบ จึงยังไม่มีการเปลี่ยนแปลงการติดตั้ง กรุณาเปิดตัวติดตั้งอีกครั้ง หรือเลือก Current User สำหรับการติดตั้งใหม่"
 
 !ifdef TRIAL_BUILD
   !define MUI_WELCOMEPAGE_TITLE "lnwjud ${APP_VERSION} trial"
@@ -201,6 +235,161 @@ LangString MissingWebView ${LANG_THAI} "ติดตั้ง Microsoft Edge Web
   !endif
 !macroend
 
+; A runas handoff has already collected these choices in the initiating user's
+; wizard. It must not offer a second scope change under the administrator's SID.
+Function SkipElevatedPage
+  ${If} $ScopeElevation == "yes"
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function ScopePageCreate
+  Call SkipElevatedPage
+  !insertmacro MUI_HEADER_TEXT "$(ScopeTitle)" "$(ScopeDescription)"
+  nsDialogs::Create 1018
+  Pop $OptionsDialog
+  ${If} $OptionsDialog == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateRadioButton} 0 12u 100% 16u "$(CurrentUserOption)"
+  Pop $CurrentUserRadio
+  ${NSD_CreateRadioButton} 0 40u 100% 24u "$(AllUsersOption)"
+  Pop $AllUsersRadio
+  ${If} $Scope == "all"
+    ${NSD_Check} $AllUsersRadio
+  ${Else}
+    ${NSD_Check} $CurrentUserRadio
+  ${EndIf}
+  ${If} $LegacyPath != ""
+    EnableWindow $CurrentUserRadio 0
+    EnableWindow $AllUsersRadio 0
+    ${NSD_CreateLabel} 0 80u 100% 48u "$(ExistingScope)"
+    Pop $0
+  ${EndIf}
+  !ifdef FIXTURE_INSTALL_DIR
+    EnableWindow $CurrentUserRadio 0
+    EnableWindow $AllUsersRadio 0
+  !endif
+  nsDialogs::Show
+FunctionEnd
+
+Function ScopePageLeave
+  ${If} $LegacyPath != ""
+    Return
+  ${EndIf}
+  !ifdef FIXTURE_INSTALL_DIR
+    Return
+  !endif
+  ${NSD_GetState} $AllUsersRadio $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $Scope "all"
+    ${If} $INSTDIR == "${DEFAULT_INSTALL_DIR}"
+      StrCpy $INSTDIR "$PROGRAMFILES64\lnwjud"
+    ${EndIf}
+  ${Else}
+    StrCpy $Scope "user"
+    ${If} $INSTDIR == "$PROGRAMFILES64\lnwjud"
+      StrCpy $INSTDIR "${DEFAULT_INSTALL_DIR}"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function TasksPageCreate
+  Call SkipElevatedPage
+  !insertmacro MUI_HEADER_TEXT "$(TasksTitle)" "$(TasksDescription)"
+  nsDialogs::Create 1018
+  Pop $OptionsDialog
+  ${If} $OptionsDialog == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateCheckbox} 0 12u 100% 20u "$(DesktopOption)"
+  Pop $DesktopCheckbox
+  ${NSD_SetState} $DesktopCheckbox $CreateDesktop
+  ${NSD_CreateCheckbox} 0 40u 100% 20u "$(StartMenuOption)"
+  Pop $StartMenuCheckbox
+  ${NSD_SetState} $StartMenuCheckbox $CreateStartMenu
+  nsDialogs::Show
+FunctionEnd
+
+Function TasksPageLeave
+  ${NSD_GetState} $DesktopCheckbox $CreateDesktop
+  ${NSD_GetState} $StartMenuCheckbox $CreateStartMenu
+FunctionEnd
+
+; Query the effective process token, not Administrators group membership:
+; a split-token administrator running Current User setup is still unelevated.
+!macro ReadTokenElevation output
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  StrCpy ${output} 0
+  System::Call 'advapi32::OpenProcessToken(p -1, i 0x0008, *p .r3) i .r4'
+  ${If} $4 != 0
+    StrCpy $5 0
+    System::Call 'advapi32::GetTokenInformation(p r3, i 20, *i .r5, i 4, *i .r4) i .r6'
+    System::Call 'kernel32::CloseHandle(p r3)'
+    ${If} $6 != 0
+    ${AndIf} $5 != 0
+      StrCpy ${output} 1
+    ${EndIf}
+  ${EndIf}
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+!macroend
+
+; The verified StdUtils plugin keeps the original process alive until the
+; elevated installer finishes, including its exit code for silent update callers.
+; Release our mutex before spawning; the child reacquires it before any mutation.
+!macro ElevateSelectedScope executable
+  !ifndef FIXTURE_INSTALL_DIR
+    ${If} $Scope == "all"
+      !insertmacro ReadTokenElevation $0
+      ${If} $0 != 1
+        System::Call 'kernel32::CloseHandle(p $Mutex)'
+        StrCpy $Mutex 0
+        Push "${executable}"
+        Push "runas"
+        Push "$ElevationArguments"
+        StdUtils::ExecShellWaitEx /NOUNLOAD
+        Pop $0
+        Pop $1
+        ${If} $0 == "ok"
+          Push $1
+          StdUtils::WaitForProcEx /NOUNLOAD
+          Pop $2
+          ${If} $2 == "error"
+            StrCpy $2 5
+          ${EndIf}
+          SetErrorLevel $2
+          Quit
+        ${EndIf}
+        IfSilent +2
+        MessageBox MB_ICONSTOP|MB_OK "$(ElevationFailed)"
+        SetErrorLevel 5
+        Abort
+      ${EndIf}
+    ${EndIf}
+  !endif
+!macroend
+
+Function RequireSelectedScope
+  StrCpy $ElevationArguments "/allusers /scope-elevated /desktopshortcut=$CreateDesktop /startmenushortcut=$CreateStartMenu /setup-language=$LANGUAGE"
+  IfSilent 0 +2
+    StrCpy $ElevationArguments "$ElevationArguments /S"
+  ${If} $UpdateRoot != ""
+    StrCpy $ElevationArguments "$ElevationArguments /oneclick-update"
+  ${EndIf}
+  ${If} $LegacyUpdaterRelaunch == "yes"
+    StrCpy $ElevationArguments "$ElevationArguments --updated --force-run"
+  ${EndIf}
+  ; NSIS requires /D= last, with the path (including spaces) left unquoted.
+  StrCpy $ElevationArguments "$ElevationArguments /D=$INSTDIR"
+  !insertmacro ElevateSelectedScope "$EXEPATH"
+FunctionEnd
+
 Function .onInit
   !insertmacro OwnSetup
   StrCpy $Scope "user"
@@ -209,7 +398,20 @@ Function .onInit
   ; Capture /D before either the fixture or registry can change $INSTDIR.
   StrCpy $UpdateRoot ""
   StrCpy $LegacyUpdaterRelaunch "no"
+  StrCpy $ScopeElevation "no"
+  StrCpy $CreateDesktop "1"
+  StrCpy $CreateStartMenu "1"
   ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/scope-elevated" $1
+  ${IfNot} ${Errors}
+    StrCpy $ScopeElevation "yes"
+    !insertmacro ReadTokenElevation $1
+    ${If} $1 != 1
+      SetErrorLevel 5
+      Abort
+    ${EndIf}
+  ${EndIf}
   ClearErrors
   ${GetOptions} $0 "/oneclick-update" $1
   ${IfNot} ${Errors}
@@ -220,13 +422,32 @@ Function .onInit
   ${EndIf}
   !ifdef FIXTURE_INSTALL_DIR
     StrCpy $INSTDIR "${FIXTURE_INSTALL_DIR}"
-    !insertmacro DetectInstallation HKCU user 64 ""
+    !ifdef FIXTURE_ALL_USERS
+      StrCpy $Scope "all"
+      !insertmacro DetectInstallation HKLM all 64 ""
+    !else
+      !insertmacro DetectInstallation HKCU user 64 ""
+    !endif
     ${If} $LegacyPath != ""
     ${AndIf} $LegacyPath != "${FIXTURE_INSTALL_DIR}"
       SetErrorLevel 5
       Abort
     ${EndIf}
   !else
+    ${If} $ScopeElevation == "yes"
+      ; A credential prompt can change HKCU. The selected machine root must
+      ; never fall back to the administrator account's per-user installation.
+      StrCpy $Scope "all"
+      !insertmacro DetectInstallation HKLM all 64 "$INSTDIR"
+      !insertmacro DetectInstallation HKLM all 32 "$INSTDIR"
+      !insertmacro DetectInstallation HKLM all 64 ""
+      !insertmacro DetectInstallation HKLM all 32 ""
+      ${If} $LegacyPath != ""
+      ${AndIf} $LegacyPath != $INSTDIR
+        SetErrorLevel 5
+        Abort
+      ${EndIf}
+    ${Else}
     ; When /D= (or UpdateRoot) targets a specific path, match that exact
     ; installation across HKCU and HKLM before falling back to hive order.
     ${If} $INSTDIR != ""
@@ -251,9 +472,20 @@ Function .onInit
         ${EndIf}
       ${EndIf}
     ${EndIf}
-    IfSilent skip_setup_language
-    !insertmacro MUI_LANGDLL_DISPLAY
-    skip_setup_language:
+    ${EndIf}
+    ${If} $ScopeElevation == "yes"
+      ${GetParameters} $0
+      ClearErrors
+      ${GetOptions} $0 "/setup-language=" $1
+      ${If} $1 == ${LANG_ENGLISH}
+      ${OrIf} $1 == ${LANG_THAI}
+        StrCpy $LANGUAGE $1
+      ${EndIf}
+    ${Else}
+      IfSilent skip_setup_language
+      !insertmacro MUI_LANGDLL_DISPLAY
+      skip_setup_language:
+    ${EndIf}
   !endif
   ; Never turn an explicit one-click update into a fresh install or redirect
   ; it to a different registration, even with an elevated Windows account.
@@ -290,6 +522,36 @@ Function .onInit
       ${EndIf}
     ${EndIf}
   !endif
+  !insertmacro SelectViews
+  ReadRegStr $0 SHCTX "${UNINSTALL_KEY}" "CreateDesktopShortcut"
+  ${If} $0 == "0"
+    StrCpy $CreateDesktop "0"
+  ${EndIf}
+  ReadRegStr $0 SHCTX "${UNINSTALL_KEY}" "CreateStartMenuShortcut"
+  ${If} $0 == "0"
+    StrCpy $CreateStartMenu "0"
+  ${EndIf}
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/desktopshortcut=" $1
+  ${IfNot} ${Errors}
+    ${If} $1 != "0"
+    ${AndIf} $1 != "1"
+      SetErrorLevel 5
+      Abort
+    ${EndIf}
+    StrCpy $CreateDesktop $1
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "/startmenushortcut=" $1
+  ${IfNot} ${Errors}
+    ${If} $1 != "0"
+    ${AndIf} $1 != "1"
+      SetErrorLevel 5
+      Abort
+    ${EndIf}
+    StrCpy $CreateStartMenu $1
+  ${EndIf}
 FunctionEnd
 
 !ifdef DESKTOP_PAYLOAD
@@ -349,6 +611,8 @@ FunctionEnd
     !insertmacro RestoreValue "Publisher" "$Receipt"
     !insertmacro RestoreValue "UninstallString" "$Receipt"
     !insertmacro RestoreValue "QuietUninstallString" "$Receipt"
+    !insertmacro RestoreValue "CreateDesktopShortcut" "$Receipt"
+    !insertmacro RestoreValue "CreateStartMenuShortcut" "$Receipt"
   ${Else}
     DeleteRegKey SHCTX "${UNINSTALL_KEY}"
   ${EndIf}
@@ -357,9 +621,9 @@ FunctionEnd
   ${If} $0 == "yes"
     CopyFiles /SILENT /FILESONLY "$INSTDIR\native\rollback\lnwjud.lnk" "$Programs"
   ${EndIf}
+  Delete "$DesktopFolder\lnwjud.lnk"
   ReadINIStr $0 "$Receipt" "Install" "DesktopShortcut"
   ${If} $0 == "yes"
-    Delete "$DesktopFolder\lnwjud.lnk"
     CopyFiles /SILENT /FILESONLY "$INSTDIR\native\rollback\desktop\lnwjud.lnk" "$DesktopFolder"
   ${EndIf}
 !macroend
@@ -435,6 +699,7 @@ FunctionEnd
 !macroend
 
 Section "Install lnwjud"
+  Call RequireSelectedScope
   StrCpy $FailureStep "initialization"
   StrCpy $SetupLog "$TEMP\lnwjud-setup.log"
   !ifdef FIXTURE_INSTALL_DIR
@@ -571,6 +836,8 @@ Section "Install lnwjud"
     !insertmacro RecordValue "Publisher" "$Receipt.new" setup_failed
     !insertmacro RecordValue "UninstallString" "$Receipt.new" setup_failed
     !insertmacro RecordValue "QuietUninstallString" "$Receipt.new" setup_failed
+    !insertmacro RecordValue "CreateDesktopShortcut" "$Receipt.new" setup_failed
+    !insertmacro RecordValue "CreateStartMenuShortcut" "$Receipt.new" setup_failed
     Rename "$Receipt.new" "$Receipt"
     IfErrors setup_failed
 
@@ -599,17 +866,28 @@ Section "Install lnwjud"
     !insertmacro RecordValue "Publisher" "$AttemptReceipt" setup_failed
     !insertmacro RecordValue "UninstallString" "$AttemptReceipt" setup_failed
     !insertmacro RecordValue "QuietUninstallString" "$AttemptReceipt" setup_failed
+    !insertmacro RecordValue "CreateDesktopShortcut" "$AttemptReceipt" setup_failed
+    !insertmacro RecordValue "CreateStartMenuShortcut" "$AttemptReceipt" setup_failed
     StrCpy $FailureStep "write uninstaller and pending shortcuts"
     ClearErrors
     WriteUninstaller "$INSTDIR\uninstall-native.exe"
     IfErrors revert_activation
-    CreateDirectory "$Programs"
-    IfErrors revert_activation
+    ; Remove only staging links owned by previous Setup attempts, including
+    ; a crashed attempt whose later retry opts out of creating shortcuts.
+    Delete "$Programs\lnwjud-native-pending.lnk"
+    Delete "$DesktopFolder\lnwjud-native-pending.lnk"
+    ClearErrors
     SetOutPath "$INSTDIR\${RELEASE_SUBDIR}"
-    CreateShortCut "$Programs\lnwjud-native-pending.lnk" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" "" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" 0
-    IfErrors revert_activation
-    ${If} ${FileExists} "$PLUGINSDIR\attempt\desktop\lnwjud.lnk"
+    ${If} $CreateStartMenu == "1"
+      CreateDirectory "$Programs"
+      IfErrors revert_activation
+      CreateShortCut "$Programs\lnwjud-native-pending.lnk" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" "" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" 0
+      IfErrors revert_activation
+    ${EndIf}
+    ${If} $CreateDesktop == "1"
       ClearErrors
+      CreateDirectory "$DesktopFolder"
+      IfErrors revert_activation
       CreateShortCut "$DesktopFolder\lnwjud-native-pending.lnk" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" "" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}" 0
       IfErrors revert_activation
     ${EndIf}
@@ -652,23 +930,40 @@ Section "Install lnwjud"
     stdio_activated:
 
     StrCpy $FailureStep "activate Start menu shortcut"
-    Delete "$Programs\lnwjud.lnk"
     ClearErrors
-    Rename "$Programs\lnwjud-native-pending.lnk" "$Programs\lnwjud.lnk"
-    IfErrors revert_activation
-    IfFileExists "$DesktopFolder\lnwjud-native-pending.lnk" 0 register_app
+    ${If} $CreateStartMenu == "1"
+    ${OrIf} $LegacyPath != ""
+      ${If} ${FileExists} "$Programs\lnwjud.lnk"
+        Delete "$Programs\lnwjud.lnk"
+        IfErrors revert_activation
+      ${EndIf}
+    ${EndIf}
+    ${If} $CreateStartMenu == "1"
+      Rename "$Programs\lnwjud-native-pending.lnk" "$Programs\lnwjud.lnk"
+      IfErrors revert_activation
+    ${EndIf}
     StrCpy $FailureStep "activate Desktop shortcut"
-    Delete "$DesktopFolder\lnwjud.lnk"
     ClearErrors
-    Rename "$DesktopFolder\lnwjud-native-pending.lnk" "$DesktopFolder\lnwjud.lnk"
-    IfErrors revert_activation
-  register_app:
+    ${If} $CreateDesktop == "1"
+    ${OrIf} $LegacyPath != ""
+      ${If} ${FileExists} "$DesktopFolder\lnwjud.lnk"
+        Delete "$DesktopFolder\lnwjud.lnk"
+        IfErrors revert_activation
+      ${EndIf}
+    ${EndIf}
+    ${If} $CreateDesktop == "1"
+      Rename "$DesktopFolder\lnwjud-native-pending.lnk" "$DesktopFolder\lnwjud.lnk"
+      IfErrors revert_activation
+    ${EndIf}
+
     StrCpy $FailureStep "register installed version"
     ClearErrors
     WriteRegStr SHCTX "${UNINSTALL_KEY}" "DisplayName" "lnwjud"
     WriteRegStr SHCTX "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
     WriteRegStr SHCTX "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}"
     WriteRegStr SHCTX "${UNINSTALL_KEY}" "Publisher" "lnwjud"
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "CreateDesktopShortcut" "$CreateDesktop"
+    WriteRegStr SHCTX "${UNINSTALL_KEY}" "CreateStartMenuShortcut" "$CreateStartMenu"
     WriteRegStr SHCTX "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr SHCTX "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\uninstall-native.exe$\"'
     WriteRegStr SHCTX "${UNINSTALL_KEY}" "QuietUninstallString" '$\"$INSTDIR\uninstall-native.exe$\" /S'
@@ -737,6 +1032,10 @@ Section "Install lnwjud"
       !insertmacro RestoreValue "UninstallString" "$AttemptReceipt"
       IfErrors attempt_restore_failed
       !insertmacro RestoreValue "QuietUninstallString" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+      !insertmacro RestoreValue "CreateDesktopShortcut" "$AttemptReceipt"
+      IfErrors attempt_restore_failed
+      !insertmacro RestoreValue "CreateStartMenuShortcut" "$AttemptReceipt"
       IfErrors attempt_restore_failed
     ${EndIf}
     Delete "$Programs\lnwjud-native-pending.lnk"
@@ -833,6 +1132,16 @@ SectionEnd
 
 Function un.onInit
   !insertmacro OwnSetup
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/scope-elevated" $1
+  ${IfNot} ${Errors}
+    !insertmacro ReadTokenElevation $1
+    ${If} $1 != 1
+      SetErrorLevel 5
+      Abort
+    ${EndIf}
+  ${EndIf}
   !ifdef FIXTURE_INSTALL_DIR
     ${If} $INSTDIR != "${FIXTURE_INSTALL_DIR}"
       SetErrorLevel 5
@@ -847,6 +1156,14 @@ Function un.onInit
     SetErrorLevel 5
     Abort
   ${EndIf}
+  ; The original uninstaller is already running from NSIS's temporary copy.
+  ; _?= keeps the selected root and avoids a second detached uninstaller process,
+  ; allowing the unelevated parent to relay the actual uninstall exit code.
+  StrCpy $ElevationArguments "/scope-elevated"
+  IfSilent 0 +2
+    StrCpy $ElevationArguments "$ElevationArguments /S"
+  StrCpy $ElevationArguments "$ElevationArguments _?=$INSTDIR"
+  !insertmacro ElevateSelectedScope "$EXEPATH"
   !insertmacro SelectViews
 FunctionEnd
 

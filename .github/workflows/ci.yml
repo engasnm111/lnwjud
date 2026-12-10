@@ -975,6 +975,8 @@ jobs:
 
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -CleanInstall -ExerciseDesktop -ReceiptFile (Join-Path $evidence 'clean-setup-verified.json')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -CleanInstall -InstallScope AllUsers -ExerciseDesktop -ReceiptFile (Join-Path $evidence 'allusers-setup-verified.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & scripts/verify-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ExerciseDesktop -ExerciseRunningGuard -ReceiptFile (Join-Path $evidence 'setup-verified.json')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & scripts/verify-native-windows-setup-standard.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ReceiptFile (Join-Path $evidence 'standard-setup-verified.json')

@@ -1,0 +1,35 @@
+{
+  "version": "6.0.6",
+  "entries": {
+    "startup": {
+      "th": {
+        "title": "เปิดหน้าหลักได้เมื่ออ่านรายการสำรองข้อมูลไม่สำเร็จ",
+        "description": "ปัญหาการอ่านรายการ Backup จะแสดงคำเตือนและให้ลองใหม่ โดยยังเข้าหน้าหลักและตั้งค่าได้ แสดงสถานะไม่พร้อมใช้งานแทนข้อความว่าไม่มี Backup และไม่เก็บข้อความผิดพลาดที่อาจมีข้อมูลลับลงใน journal"
+      },
+      "en": {
+        "title": "Backup-list errors no longer block the dashboard",
+        "description": "A failed backup listing shows a retryable warning while the dashboard and Settings remain accessible. Unavailable backup data is distinguished from an empty list, and the journal retains only safe diagnostic metadata."
+      }
+    },
+    "profiles": {
+      "th": {
+        "title": "กู้คืนตัวชี้โปรไฟล์โดยรักษาฐานข้อมูลเดิม",
+        "description": "หาก active-profile.json หาย จะใช้โปรไฟล์ที่ตรวจสอบได้เพียงชุดเดียวแทนการสร้างฐานข้อมูลว่าง ไม่เลือกโปรไฟล์ที่กำลังใช้งาน อัปเดตไม่สมบูรณ์ หรือมีหลายชุดให้สับสน และระบุส่วนของข้อมูลที่หาไม่พบให้ชัดเจนขึ้น"
+      },
+      "en": {
+        "title": "Recover a missing profile pointer without replacing data",
+        "description": "When active-profile.json is missing, startup restores only one verified completed profile instead of silently creating an empty database. Active, ambiguous, unfinished, or damaged profiles are preserved with a contextual error."
+      }
+    },
+    "installer": {
+      "th": {
+        "title": "เลือก All Users และสร้างทางลัดจาก Setup",
+        "description": "ตัวติดตั้ง Windows มีหน้าเลือก Current User หรือ All Users พร้อมตัวเลือกสร้างทางลัดบน Desktop และ Start Menu ที่เปิดไว้สำหรับการติดตั้งใหม่ ขอสิทธิ์ผู้ดูแลระบบตามขอบเขตที่เลือก และรักษาตัวเลือกกับโฟลเดอร์เดิมระหว่างอัปเดต"
+      },
+      "en": {
+        "title": "Choose installation scope and desktop shortcuts",
+        "description": "Windows Setup exposes Current User and All Users choices plus Desktop and Start Menu shortcuts enabled by default for fresh installs. Elevation follows the chosen scope; upgrades keep the installation path and recorded shortcut preferences."
+      }
+    }
+  }
+}
