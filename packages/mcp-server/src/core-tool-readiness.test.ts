@@ -44,11 +44,11 @@ describe('core tool readiness', () => {
   it('tracks one representative contract for every core tool in the complete inventory', () => {
     const registry = coreRegistry();
     const referenceUpgradeCatalog = UPGRADE_TOOL_CATALOG.filter((entry) => !entry.name.startsWith('ecc_'));
-    expect(registry.listAll()).toHaveLength(289);
+    expect(registry.listAll()).toHaveLength(285);
     const advertisedUpgradeCount = referenceUpgradeCatalog.filter((entry) => entry.deliveryState !== 'feature_disabled' && entry.deliveryState !== 'planned').length;
     expect(registry.list()).toHaveLength(coreToolNames(registry).length + advertisedUpgradeCount);
     expect(referenceUpgradeCatalog).toHaveLength(161);
-    expect(coreToolNames(registry)).toHaveLength(128);
+    expect(coreToolNames(registry)).toHaveLength(124);
     expect(registry.listAll().some((tool) => tool.name === 'ponytail_session' || tool.name.startsWith('ecc_'))).toBe(false);
     expect(Object.keys(CORE_TOOL_SMOKE_INPUTS).sort()).toEqual(coreToolNames(registry));
   });
@@ -115,7 +115,7 @@ describe('core tool readiness', () => {
     expect(calls).toContain('capabilities.accessibility');
   });
 
-  it('keeps the exhaustive success matrix aligned with all 128 core tools', () => {
+  it('keeps the exhaustive success matrix aligned with all 124 core tools', () => {
     const registry = coreRegistry();
     const generic = Object.keys(CORE_TOOL_SMOKE_INPUTS).filter((name) => !STATEFUL_CORE_SUCCESS_TOOLS.has(name));
     expect([...generic, ...STATEFUL_CORE_SUCCESS_TOOLS].sort()).toEqual(coreToolNames(registry));

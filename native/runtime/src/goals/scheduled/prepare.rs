@@ -325,15 +325,17 @@ fn schedule_request(
         start.minute(),
         start.second(),
     );
-    let connector = mention.unwrap_or("the lnwjud connector attached to this chat");
+    let connector = mention.unwrap_or("Resolve the same lnwjud connector attached to this chat.");
     let prompt = format!(
-        "Use {connector}. Start with claim_scheduled_continuation for \
+        "{connector}\nUse the same authorized lnwjud connector and call claim_scheduled_continuation first for \
         continuationId={id}, goalId={goal}, workspaceId={workspace}. On recurring_acquired, \
-        get the latest Goal checkpoint, and continue its authorized work. \
-        Checkpoint durable progress with resumeContext. Preserve the same hourly Native ChatGPT task. \
-        On workspace_busy_noop or already_claimed, return without workspace changes. On receipt_required, \
-        reconcile the exact native task receipt. On terminal_cleanup_required, use the current \
-        Native Scheduled Task surface to make the exact task non-runnable and record its receipt."
+        read the latest Goal, checkpoint and exact managed process/CI state; continue authorized work \
+        and checkpoint evidence with resumeContext. Preserve the same hourly Native ChatGPT task. \
+        On workspace_busy_noop, already_claimed or not_due, do not mutate or create another task. \
+        On receipt_required, reconcile the actual native task receipt. On engineering_adoption_required, \
+        inspect the existing Goal and adopt its policy only when supported and authorized; retry the same claim. \
+        On terminal_cleanup_required, make the exact native task non-runnable and record its verified receipt. \
+        On terminal_noop, do not execute work. Never fabricate receipts, switch hosts or bypass validation."
     );
     json!({
         "provider": "chatgpt_scheduled_task", "occurrence": "interval", "intervalMinutes": 60,

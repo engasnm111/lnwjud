@@ -45,7 +45,6 @@ mod git_tools;
 mod logs;
 mod policy;
 mod workspace_files;
-mod writer;
 
 const MAX_ACTIVE_CALLS: u32 = 8;
 
@@ -246,7 +245,6 @@ impl McpHost {
                 .store
                 .mcp_processes
                 .has_active_in_workspace(workspace)?
-            || self.store.legacy_writer_is_active(workspace)?
             || crate::jobs::active_in_workspace(&*self.store.connection()?, workspace)?
         {
             return Err(RuntimeError::Conflict(
@@ -257,10 +255,6 @@ impl McpHost {
     }
 
     fn verify_development_mutation(&self) -> Result<()> {
-        crate::migration::verify_migrated_writes_settled(
-            &*self.store.connection()?,
-            &self.files.workspace().id,
-        )?;
         if self
             .store
             .desktop_processes
@@ -268,14 +262,6 @@ impl McpHost {
         {
             return Err(RuntimeError::Conflict(
                 "A Desktop managed process is still active in this workspace".to_owned(),
-            ));
-        }
-        if self
-            .store
-            .legacy_writer_is_active(&self.files.workspace().id)?
-        {
-            return Err(RuntimeError::Conflict(
-                "A writer from the previous profile still owns this workspace".to_owned(),
             ));
         }
         Ok(())
@@ -292,7 +278,7 @@ impl McpHost {
     pub(crate) async fn invoke(
         &self,
         name: String,
-        mut arguments: Map<String, Value>,
+        arguments: Map<String, Value>,
     ) -> CallToolResult {
         if *self.store.update_shutdown.borrow() {
             return tool_error(RuntimeError::Conflict(
@@ -386,21 +372,11 @@ impl McpHost {
             let _handoff = handoff;
             let (scoped, policy) = host.admit(&name, &arguments)?;
             let workspace = scoped.files.workspace().id.clone();
-            let proof = writer::file_proof(&name, &mut arguments)?;
             let _mutation = if policy::starts_workspace_mutation(&name, &arguments) {
                 // Refresh locally completed managed processes before attempting
                 // the cross-process lock, which those processes may still own.
                 scoped.verify_idle_workspace()?;
-                let guard = match proof.as_ref() {
-                    Some(proof) => crate::writer_lease::enter_file_mutation(
-                        &scoped.store,
-                        &workspace,
-                        scoped.actor,
-                        scoped.session_id(),
-                        proof,
-                    )?,
-                    None => scoped.store.enter_unleased_mutation(&workspace)?,
-                };
+                let guard = scoped.store.enter_mutation(&workspace)?;
                 scoped.verify_idle_workspace()?;
                 Some(guard)
             } else {
@@ -497,10 +473,6 @@ impl McpHost {
             return logs::invoke(self, name, arguments);
         }
         match name {
-            "workspace_writer_lease_acquire"
-            | "workspace_writer_lease_status"
-            | "workspace_writer_lease_renew"
-            | "workspace_writer_lease_release" => writer::invoke(self, name, arguments),
             "permission_profile" => {
                 let _: Empty = decode(arguments)?;
                 Ok(policy.summary())
@@ -634,7 +606,7 @@ impl McpHost {
                 let request: FinishGoal = decode(arguments)?;
                 let _mutation = if matches!(request.status, FinishStatus::Completed) {
                     self.verify_idle_workspace()?;
-                    Some(self.store.enter_unleased_mutation(workspace)?)
+                    Some(self.store.enter_mutation(workspace)?)
                 } else {
                     None
                 };
@@ -853,7 +825,10 @@ fn tool_success(mut value: Value, image_read: bool) -> CallToolResult {
 pub(crate) fn server_info() -> ServerConfig {
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::new("lnwjud", env!("CARGO_PKG_VERSION")))
-        .with_instructions("Native lnwjud MCP host scoped to a registered workspace.")
+        .with_instructions(concat!(
+            "Native lnwjud MCP host scoped to a registered workspace. Use the following continuation guidance only for authorized work.\n\n",
+            include_str!("../../../.agents/skills/lnwjud-scheduled-continuation/SKILL.md")
+        ))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1011,10 +986,6 @@ pub(crate) fn catalog() -> &'static Vec<Tool> {
         tools.extend(logs::tools());
         tools.extend(optional_tools::tools());
         tools.extend(workspace_files::office_tools());
-        tools.extend(writer::tools());
-        for tool in &mut tools {
-            writer::advertise_file_proof(tool);
-        }
         tools
     })
 }
@@ -1345,292 +1316,6 @@ mod tests {
             std::fs::read_to_string(project.path().join("marker.txt"))?,
             "marker"
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn workspace_writer_mcp_release_requires_exact_owner_and_returns_receipt() -> Result<()> {
-        let profile = tempfile::tempdir()?;
-        let project = tempfile::tempdir()?;
-        let store = Arc::new(Store::open(profile.path())?);
-        let workspace = store.register_workspace(project.path())?;
-        write_setting(&*store.connection()?, "stdio_permission_profile", "full")?;
-        let host = McpHost::new(
-            WorkspaceFiles::open(workspace.clone())?,
-            store.clone(),
-            crate::profile_ipc::STDIO_ACTOR,
-        );
-        let foreign = host.clone().with_new_session();
-        let request = |args: Value| args.as_object().unwrap().clone();
-        let call = |name: &str, args: Value| host.invoke(name.to_owned(), request(args));
-        let scope = json!({"workspaceId": workspace.id});
-        let acquire = call("workspace_writer_lease_acquire", scope.clone()).await;
-        let lease = acquire.structured_content.unwrap();
-        let proof = json!({"leaseId": lease["leaseId"], "leaseToken": lease["leaseToken"], "generation": lease["generation"]});
-        let owned = json!({"workspaceId": workspace.id, "writerLease": proof});
-        let status = call("workspace_writer_lease_status", scope.clone())
-            .await
-            .structured_content
-            .unwrap();
-        assert_eq!(status["state"], "active");
-        assert!(status.get("leaseToken").is_none());
-        assert!(status.get("ownerSessionId").is_none());
-        let write = json!({"workspaceId": workspace.id, "path": "owner.txt", "content": "owner"});
-        let result = call("write_file", write.clone())
-            .await
-            .structured_content
-            .unwrap();
-        assert_eq!(result["error"]["code"], "CONFLICT");
-        let mut proven_write = request(write);
-        proven_write.insert("writerLease".to_owned(), proof);
-        let result = foreign
-            .invoke("write_file".to_owned(), proven_write.clone())
-            .await;
-        assert_eq!(
-            result.structured_content.unwrap()["error"]["code"],
-            "CONFLICT"
-        );
-        assert!(!project.path().join("owner.txt").exists());
-        let result = foreign
-            .invoke(
-                "workspace_writer_lease_release".to_owned(),
-                request(owned.clone()),
-            )
-            .await;
-        assert_eq!(
-            result.structured_content.unwrap()["error"]["code"],
-            "CONFLICT"
-        );
-        assert!(
-            call("workspace_writer_lease_renew", owned.clone())
-                .await
-                .structured_content
-                .unwrap()["expiresAt"]
-                .is_string()
-        );
-        assert!(
-            host.invoke("write_file".to_owned(), proven_write)
-                .await
-                .is_error
-                != Some(true)
-        );
-        assert_eq!(
-            std::fs::read_to_string(project.path().join("owner.txt"))?,
-            "owner"
-        );
-
-        let lock = store.mutation_gate.enter(&workspace.id)?;
-        let busy = call("workspace_writer_lease_release", owned.clone()).await;
-        assert_eq!(
-            busy.structured_content.unwrap()["error"]["code"],
-            "CONFLICT"
-        );
-        drop(lock);
-        let released = call("workspace_writer_lease_release", owned.clone()).await;
-        assert_eq!(
-            released.structured_content.unwrap(),
-            json!({"workspaceId": workspace.id, "released": true, "generation": lease["generation"]})
-        );
-        assert_eq!(
-            call("workspace_writer_lease_status", scope.clone())
-                .await
-                .structured_content
-                .unwrap()["state"],
-            "unleased"
-        );
-        let second = call("workspace_writer_lease_acquire", scope)
-            .await
-            .structured_content
-            .unwrap();
-        assert_eq!(second["generation"], 2);
-        assert_eq!(
-            call("workspace_writer_lease_release", owned)
-                .await
-                .structured_content
-                .unwrap()["error"]["code"],
-            "CONFLICT"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn persisted_writer_blocks_unowned_mutations_across_sessions_and_desktop() -> Result<()> {
-        let profile = tempfile::tempdir()?;
-        let project = tempfile::tempdir()?;
-        let independent = tempfile::tempdir()?;
-        let store = Arc::new(Store::open(profile.path())?);
-        let other_store = Store::open(profile.path())?;
-        let workspace = store.register_workspace(project.path())?;
-        let other = store.register_workspace(independent.path())?;
-        {
-            let db = store.connection()?;
-            write_setting(&db, "permission_profile", "full")?;
-            write_setting(&db, "desktop_full_bypass_all", "true")?;
-        }
-        let host = McpHost::new(
-            WorkspaceFiles::open(workspace.clone())?,
-            store.clone(),
-            "desktop-mcp-http",
-        );
-        let other_host = McpHost::new(
-            WorkspaceFiles::open(other)?,
-            store.clone(),
-            "desktop-mcp-http",
-        );
-        let proof: crate::writer_lease::Proof =
-            serde_json::from_value(crate::writer_lease::acquire(
-                &other_store,
-                &workspace.id,
-                "owner",
-                "session",
-                60,
-                false,
-            )?)
-            .unwrap();
-        let call = |name: &str, args: Value| {
-            host.invoke(name.to_owned(), args.as_object().unwrap().clone())
-        };
-        let write = json!({"path":"marker.txt","content":"marker"});
-        for (name, args) in [
-            ("write_file", write.clone()),
-            ("shell", json!({"command":"echo marker > shell.txt"})),
-            ("process_start", json!({"executable":"unused"})),
-        ] {
-            let denied = call(name, args).await;
-            assert_eq!(
-                denied.structured_content.unwrap()["error"]["code"],
-                "CONFLICT",
-                "{name}"
-            );
-        }
-        assert!(other_store.enter_unleased_mutation(&workspace.id).is_err());
-        assert!(
-            store
-                .desktop_processes
-                .start(&store, &workspace.id, false)
-                .await
-                .is_err()
-        );
-        assert!(!project.path().join("marker.txt").exists());
-        assert!(!project.path().join("shell.txt").exists());
-        let independent_result = other_host
-            .invoke("write_file".to_owned(), write.as_object().unwrap().clone())
-            .await;
-        assert!(!independent_result.is_error.unwrap_or_default());
-        let invocation = uuid::Uuid::new_v4();
-        let generation = crate::writer_lease::begin(
-            &other_store,
-            &workspace.id,
-            "owner",
-            "session",
-            invocation,
-            Some(&proof),
-        )?;
-        other_store
-            .connection()?
-            .execute("UPDATE native_writer_leases SET expires_ms=0", [])?;
-        assert!(other_store.enter_unleased_mutation(&workspace.id).is_err());
-        assert!(
-            crate::writer_lease::release(&other_store, &workspace.id, "owner", "session", &proof)
-                .is_err()
-        );
-        crate::writer_lease::settle(
-            &other_store,
-            &workspace.id,
-            "owner",
-            "session",
-            invocation,
-            generation,
-        )?;
-        // An expired credential must not be interpreted as unleased.
-        assert!(other_store.enter_unleased_mutation(&workspace.id).is_err());
-        crate::writer_lease::release(&other_store, &workspace.id, "owner", "session", &proof)?;
-        let result = call("write_file", write).await;
-        assert!(!result.is_error.unwrap_or_default(), "{result:?}");
-        assert_eq!(
-            std::fs::read_to_string(project.path().join("marker.txt"))?,
-            "marker"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn migrated_writer_blocks_new_development_work_until_legacy_calls_are_reconciled()
-    -> Result<()> {
-        let generation = tempfile::tempdir()?;
-        let legacy = tempfile::tempdir()?;
-        let project = tempfile::tempdir()?;
-        let data = generation.path().join("profile");
-        let store = Arc::new(Store::open(&data)?);
-        let workspace = store.register_workspace(project.path())?;
-        let source = dunce::canonicalize(legacy.path())?;
-        std::fs::write(
-            generation.path().join("prepared.json"),
-            serde_json::to_vec(&json!({
-                "preparedDataPath": dunce::canonicalize(&data)?,
-                "sourceDataPath": source,
-            }))
-            .unwrap(),
-        )?;
-        let database = rusqlite::Connection::open(source.join("workspace-writer-leases.sqlite"))?;
-        database.execute_batch(
-            "CREATE TABLE workspace_writer_calls (workspace_id TEXT NOT NULL);
-             CREATE TABLE workspace_writer_leases (
-               workspace_id TEXT NOT NULL, lease_id TEXT, expires_at INTEGER NOT NULL
-             );",
-        )?;
-        database.execute(
-            "INSERT INTO workspace_writer_leases VALUES (?1, 'legacy-owner', 4102444800000)",
-            [&workspace.id],
-        )?;
-        {
-            let db = store.connection()?;
-            write_setting(&db, "permission_profile", "full")?;
-            write_setting(&db, "desktop_full_bypass_all", "true")?;
-        }
-        let host = McpHost::new(
-            WorkspaceFiles::open(workspace.clone())?,
-            store.clone(),
-            "desktop-mcp-http",
-        );
-        let call = |name: &str, arguments: Value| {
-            host.invoke(name.to_owned(), arguments.as_object().unwrap().clone())
-        };
-        let command = json!({"command":"echo verified > marker.txt"});
-        let blocked = call("shell", command.clone()).await;
-        assert_eq!(
-            blocked.structured_content.unwrap()["error"]["code"],
-            "CONFLICT"
-        );
-        assert!(!project.path().join("marker.txt").exists());
-        let start = call(
-            "process_start",
-            json!({"executable":std::env::current_exe()?, "args":["--list"]}),
-        )
-        .await;
-        assert_eq!(
-            start.structured_content.unwrap()["error"]["code"],
-            "CONFLICT"
-        );
-        database.execute("UPDATE workspace_writer_leases SET expires_at = 0", [])?;
-        database.execute(
-            "INSERT INTO workspace_writer_calls VALUES (?1)",
-            [&workspace.id],
-        )?;
-        let blocked = call("shell", command.clone()).await;
-        assert_eq!(
-            blocked.structured_content.unwrap()["error"]["code"],
-            "CONFLICT"
-        );
-        assert!(!project.path().join("marker.txt").exists());
-
-        // The fixture simulates reconciliation by the legacy owner. Native
-        // admission is read-only and never clears those reservations itself.
-        database.execute("DELETE FROM workspace_writer_calls", [])?;
-        let allowed = call("shell", command).await;
-        assert!(!allowed.is_error.unwrap_or_default(), "{allowed:?}");
-        assert_eq!(allowed.structured_content.unwrap()["exitCode"], 0);
-        assert!(project.path().join("marker.txt").exists());
         Ok(())
     }
 

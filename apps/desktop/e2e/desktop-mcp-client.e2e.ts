@@ -81,7 +81,7 @@ test('desktop serves the real MCP client development workflow', async () => {
     await client.connect(new StreamableHTTPClientTransport(endpoint));
     const tools = await client.listTools();
     const expectedCoreTools = [
-      'workspace_list', 'workspace_path_preflight', 'workspace_writer_lease_acquire', 'workspace_writer_lease_status', 'workspace_writer_lease_renew', 'workspace_writer_lease_release', 'workspace_register', 'workspace_info', 'workspace_tree', 'project_snapshot',
+      'workspace_list', 'workspace_path_preflight', 'workspace_register', 'workspace_info', 'workspace_tree', 'project_snapshot',
       'engineering_prepare_task', 'engineering_start_task', 'engineering_get_status', 'engineering_build_artifact',
       'engineering_complete_build', 'engineering_upload_worker', 'read_file', 'read_files',
       'search_files', 'search_text', 'git_status', 'git_diff', 'git_log', 'git_clone_safe', 'git_clone_status', 'git_clone_cancel', 'git', 'write_file', 'write_file_status',

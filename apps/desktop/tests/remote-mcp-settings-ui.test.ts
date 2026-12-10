@@ -64,9 +64,9 @@ describe('Remote MCP ngrok settings UI', () => {
     expect(settingsCssSource).toContain('margin-bottom: 10px;');
   });
 
-  it('uses zero-click ChatGPT OAuth handoff and contains no legacy PIN or pairing UI', () => {
+  it('requires explicit local ChatGPT OAuth consent and contains no legacy PIN or pairing UI', () => {
     expect(settingsSource).toContain("t('settingsPage.remoteFirstTimeHint')");
-    expect(messagesSource).toContain('The browser hands off through a one-time 127.0.0.1 lnwjud Desktop approval and returns to ChatGPT automatically.');
+    expect(messagesSource).toContain('use the browser on the same computer as lnwjud and click Approve connection on the 127.0.0.1 page.');
     expect(settingsSource).toContain("runRemoteMcpAction('resetOauth')");
     expect(settingsSource).not.toMatch(/pairingCode|pairing_code|pairingRequired|remote-mcp-pairing/i);
     expect(homeSource).not.toMatch(/pairingCode|pairing_code|remote-mcp-pairing/i);

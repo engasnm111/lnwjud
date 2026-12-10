@@ -18,6 +18,7 @@ mod jobs;
 pub mod mcp;
 pub mod mcp_http;
 pub mod migration;
+mod mutation_gate;
 mod optional_tools;
 mod pdf;
 mod process_logs;
@@ -52,7 +53,6 @@ mod windows_processes;
 pub mod windows_secrets;
 mod workflows;
 mod workspace_tree;
-pub mod writer_lease;
 
 use thiserror::Error;
 

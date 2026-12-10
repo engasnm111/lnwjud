@@ -1,6 +1,6 @@
 [package]
 name = "lnwjud-desktop"
-version = "6.0.6"
+version = "6.0.7"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

@@ -417,7 +417,7 @@ async fn pairing(State(pairing): State<Arc<Pairing>>, uri: Uri, headers: HeaderM
             .replace("{{TOKEN}}", &escape_html(&pairing.token));
         let mut response = Html(html).into_response();
         let policy = format!(
-            "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         );
         if let Ok(policy) = HeaderValue::try_from(policy) {
             response

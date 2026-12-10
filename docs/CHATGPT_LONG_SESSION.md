@@ -1,115 +1,37 @@
-# ChatGPT Chat + lnwjud: Outcome-Driven Continuity
+# ChatGPT + lnwjud: Native continuation and Engineering Harness
 
-> สถานะ: ใช้กับ lnwjud v4.11.0+ ผ่าน ChatGPT Chat + Plugins / MCP
-> เป้าหมาย: ให้ ChatGPT ใช้ lnwjud ทำงานต่อเนื่องจนผลลัพธ์ที่ผู้ใช้สั่งเสร็จ และให้ Scheduled Task ปลุก turn ใหม่มารับงานเดิมต่อได้อย่างปลอดภัยเมื่อ turn ก่อนถูก platform ขัดจังหวะ
-> นโยบาย: กลุ่ม `codex_*` ปิดเป็นค่าเริ่มต้นและไม่ advertise เว้นแต่ผู้ใช้เปิดเอง
+> Contract: v6.0.7 source. The published version is shown in README. Older 4.x/5.x evidence remains historical.
 
-## 1. กติกาหลัก: จบตามผลลัพธ์ ไม่ใช่เวลา
+## Choose the real connector
 
-lnwjud ไม่มี elapsed-time cutoff และไม่เติมข้อความให้ ChatGPT หยุด, handoff หรือรอคำว่า “ทำต่อ” ตามเวลาที่ผ่านไป
+Use the exact lnwjud plugin or host binding authorized by the user. Check workspace, repository and existing Goal/process. Do not fall back to another machine. The native server embeds the [canonical skill](../.agents/skills/lnwjud-scheduled-continuation/SKILL.md) in MCP initialization; the host must still expose the actual tools and allow native scheduled tasks. This does not automatically install a ChatGPT skill or grant background execution.
 
-เมื่อเชื่อม MCP สำเร็จ server จะประกาศกติกาให้ client ว่า:
+## Durable Goal and hourly continuation
 
-- ใช้ tools ต่อจน requested outcome เสร็จ
-- ห้ามหยุดหรือขอให้ผู้ใช้พิมพ์ `continue` เพียงเพราะเวลาผ่านไป
-- หยุดเมื่อเสร็จจริง, ต้องการคำตัดสิน/สิทธิ์ใหม่จากผู้ใช้ หรือมี external blocker ที่ทำต่ออย่างปลอดภัยไม่ได้
-- background task ใช้ตามธรรมชาติของ command ไม่ใช่ใช้เพื่อหนี timer
+- Start or resume one Goal with `run_goal` (ordinary work) or `engineering_start_task` (Engineering). Use the original goalKey; do not create a new Goal for a previously established host-only driver. Set scheduledContinuation auto only with authorization; use off when opting out.
+- Read get_goal and existing continuation state. Use prepare_scheduled_continuation with expectedRevision, checkpoint details and exact connector mention when supplied. Follow watchdogAction: create only if requested, reuse the existing native task, or reconcile ambiguous evidence. The host creates the real Native ChatGPT Scheduled Task. Record actual ID, first due time and execution-mode receipt; do not invent cloud confirmation.
+- Each wake must first invoke the same connector and claim the existing continuation with continuationId, goalId and workspaceId. Continue only after recurring_acquired. For workspace_busy_noop, already_claimed or not_due, avoid duplicate work. For receipt_required reconcile actual receipts. For engineering_adoption_required inspect and explicitly adopt the existing imported policy if authorized/supported. For terminal_cleanup_required only reconcile cleanup; terminal_noop means no work.
+- Use checkpoint_goal with exact revision and meaningful resumeContext (files, commands/results, decisions, pending checks, process/CI IDs). Use stepUpdates, blockers, evidence and trackedTasks truthfully. Checkpoint is not a reason to end a productive turn. On conflict, reread state.
+- Use shell for bounded synchronous commands; use process_start for suitable managed background work, then observe its exact process ID. Keep one CI watcher for a run. Inspect actual exit and workflow conclusion before recording success. A native task wake is not a writer lease and cannot guarantee uninterrupted ChatGPT execution.
 
-ไม่มีค่าคงที่ 22, 25 หรือ 60 นาทีสำหรับความต่อเนื่องของ run
+## Engineering Harness
 
-## 2. งานโต้ตอบกับงาน background
+Enable the Harness in Settings. engineering_prepare_task is read-only. engineering_start_task creates/resumes the original Goal and accepts scheduledContinuation auto/off. It uses scoped AGENTS.md, manifest/project policy, user settings and a policy digest. Prefer the smallest applicable validation; docs/typos do not require invented behavior tests, but mixed implementation/documentation and explicit release tasks retain required behavioral and delivery checks.
 
-ChatGPT ควรเรียก tools ปกติและทำ reasoning ต่อเมื่อขั้นตอนถัดไปยังต้องอาศัยผลลัพธ์ก่อนหน้า เช่น อ่านโค้ด แก้ไฟล์ รัน targeted test และแก้ failure
+Read engineering_get_status for the current risk, plan, gate state and policy. engineering_inspect_diff records source inspection evidence. Use supported managed check providers and authorized review receipts where required. A plain command or agent assertion is not automatically a passed Engineering gate. Missing providers or evidence are blockers; never bypass branch protection or claim fake independent review.
 
-ใช้ durable background task เมื่อ command มีลักษณะเหมาะสม เช่น:
+If policyChanged is true, inspect current policy. On a native active Goal with policyRefreshRevision, explicitly invoke engineering_start_task with refreshPolicyRevision at that revision and original objective, goalKey, and scope. Refresh preserves the Goal and schedule, archives old policy evidence and requires revalidation under the new digest. It refuses changed scope/delivery, active conflicting work, or incompatible required checks. For imported legacy metadata use adoptLegacyRevision only when supported and authorized. Change schedule policy separately. Never create another Goal to evade a gate.
 
-- full monorepo build/test ที่รันแยกได้
-- installer/package
-- dependency operation หรือ benchmark ที่ไม่ต้องตัดสินใจระหว่างทาง
-- service/process ที่ตั้งใจให้ทำงานต่อเบื้องหลัง
+## Verified closure
 
-เมื่อเริ่ม background task แล้ว ให้เก็บ `task_id`, ทำงานส่วนอื่นที่ไม่ชนกัน และกลับมาเช็ก `status` / `logs` / `result` จน terminal ภายใน run เดิมตราบใดที่ยังทำต่อได้ ห้ามเริ่ม command เดิมซ้ำเพียงเพราะ ChatGPT turn ใหม่ไม่เห็น process เดิมใน context
+Complete all plan steps, acceptance criteria and required Engineering gates; clear blockers and observe blocking work terminal. For an associated schedule, use cancel_scheduled_continuation, disable/delete the exact task using the actual host surface, and record the matching verified cleanup receipt with record_scheduled_continuation_receipt. Then finish_goal with current revision and terminal evidence; read get_goal to confirm. For an existing host-only task, verify the original terminal outcome and disable the same task without inventing Goal records.
 
-## 3. Persistent tunnel กับ durable execution
+If the user opts out while work continues, set scheduling off and reconcile the exact existing host task; an opted-out wake requests cleanup rather than claiming work. Never recreate or re-enable scheduling without authorization.
 
-สองส่วนนี้แก้คนละเรื่อง:
+## การใช้งานภาษาไทย
 
-- Persistent tunnel รักษา Tunnel ID เดิมและ reconnect local runtime โดยไม่ให้ผู้ใช้สร้าง connector ใหม่
-- Durable execution ทำให้ command ที่เครื่องไม่ตายเมื่อ transport หลุดชั่วคราว
+ใช้ปลั๊กอิน lnwjud เครื่องเดิมทุกครั้ง ตรวจ workspace/Goal/process และทำต่อจาก checkpoint จริง ตั้ง Native ChatGPT Scheduled Task รายชั่วโมงเพียงตัวเดียวเมื่อผู้ใช้อนุญาต ไม่ใช้ lease หรือ workflow รุ่น 5.x กับ native runtime หากมีข้อจำกัดด้าน host, provider, สิทธิ์ หรือหลักฐาน ให้บอกตามจริง เมื่อทดสอบและส่งมอบครบแล้วจึงปิด task เดิมและ Goal
 
-ทั้งสองส่วนสนับสนุน outcome-driven run แต่ไม่ควรเพิ่มคำสั่งหยุดตามเวลาเข้าไปใน tool result
+## Historical compatibility
 
-## 4. Tracker ใช้เก็บสถานะ ไม่ใช่นาฬิกานับถอยหลัง
-
-ถ้า repository มี `docs/PHASE_PROGRESS.md` ให้ใช้เป็น source of truth สำหรับงานหลาย phase:
-
-1. อ่าน pending item ที่เกี่ยวข้องก่อน ไม่สำรวจใหม่ทั้ง repoโดยไม่จำเป็น
-2. อัปเดตหลัง milestone สำคัญหรือเมื่อสถานะจริงเปลี่ยน
-3. บันทึก durable `task_id` พร้อม acceptance ที่ต้องตรวจ
-4. ทำ phase ถัดไปต่อทันทีเมื่อยังมีงานที่ปลอดภัยและอยู่ใน scope
-5. ใช้ `session_handoff` เฉพาะเมื่อผู้ใช้ขอส่งต่องาน หรือเกิด client/platform interruption ที่หลีกเลี่ยงไม่ได้
-
-## 5. Context economy ระหว่างงานยาว
-
-- ไม่แน่ใจตำแหน่งโค้ด → `search_text` ก่อน
-- ไฟล์ใหญ่ → `read_file_page` / `read_file_page_continue`
-- ตรวจซ้ำหลัง diff เล็ก → `verify_incremental`
-- project command ปกติ → `project_*`
-- command ที่รันแยกได้ → durable `shell` background
-- `process_status` เป็น snapshot; อย่า tight-poll
-
-การประหยัด context มีไว้เพิ่มพื้นที่ reasoning ไม่ใช่เป็นเหตุให้หยุดงานก่อนเสร็จ
-
-## 6. Durable Goal และ Scheduled Continuation
-
-ใช้ `run_goal` กับ Goal key คงที่เพื่อเปิดหรือสร้าง Goal แล้วอ่าน `get_goal` เพื่อดูแผน งานที่ติดตาม และ Checkpoint ล่าสุด ทุกการอัปเดต Goal ใช้บัญชีเจ้าของและ revision ปัจจุบัน หลัง milestone หรือก่อนส่งต่องาน ให้บันทึก `resumeContext` ที่ระบุไฟล์ที่เปลี่ยน คำสั่งและผลจริง การตัดสินใจ งานที่ค้าง และหลักฐาน
-
-Tracked task แต่ละงานมี provider และบทบาท `blocking_job` หรือ `supporting_service` ติดตามงานที่ค้างจนได้ผล terminal และกำหนด `cancelWithGoal` ตามขอบเขตที่ผู้ใช้อนุญาต ตรวจสถานะงานกับ provider เดิมก่อนเริ่มคำสั่งซ้ำ
-
-ใช้ Native ChatGPT Scheduled Task รายชั่วโมงหนึ่งรายการต่อ Goal เมื่อผู้ใช้อนุญาต การปลุกใช้ `claim_scheduled_continuation` เพื่อระบุ Goal, Workspace และ Task เดิม จากนั้นอ่าน Checkpoint ล่าสุดและทำงานที่อยู่ในขอบเขต หากได้ `workspace_busy_noop` หรือ `already_claimed` ให้คืนการทำงานของการปลุกครั้งนั้นและรักษารอบเวลาของ task เดิม
-
-ก่อนปิด Goal ที่มี Schedule ค้าง ให้ใช้ Native Scheduled Task ยกเลิกหรือปิด task ตัวเดิมและบันทึก receipt ที่ตรงกัน แล้วเรียก `finish_goal` และอ่าน `get_goal` เพื่อยืนยันผล terminal
-
-## 9. Codex delegation
-
-`codex_status`, `codex_run`, `codex_task_*`, `codex_stop` ไม่ register/advertise โดย default เพื่อไม่ใช้ Codex quota โดยไม่ได้ตั้งใจ
-
-ChatGPT Chat สามารถอ่าน เขียน รันคำสั่ง และตรวจผลผ่าน lnwjud tools โดยตรง การเปิด `codex_*` ทำเฉพาะเมื่อผู้ใช้ตั้งใจมอบงานให้ Codex CLI แยกต่างหาก Durable Goal Continuation ไม่ต้องใช้ Codex หรือ AI CLI ใด ๆ
-
-## 10. Prompt แนะนำสำหรับงานแบบสั่งครั้งเดียว
-
-```text
-ทำงานนี้ต่อเนื่องจน acceptance ครบทั้งหมด
-อย่าหยุดหรือรอคำว่า “ทำต่อ” เพียงเพราะเวลาผ่านไป
-ถ้ามี command ที่เหมาะกับ background ให้เก็บ task_id แล้วทำงานอื่นต่อ
-กลับมาตรวจ task จน terminal และแก้ failure ต่อใน run เดิม
-ถ้าต้อง resume ข้าม ChatGPT turn ให้ใช้ Durable Goal Continuation และ goalKey เดิม
-หยุดเฉพาะเมื่อเสร็จจริง หรือต้องการข้อมูล/สิทธิ์ใหม่จากฉันอย่างหลีกเลี่ยงไม่ได้
-```
-
-## 11. Checklist
-
-- [ ] MCP/Tunnel ออนไลน์และ workspace ถูกต้อง
-- [ ] ไม่มี budget-warning/handoff instruction แบบกำหนดนาทีใน tool result
-- [ ] MCP initialize มี outcome-driven instructions
-- [ ] goalKey คงที่เมื่อใช้ Scheduled Task
-- [ ] ตรวจงานพื้นหลังและสถานะ writer ก่อนเริ่มการทำงานที่อาจซ้ำ
-- [ ] tracker ตรงกับสถานะจริง (ถ้ามี)
-- [ ] background task ทุกตัวมี `taskId`, explicit `provider`, `role` และ `cancelWithGoal`; goal checkpoint เก็บ `trackedTasks` (โดย `activeTaskIds` เป็น legacy view)
-- [ ] ไม่มี writer สองตัวชน workspace เดียวกัน
-- [ ] terminal goal ถูก `finish_goal` แล้วและ Scheduled Task หยุด
-- [ ] Codex delegation ปิด เว้นแต่ผู้ใช้ตั้งใจเปิด
-
-## 12. Troubleshooting
-
-| อาการ | ตรวจ/แก้ |
-| --- | --- |
-| ChatGPT หยุดแถว 22–25 นาที | ตรวจว่าใช้ build v4.11.0 ที่มี outcome-driven fix และ tool result ไม่มีข้อความ `ใกล้หมด budget` |
-| Scheduled turn เริ่มงานเดิมซ้ำ | ตรวจผล `claim_scheduled_continuation` สำหรับรอบนั้น แล้วอ่าน Checkpoint และ `trackedTasks` ล่าสุด |
-| `checkpoint_goal` ได้ revision conflict | อ่าน `get_goal` ใหม่ ห้ามเขียนทับ snapshot เก่า แล้วตัดสินใจจาก revision ล่าสุด |
-| Turn ถูกขัดจังหวะระหว่างรัน | ใช้ goalKey เดิม อ่าน Checkpoint และตรวจสถานะ task หรือ workspace writer จาก runtime ก่อนทำงานซ้ำ |
-| Tunnel หลุด | ตรวจ persistent runtime doctor/reconnect ของ Tunnel ID เดิม |
-| Background task ยังรัน | ใช้ `status` / `logs` / `result`; ห้ามเริ่ม task เดิมซ้ำ |
-| Tool schema เก่า | Restart runtime ถ้าจำเป็น แล้ว Refresh connector; chat ใหม่เป็นทางเลือกสุดท้าย |
-| Typecheck ซ้ำทั้งที่ diff ไม่เปลี่ยน | ใช้ `verify_incremental` และตรวจ `cache: hit` |
-| Run ถูกขัดจังหวะจาก platform จริง | ใช้แชทเดิม + `run_goal`/goalKey + task ID; `session_handoff` เป็น recovery fallback |
+The TypeScript/Electron catalog, old skill discovery, worker leases and one-time continuations are compatibility references. Use installed runtime schemas instead of substituting unavailable tools. Local fixtures do not prove real ChatGPT scheduling, a live OAuth account, or every third-party provider.

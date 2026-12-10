@@ -52,9 +52,6 @@ export function createRuntimeSuccessServices(calls: string[]): McpApplicationSer
     taskResults: serviceProxy('taskResults', calls, () => ({workspaceId:'workspace-1',goalId:'goal-1',observedChanges:[],artifacts:[],evidenceCoverage:'partial'})),
     workflowTemplates: serviceProxy('workflowTemplates', calls, (method) => method === 'list' ? [] : {readiness:'ready'}),
     workflowStart: serviceProxy('workflowStart', calls, () => ({goalId:'goal-1',status:'active'})),
-    workspaceWriterLease: serviceProxy('workspaceWriterLease', calls, (method) => method === 'inspect'
-      ? { workspaceId: 'workspace-1', state: 'unleased', generation: 0, activeCalls: 0 }
-      : { leaseId: '00000000-0000-4000-8000-000000000001', leaseToken: 'smoke-test-only', generation: 1 }),
     workspaceInfo: serviceProxy('workspaceInfo', calls, (method, args) => {
       const requestedWorkspaceId = typeof args[1] === 'string' ? args[1] : 'workspace-1';
       const root = requestedWorkspaceId === 'ecc-workspace' ? runtimeEccWorkspaceRoot : process.cwd();

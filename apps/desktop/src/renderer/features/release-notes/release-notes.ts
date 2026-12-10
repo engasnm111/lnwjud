@@ -6,6 +6,7 @@ import patch603Release from './v6.0.3.json' with { type: 'json' };
 import patch604Release from './v6.0.4.json' with { type: 'json' };
 import patch605Release from './v6.0.5.json' with { type: 'json' };
 import patch606Release from './v6.0.6.json' with { type: 'json' };
+import patch607Release from './v6.0.7.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
   readonly id: string;
@@ -104,6 +105,13 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 ];
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch607Release.version, categories: [
+    { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
+      { id: 'workspace-writer-removal', titleKey: 'whatsNew.607.writerRemoval.title', descriptionKey: 'whatsNew.607.writerRemoval.description', badge: 'improved' },
+      { id: 'setup-finish-launch', titleKey: 'whatsNew.607.setupLaunch.title', descriptionKey: 'whatsNew.607.setupLaunch.description', badge: 'fixed' },
+      { id: 'remote-mcp-403', titleKey: 'whatsNew.607.remoteMcp403.title', descriptionKey: 'whatsNew.607.remoteMcp403.description', badge: 'fixed' },
+    ] },
+  ] },
   { version: patch606Release.version, categories: [
     { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
       { id: 'startup-backup-warning', titleKey: 'whatsNew.606.startup.title', descriptionKey: 'whatsNew.606.startup.description', badge: 'fixed' },

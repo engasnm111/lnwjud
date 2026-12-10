@@ -40,7 +40,7 @@ import {
   type FileActor,
   type DoctorProbeResult,
 } from '@lnwjud/application';
-import { createHostWindowsNativeAuthority, createHostPosixProcessRuntime, SharedManagedWriterAdmission, SqliteWorkspaceWriterLease, SecureRepositoryImportRuntime } from '@lnwjud/capabilities';
+import { createHostWindowsNativeAuthority, createHostPosixProcessRuntime, SharedManagedWriterAdmission, SecureRepositoryImportRuntime } from '@lnwjud/capabilities';
 import { AuditService, decodeActivityTargetReference, type ActivityAuditEvent, type ActivityTargetDetail, type AuditEventRepository, type AuditEventSummaryProjection } from '@lnwjud/audit';
 import { CodexDiscovery, formatCodexDiscoveryError } from '@lnwjud/codex';
 import type { GoalRecord, Result } from '@lnwjud/domain';
@@ -540,7 +540,6 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     globalSettingsProvider: (): EngineeringHarnessSettings => parseEngineeringHarnessSettings(settingsRepository.get(USER_SETTING_KEYS.engineeringHarnessSettings)).settings,
     workspaceOverrideProvider: (workspaceId): EngineeringHarnessWorkspaceOverride | undefined => parseEngineeringHarnessWorkspaceOverrides(settingsRepository.get(USER_SETTING_KEYS.engineeringHarnessWorkspaceOverrides))[workspaceId],
   });
-  const workspaceWriterLease = new SqliteWorkspaceWriterLease(path.join(dataPath, 'workspace-writer-leases.sqlite'), Date.now, writerAdmission);
   const processService = new ProcessService(workspaceRepository, {
     writerAdmission,
     ...(nativeAuthority === undefined ? {} : { nativeAuthority }),
@@ -771,7 +770,6 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
   const scheduledContinuationService = new ScheduledContinuationService(goalRepository, {
     workerLiveness: goalTaskLiveness,
     automationResumes: automationRepository,
-    workspaceWriterFence: workspaceWriterLease,
   });
   const extensionsService: ExtensionsService = createLocalExtensionsService({
     settingsJson: settingsRepository.get(EXTENSIONS_SETTINGS_KEY),
@@ -802,7 +800,6 @@ export function createDesktopRuntime(dataPath: string, options: DesktopRuntimeOp
     debugSessions,
     extensions: extensionsService,
     workspaceInfo: workspaceInfoService,
-    workspaceWriterLease,
     workspaceQuery: workspaceQueryService,
     projectSnapshot: projectSnapshotService,
     project: projectService,

@@ -48,6 +48,10 @@ pub(crate) struct StartTask {
     objective: String,
     scoped_path: Option<PathBuf>,
     adopt_legacy_revision: Option<i64>,
+    /// Explicitly refresh a changed native policy at the exact existing Goal revision.
+    refresh_policy_revision: Option<i64>,
+    /// Explicit user opt-in/out; omit to preserve the existing schedule policy.
+    scheduled_continuation: Option<crate::goals::Scheduling>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -121,10 +125,8 @@ pub fn record_local_review(data: &Path, workspace: &Path, input: impl Read) -> R
         Some(&workspace),
     )?)?;
     let workspace = &files.workspace().id;
-    let _mutation = store.enter_unleased_mutation(workspace)?;
-    if crate::jobs::active_in_workspace(&*store.connection()?, workspace)?
-        || store.legacy_writer_is_active(workspace)?
-    {
+    let _mutation = store.enter_mutation(workspace)?;
+    if crate::jobs::active_in_workspace(&*store.connection()?, workspace)? {
         return Err(RuntimeError::Conflict(
             "Workspace work is still active; record the review after it settles".to_owned(),
         ));
@@ -570,10 +572,27 @@ pub(crate) fn start_task(
         Err(RuntimeError::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
+    let refreshing = request.refresh_policy_revision.is_some();
     let legacy = existing
         .as_ref()
         .and_then(|goal| goal.get("engineering"))
         .filter(|metadata| metadata.is_object() && metadata["nativePolicyVersion"] != 1);
+    if refreshing
+        && (existing.is_none()
+            || legacy.is_some()
+            || request.adopt_legacy_revision.is_some()
+            || request.scheduled_continuation.is_some())
+    {
+        return Err(RuntimeError::Conflict(
+            "Refresh only an existing native Engineering Goal; change scheduling separately"
+                .to_owned(),
+        ));
+    }
+    if legacy.is_some() && request.scheduled_continuation.is_some() {
+        return Err(RuntimeError::Conflict(
+            "Adopt the existing Engineering Goal first, then resume it with the explicit scheduled continuation policy".to_owned(),
+        ));
+    }
     if request.adopt_legacy_revision.is_some() != legacy.is_some() {
         return Err(RuntimeError::Conflict(
             "Adopt an imported Engineering task with its exact current Goal revision".to_owned(),
@@ -591,10 +610,10 @@ pub(crate) fn start_task(
         .as_ref()
         .and_then(|goal| goal["engineering"]["scopedPath"].as_str())
         .map(PathBuf::from);
-    if let Some(goal) = existing.as_ref().filter(|_| legacy.is_some()) {
+    if let Some(goal) = existing.as_ref().filter(|_| legacy.is_some() || refreshing) {
         if goal["objective"].as_str() != Some(request.objective.trim()) {
             return Err(RuntimeError::Conflict(
-                "Adoption must preserve the original Goal objective".to_owned(),
+                "Engineering policy updates must preserve the original Goal objective".to_owned(),
             ));
         }
         if let Some(requested) = request.scoped_path.as_deref() {
@@ -604,12 +623,13 @@ pub(crate) fn start_task(
                 .transpose()?;
             if previous != Some(files.scoped_path(requested)?) {
                 return Err(RuntimeError::Denied(
-                    "Adoption must preserve the previous Engineering scope".to_owned(),
+                    "Engineering policy updates must preserve the previous Engineering scope"
+                        .to_owned(),
                 ));
             }
         }
     }
-    let scope = if legacy.is_some() {
+    let scope = if legacy.is_some() || refreshing {
         previous_scope
     } else {
         request.scoped_path.or(previous_scope)
@@ -650,7 +670,7 @@ pub(crate) fn start_task(
         let intent = existing["userIntentRevision"]
             .as_i64()
             .ok_or(RuntimeError::Unavailable)?;
-        retain_legacy_requirements(&mut metadata, legacy, intent)?;
+        retain_required_gates(&mut metadata, legacy, intent)?;
         return store.adopt_legacy_engineering(
             id,
             actor,
@@ -663,15 +683,41 @@ pub(crate) fn start_task(
             },
         );
     }
-    let request = RunGoal::from_engineering(
+    if let (Some(expected_revision), Some(existing)) =
+        (request.refresh_policy_revision, existing.as_ref())
+    {
+        let previous = &existing["engineering"];
+        if previous["nativePolicyVersion"] != 1
+            || previous["deliveryScope"] != metadata["deliveryScope"]
+        {
+            return Err(RuntimeError::Conflict(
+                "Refresh requires the same native Engineering delivery scope".to_owned(),
+            ));
+        }
+        let intent = existing["userIntentRevision"]
+            .as_i64()
+            .ok_or(RuntimeError::Unavailable)?;
+        retain_required_gates(&mut metadata, previous, intent)?;
+        return store.refresh_native_engineering(
+            id,
+            actor,
+            existing["goalId"]
+                .as_str()
+                .ok_or(RuntimeError::Unavailable)?,
+            expected_revision,
+            &metadata,
+        );
+    }
+    let mut goal_request = RunGoal::from_engineering(
         request.goal_key,
         request.objective,
         workflow["workflow"].clone(),
     )?;
-    store.run_prepared_goal(id, actor, request, Some(metadata))
+    goal_request.scheduled_continuation = request.scheduled_continuation;
+    store.run_prepared_goal(id, actor, goal_request, Some(metadata))
 }
 
-fn retain_legacy_requirements(metadata: &mut Value, legacy: &Value, intent: i64) -> Result<()> {
+fn retain_required_gates(metadata: &mut Value, legacy: &Value, intent: i64) -> Result<()> {
     if legacy["reviewFindings"].as_array().is_some_and(|findings| {
         findings.iter().any(|finding| {
             finding["severity"] == "blocking"
@@ -679,7 +725,8 @@ fn retain_legacy_requirements(metadata: &mut Value, legacy: &Value, intent: i64)
         })
     }) {
         return Err(RuntimeError::Conflict(
-            "Resolve the existing blocking Engineering review findings before adoption".to_owned(),
+            "Resolve the existing blocking Engineering review findings before changing policy"
+                .to_owned(),
         ));
     }
     let risks = ["low", "medium", "high", "critical"];
@@ -811,6 +858,7 @@ pub(crate) fn task_status(
         "unresolvedGateIds": readiness["unresolvedGateIds"], "primaryTaskKind": metadata["primaryTaskKind"],
         "riskTier": metadata["riskTier"], "deliveryScope": metadata["deliveryScope"], "gates": metadata["gates"],
         "deliveryBoundary": boundary, "effectivePolicy": current["policy"], "policyChanged": policy_changed,
+        "policyRefreshRevision": if goal["status"] == "active" && !requires_adoption && policy_changed && current["policy"]["enabled"] == true { goal["revision"].clone() } else { Value::Null },
         "engineeringTask": { "goalId": goal["goalId"], "policyDigest": metadata["policyDigest"],
             "goalRevision": goal["revision"], "userIntentRevision": goal["userIntentRevision"], "scopedPath": metadata["scopedPath"] },
     }))
@@ -940,9 +988,9 @@ fn plan_workflow(preparation: &EngineeringPreparation) -> Value {
             r"\b(review|audit)\b|ตรวจ(?:สอบ|โค้ด)|รีวิวโค้ด",
             r"\b(docs?|readme|typo|documentation)\b|เอกสาร|คำผิด",
             r"css[- ]only|style[- ]only|icon[- ]only|spacing[- ]only|ระยะห่าง|ไอคอน",
-            r"\b(refactor|restructure|rewrite)\b|รีแฟคเตอร์|ปรับโครงสร้าง",
-            r"\b(bug|fix|broken|fails?|error|regression|cannot)\b|แก้บั๊ก|พัง|เออเรอร์",
-            r"\b(add|implement|feature|create|support|enable)\b|เพิ่ม|สร้าง|รองรับ",
+            r"\b(refactor|restructure|rewrite)\b|รีแฟ[คก]เตอร์|ปรับโครงสร้าง",
+            r"\b(bug|fix|broken|fails?|error|regression|cannot|crash)\b|แก้บั[๊กค]+|แก้ปัญหา|พัง|เออเรอร์",
+            r"\b(add|implement|feature|create|support|enable|improve|enhance)\b|เพิ่ม|สร้าง|รองรับ|ปรับปรุง",
             r"\b(dependency|upgrade|maintenance|chore|cleanup)\b|อัปเดต dependency|บำรุงรักษา",
         ])
         .expect("static task patterns")
@@ -950,21 +998,42 @@ fn plan_workflow(preparation: &EngineeringPreparation) -> Value {
     let text = preparation.objective.to_lowercase();
     let delivery = requested_delivery(&text);
     let matched = TASK_PATTERNS.matches(&text);
-    let mut task = matched
-        .iter()
-        .find(|&i| i != 1 || !matched.matched(4) && !matched.matched(5) && !matched.matched(6))
-        .map_or("unknown", |i| {
-            [
-                "incident",
-                "review",
-                "docs",
-                "maintenance",
-                "refactor",
-                "bugfix",
-                "feature",
-                "maintenance",
-            ][i]
-        });
+    // Documentation often accompanies a functional change. It must not
+    // suppress the regression/coverage plan for the implementation.
+    static MECHANICAL_FIX: LazyLock<RegexSet> = LazyLock::new(|| {
+        RegexSet::new([
+            r"\b(typo|spelling|grammar)\b|คำผิด|สะกด",
+            r"\b(bug|broken|fails?|error|regression|cannot|crash|oauth|api|database|scheduler|harness)\b|แก้บั[๊กค]+|แก้ปัญหา|พัง",
+        ]).expect("static mechanical-fix patterns")
+    });
+    let mechanical_fix = MECHANICAL_FIX.matches(&text);
+    let doc_or_style_fix = (matched.matched(2) || matched.matched(3))
+        && mechanical_fix.matched(0)
+        && !mechanical_fix.matched(1)
+        && !matched.matched(4)
+        && !matched.matched(6);
+    let mut task = if matched.matched(0) {
+        "incident"
+    } else if matched.matched(4) {
+        "refactor"
+    } else if matched.matched(5) && !doc_or_style_fix {
+        "bugfix"
+    } else if matched.matched(6) {
+        "feature"
+    } else if matched.matched(2) {
+        "docs"
+    } else if matched.matched(3) || matched.matched(7) {
+        "maintenance"
+    } else if matched.matched(1) {
+        "review"
+    } else {
+        "unknown"
+    };
+    let implementation_kind = task;
+    let behavioral = matches!(
+        implementation_kind,
+        "feature" | "bugfix" | "refactor" | "incident"
+    );
     if delivery == "release" {
         task = "release";
     }
@@ -1007,6 +1076,7 @@ fn plan_workflow(preparation: &EngineeringPreparation) -> Value {
             }
         }
     }
+    let mechanical = !behavioral && (task == "docs" || task == "maintenance" && matched.matched(3));
     let (risk, reason) = if matches!(delivery, "release" | "deploy")
         || has(&[
             "data migration",
@@ -1035,7 +1105,7 @@ fn plan_workflow(preparation: &EngineeringPreparation) -> Value {
             "high",
             "The change touches a persistent, security, concurrency or platform contract.",
         )
-    } else if task == "docs" || matched.matched(3) {
+    } else if mechanical {
         (
             "low",
             "The change is documentation or a bounded mechanical edit.",
@@ -1055,7 +1125,6 @@ fn plan_workflow(preparation: &EngineeringPreparation) -> Value {
     let review = preparation.profile == Preset::Strict
         || custom.is_some_and(|custom| custom["review"] == "always");
     let high = matches!(risk, "high" | "critical");
-    let behavioral = matches!(task, "feature" | "bugfix" | "refactor" | "incident");
     let mut gates = vec![gate(
         "diff",
         "Diff and static inspection",
@@ -1156,7 +1225,12 @@ fn plan_workflow(preparation: &EngineeringPreparation) -> Value {
             true,
         ));
     }
-    let steps: &[(&str, &str)] = match task {
+    let workflow_kind = if behavioral {
+        implementation_kind
+    } else {
+        task
+    };
+    let steps: &[(&str, &str)] = match workflow_kind {
         "docs" => &[
             ("inspect", "Inspect the target and its conventions"),
             ("implement", "Make the requested edit"),
@@ -1200,6 +1274,18 @@ fn plan_workflow(preparation: &EngineeringPreparation) -> Value {
             ("review", "Review the resulting change"),
         ],
     };
+    let mut workflow = steps
+        .iter()
+        .map(|(id, title)| json!({ "id": id, "title": title }))
+        .collect::<Vec<_>>();
+    if matches!(delivery, "release" | "deploy") && workflow_kind != "release" {
+        workflow.extend([
+            json!({ "id": "delivery_source", "title": "Confirm the authorized delivery and exact source SHA" }),
+            json!({ "id": "delivery_checks", "title": "Observe terminal hosted checks" }),
+            json!({ "id": "delivery_artifacts", "title": "Verify artifacts and provenance" }),
+            json!({ "id": "deliver", "title": "Complete and verify authorized delivery" }),
+        ]);
+    }
     let codegraph = preparation.assessment.code_graph_indexed
         && preparation.assessment.instructions.iter().any(|entry| {
             entry
@@ -1212,7 +1298,7 @@ fn plan_workflow(preparation: &EngineeringPreparation) -> Value {
         "analysisMode": if preparation.profile == Preset::Standard || custom.is_some_and(|value| value["analysis"] == "focused") { "focused" } else { "cross_file" },
         "selectedCodeIntelligence": if codegraph { "codegraph" } else { "lsp_search" },
         "codeIntelligenceReason": if codegraph { "The scoped instructions and local index select CodeGraph." } else { "Use available symbol inspection or workspace search." },
-        "workflow": steps.iter().map(|(id, title)| json!({ "id": id, "title": title })).collect::<Vec<_>>(),
+        "workflow": workflow,
         "gates": gates,
     })
 }
@@ -1232,6 +1318,12 @@ fn requested_delivery(text: &str) -> &'static str {
     static CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(not|never|don't|without|no|review|audit|compare|inspect|list|prior|previous|old|history|check)\b|ไม่|ห้าม|อย่า|ตรวจสอบ").expect("static delivery context")
     });
+    // A noun phrase (release notes, merge conflict, commit hash) describes a
+    // subject, not authorization for a remote mutation.
+    static NON_DELIVERY_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s+(?:notes?|process|checklist|gates?|artifacts?|workflow|status|history|candidate|checks?|tests?|scripts?|metadata|docs?|documentation|hash|sha|id|conflicts?|notifications?|events?)\b")
+            .expect("static delivery noun patterns")
+    });
     const ORDER: [&str; 6] = [
         "deploy",
         "release",
@@ -1243,7 +1335,12 @@ fn requested_delivery(text: &str) -> &'static str {
     let mut result = None;
     for clause in text.split(['\n', '.', ',', ';', '!']) {
         for found in ACTIONS.find_iter(clause) {
-            if CONTEXT.is_match(&clause[..found.start()]) {
+            if CONTEXT.is_match(&clause[..found.start()])
+                || (matches!(
+                    found.as_str(),
+                    "release" | "merge" | "commit" | "push" | "pull request"
+                ) && NON_DELIVERY_SUFFIX.is_match(&clause[found.end()..]))
+            {
                 continue;
             }
             let action = match found.as_str() {
@@ -1451,6 +1548,13 @@ fn classify_objective(objective: &str) -> TaskScope {
         "commit",
         "commits",
         "diff",
+        "readme",
+        "docs",
+        "markdown",
+        "harness",
+        "mcp",
+        "scheduler",
+        "ci",
     ]) || [
         "pull request",
         "โค้ด",
@@ -1459,6 +1563,10 @@ fn classify_objective(objective: &str) -> TaskScope {
         "ฐานข้อมูล",
         "ทดสอบ",
         "รีแฟคเตอร์",
+        "รีแฟกเตอร์",
+        "แก้บัค",
+        "แก้โค้ด",
+        "เอกสารโปรเจกต์",
         "ดีพลอย",
         "คอมมิต",
     ]
@@ -1499,6 +1607,7 @@ fn classify_objective(objective: &str) -> TaskScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
     use std::fs;
 
     #[test]
@@ -1650,6 +1759,8 @@ mod tests {
             objective: "Refactor code that opens the database".to_owned(),
             scoped_path: None,
             adopt_legacy_revision: None,
+            refresh_policy_revision: None,
+            scheduled_continuation: None,
         };
         let started = start_task(&store, &files, "fixture", start())?;
         assert_eq!(started["acquired"], true);
@@ -1699,13 +1810,126 @@ mod tests {
             start_task(&store, &files, "fixture", start())?["acquired"],
             true
         );
+        let mut scheduled = start();
+        scheduled.scheduled_continuation = Some(crate::goals::Scheduling::Auto);
+        let resumed = start_task(&store, &files, "fixture", scheduled)?;
+        assert_eq!(resumed["goalId"], goal_id);
+        let prepared = store.prepare_scheduled_continuation(
+            &files.workspace().id,
+            "fixture",
+            serde_json::from_value(json!({
+                "goalId": goal_id, "expectedRevision": resumed["revision"],
+                "currentPhase": "validation", "summary": "Existing Goal",
+                "nextAction": "Resume validation"
+            }))
+            .unwrap(),
+        )?;
+        let continuation = prepared["continuation"]["continuationId"].as_str().unwrap();
         fs::write(
             project.path().join("AGENTS.md"),
             "Check the transaction first.\n",
         )?;
+        let changed = task_status(&store, &files, "fixture", input())?;
+        assert_eq!(changed["policyChanged"], true);
+        let mut refresh = start();
+        refresh.refresh_policy_revision = changed["policyRefreshRevision"].as_i64();
+        assert!(refresh.refresh_policy_revision.is_some());
+        let refreshed = start_task(&store, &files, "fixture", refresh)?;
+        assert_eq!(refreshed["goalId"], goal_id);
         assert_eq!(
-            task_status(&store, &files, "fixture", input())?["policyChanged"],
-            true
+            refreshed["revision"].as_i64(),
+            changed["revision"].as_i64().map(|n| n + 1)
+        );
+        let current = task_status(&store, &files, "fixture", input())?;
+        assert_eq!(current["policyChanged"], false);
+        assert!(
+            current["unresolvedGateIds"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("diff"))
+        );
+        assert_eq!(
+            store.connection()?.query_row(
+                "SELECT COUNT(*) FROM goal_scheduled_continuations WHERE id=?1 AND goal_id=?2",
+                params![continuation, goal_id],
+                |row| row.get::<_, i64>(0),
+            )?,
+            1
+        );
+        assert_eq!(
+            store.connection()?.query_row(
+                "SELECT COUNT(*) FROM native_engineering_policy_history WHERE goal_id=?1",
+                [goal_id],
+                |row| row.get::<_, i64>(0),
+            )?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_documentation_and_implementation_preserve_behavioral_checks_and_delivery_intent()
+    -> Result<()> {
+        let project = tempfile::tempdir()?;
+        fs::write(project.path().join("Cargo.toml"), b"[workspace]\n")?;
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path())?;
+        let workspace = store.register_workspace(project.path())?;
+        let settings = GlobalSettings {
+            enabled: true,
+            ..GlobalSettings::default()
+        };
+        store.connection()?.execute(
+            "INSERT INTO settings VALUES (?1, ?2)",
+            (GLOBAL_SETTINGS, serde_json::to_string(&settings).unwrap()),
+        )?;
+        let files = WorkspaceFiles::open(workspace)?;
+        let workflow = |objective: &str| -> Result<Value> {
+            Ok(prepare_task(
+                &store,
+                &files,
+                PrepareTask {
+                    workspace_id: files.workspace().id.clone(),
+                    objective: objective.to_owned(),
+                    scoped_path: None,
+                },
+            )?["workflow"]
+                .clone())
+        };
+        let mixed = workflow("Fix OAuth callback and update README release notes")?;
+        assert_eq!(mixed["primaryTaskKind"], "bugfix");
+        assert_eq!(mixed["deliveryScope"], "local");
+        assert_eq!(mixed["riskTier"], "high");
+        let required = |value: &Value, id: &str| {
+            value["gates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gate| gate["id"] == id && gate["applicability"] == "required")
+        };
+        assert!(required(&mixed, "focused_validation"));
+        assert!(required(&mixed, "security_review"));
+        let typo = workflow("Fix typo in README")?;
+        assert_eq!(typo["primaryTaskKind"], "docs");
+        assert_eq!(typo["riskTier"], "low");
+        assert!(!required(&typo, "focused_validation"));
+        let delivery = workflow("Fix OAuth callback and release v6.0.7")?;
+        assert_eq!(delivery["deliveryScope"], "release");
+        assert!(required(&delivery, "focused_validation"));
+        assert!(required(&delivery, "exact_sha_ci"));
+        assert!(
+            delivery["workflow"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["id"] == "implement")
+        );
+        assert!(
+            delivery["workflow"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["id"] == "deliver")
         );
         Ok(())
     }

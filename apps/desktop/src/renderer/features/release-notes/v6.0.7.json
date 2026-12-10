@@ -1,0 +1,55 @@
+{
+  "version": "6.0.7",
+  "entries": {
+    "writerRemoval": {
+      "th": {
+        "title": "นำระบบ Workspace Writer Lease ออก",
+        "description": "ไม่ต้องขอ ต่ออายุ หรือส่งหลักฐาน lease ในการเขียนไฟล์และทำงานต่อ ระบบใหม่ไม่ใช้ข้อมูล lease เดิมเพื่อขัดขวางงาน และยังรักษาการตรวจสิทธิ์ ขอบเขตไฟล์ และการจัดการโปรเซสที่กำลังทำงาน"
+      },
+      "en": {
+        "title": "Remove workspace writer leases",
+        "description": "File edits and work continuation no longer require lease acquisition, renewal, or proof. Retired ownership records no longer gate work; permission, file scope and active-process checks remain."
+      }
+    },
+    "setupLaunch": {
+      "th": {
+        "title": "เปิดโปรแกรมทันทีหลังติดตั้ง",
+        "description": "หน้า Finish ของตัวติดตั้ง Windows เลือกเปิด lnwjud ไว้โดยค่าเริ่มต้น โดยเปิดด้วยสิทธิ์ของผู้ใช้ปกติและไม่เปิดซ้ำระหว่าง silent update"
+      },
+      "en": {
+        "title": "Launch lnwjud from Windows Setup",
+        "description": "The Finish page opens lnwjud by default using the interactive user context; silent updates retain their existing relaunch flow."
+      }
+    },
+    "remoteMcp403": {
+      "th": {
+        "title": "แก้ Remote MCP ผ่าน ngrok ที่ตอบ HTTP 403",
+        "description": "แก้การอนุมัติ OAuth และ redirect กลับ ChatGPT ใน Chrome/Edge รวมถึงการเรียก MCP ผ่านโดเมน tunnel ที่ตรวจยืนยันแล้ว โดยคงการตรวจ Bearer token, CSRF, Origin และ DNS rebinding พร้อมปรับหน้าอนุมัติ/ข้อผิดพลาด/Watcher ให้รองรับมือถือและอัปเดตคู่มือ Plugins ปัจจุบัน"
+      },
+      "en": {
+        "title": "Fix Remote MCP HTTP 403 through ngrok",
+        "description": "Fix Chrome/Edge OAuth approval and callback navigation plus authenticated MCP calls through the verified tunnel hostname, preserving Bearer token, CSRF, Origin, and DNS-rebinding checks. Refresh approval/error/Watcher pages and the current Plugins setup guide (issue #295)."
+      }
+    },
+    "continuationEngineering": {
+      "th": {
+        "title": "ปรับ Scheduled Continuation และ Engineering Harness",
+        "description": "ฝังคู่มือ native ใช้ Goal และตัวตั้งเวลาเดิมเมื่อทำงานต่อ เปิดหรือปิด schedule ได้ตามคำสั่งผู้ใช้ และ refresh policy โดยไม่ทิ้ง required checks แยกงานแก้ behavior ออกจากงานเอกสารล้วน"
+      },
+      "en": {
+        "title": "Native scheduled continuation and Engineering Harness",
+        "description": "Embed current guidance, preserve existing Goal and schedule identities, reconcile opted-out tasks, and refresh changed policy without dropping required checks. Retain behavioral validation for mixed implementation and documentation work."
+      }
+    },
+    "profileShutdown": {
+      "th": {
+        "title": "แก้การปิดและเปิด native profile ใหม่",
+        "description": "รอให้โปรเซสและงานที่ถือ profile lock คืนสิทธิ์จริงก่อนแจ้งว่าปิดสำเร็จ ลดปัญหา ProfileLocked เมื่อเปิดใหม่ทันที โดยไม่ฝืนปลด lock"
+      },
+      "en": {
+        "title": "Reliable native profile shutdown",
+        "description": "Wait for actual profile-owner references to drain before reporting a successful shutdown, preserving the lock and reporting outstanding operations rather than racing a relaunch."
+      }
+    }
+  }
+}

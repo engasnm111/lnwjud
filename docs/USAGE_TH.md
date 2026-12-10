@@ -1,8 +1,8 @@
-# คู่มือใช้งาน lnwjud v6.0.6 (ภาษาไทย)
+# คู่มือใช้งาน lnwjud v6.0.7 (ภาษาไทย)
 
 lnwjud คือ cross-platform local AI-agent runtime / MCP gateway สำหรับให้ ChatGPT, Codex และ MCP client อื่นทำงานกับเครื่องของคุณ เช่น อ่าน/ค้น/แก้ไฟล์, Git, รันโปรเซส และเครื่องมือพัฒนาอื่น ๆ โดยงานจริงยังทำบนเครื่องของคุณ ความสามารถ Windows-only เช่น WSL, Registry และ Windows Sandbox จะไม่แสดงเป็นพร้อมใช้งานบน macOS/Linux
 
-คู่มือนี้อัปเดตตาม source `v6.0.6` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release `v6.0.6` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v6.0.6)
+คู่มือนี้อัปเดตตาม source `v6.0.7` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release `v6.0.6` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v6.0.6)
 
 รุ่น Rust ใช้ Tauri เปิดหน้า React Agent Control Center เดิม การทดสอบแบบแยกข้อมูลบน Windows ครอบคลุมการติดตั้งใหม่และการอัปเกรดโปรไฟล์ 5.x ทั้งแบบ flat และ slots โปรแกรมทำงานบนโปรไฟล์ใหม่พร้อมสำรองข้อมูลที่ตรวจ SHA-256 แล้ว เมื่อย้อนกลับ ระบบคืนทางลัดและตัวเปิด MCP เดิมพร้อมเก็บโปรไฟล์ทั้งสองไว้ [การทดสอบตัวติดตั้ง Windows](development/PACKAGING_WINDOWS.md)
 
@@ -96,8 +96,12 @@ Portable ของ lnwjud ตั้งแต่ **v6.0.2** หมายถึง
 2. ดูสถานะ ngrok ก่อน: ถ้าขึ้น **READY / ✓ ngrok พร้อมใช้งาน** แปลว่า lnwjud ตรวจ binary ด้วย `ngrok version` แล้ว ไม่ต้องติดตั้งซ้ำ. ถ้ายังเป็น **NOT READY** หน้า Settings จะแสดงวิธีติดตั้งที่รองรับตาม host เท่านั้น: Windows ใช้ช่องทาง Microsoft Store/WinGet, macOS สามารถใช้ Homebrew เมื่อ Homebrew พร้อม, ส่วน Linux หรือ host ที่ lnwjud ไม่มีวิธีติดตั้งอัตโนมัติที่พิสูจน์แล้วจะซ่อนปุ่ม auto-install และเปิดลิงก์ดาวน์โหลด ngrok ทางการแทน. lnwjud ไม่เอา binary ของ OS/architecture อื่นมาติดตั้งข้ามระบบและไม่แอบใช้ `sudo`/แก้ package repository ให้เอง
 3. เปิดหน้า ngrok Authtoken จากปุ่มใน lnwjud แล้ววาง token ครั้งเดียว; lnwjud เก็บ token ผ่าน secure storage ของ host (Windows DPAPI / macOS Keychain / system keyring ที่รองรับบน Linux) และส่งให้ process ผ่าน `NGROK_AUTHTOKEN` เท่านั้น ไม่ใส่ใน command line หรือ config plaintext. ถ้า secure storage ของ host ใช้งานไม่ได้ ระบบจะ fail closed แทนการลดระดับไปเก็บ plaintext
 4. กด **Start Remote MCP**
-5. เมื่อสถานะเป็น RUNNING ให้กด **Copy MCP URL**. ถ้าสร้างแอปส่วนตัวใน ChatGPT ให้เปิด **Plugins → + → URL ของเซิร์ฟเวอร์** แล้ววาง URL `https://...ngrok.app/mcp` (รวม `/mcp`) เลือก **OAuth**. ใน **การตั้งค่า OAuth ขั้นสูง** ให้เลือก **Dynamic Client Registration (DCR)** แทน **User-Defined OAuth Client**; lnwjud มีระบบออก Client ID ให้อัตโนมัติ จึงไม่ต้องกรอก OAuth client ID/secret หรือ URL ต่าง ๆ ด้วยมือ. สำหรับ ChatGPT Business ให้ Admin/Owner สร้างแอปใน Workspace Settings → Apps แล้ว Publish ให้สมาชิก
-6. เมื่อเชื่อมครั้งแรก ChatGPT จะพาเบราว์เซอร์ไปยังหน้ารับรองของ lnwjud บน `127.0.0.1`; ตรวจชื่อ ChatGPT และ callback แล้วกด **Approve connection** หนึ่งครั้ง จากนั้นระบบจะกลับไปยัง ChatGPT และใช้งานต่อได้. ต้องเปิด lnwjud บนเครื่องเดียวกับเบราว์เซอร์ที่รับรอง. หากหน้ารับรองไม่เปิด ให้ตรวจว่า Remote MCP ยัง RUNNING และลองเชื่อมใหม่. public ngrok endpoint ใช้ localhost ticket นี้แทนไม่ได้; OAuth client ที่ไม่ตรง callback ที่รองรับจะถูกปฏิเสธแบบ fail closed ด้วย `403 access_denied`
+5. เมื่อสถานะเป็น RUNNING ให้กด **Copy MCP URL**. เปิด **ChatGPT บนเว็บ → Plugins → + → Add custom MCP server** ตั้งชื่อปลั๊กอิน แล้ววาง Server URL แบบ HTTPS ที่ลงท้าย `/mcp`. เลือก **OAuth** และ **Dynamic Client Registration (DCR)** เมื่อมีตัวเลือกขั้นสูง (ไม่ต้องกรอก OAuth client ID/secret เองและไม่เลือก CIMD). ยืนยันคำเตือน กด **Create as a plugin** แล้ว **Install**. Workspace ที่ยังใช้ Apps แบบเดิมให้ผู้มีสิทธิ์ Create/Scan Tools/Publish และสมาชิกกด Connect ตามเมนูเดิม
+6. เมื่อ ChatGPT ขออนุมัติ OAuth ให้ใช้เบราว์เซอร์บนเครื่องเดียวกับ lnwjud ที่เปิด Remote MCP อยู่ ตรวจชื่อ client, callback และ Remote MCP บนหน้า `127.0.0.1` แล้วกด **Approve connection** ก่อนหมดอายุ ระบบจะ redirect กลับ ChatGPT ไม่ต้องกรอกรหัส. การขอ authorization code ใหม่ต้องยืนยัน แต่ refresh grant ที่ยังใช้ได้ต่ออายุโดยไม่ต้องกดอีก
+7. หากเจอ HTTP 403 หรือ request หมดอายุ ให้ตรวจ Remote MCP ยัง RUNNING แล้วเริ่มเชื่อมใหม่จาก ChatGPT บนเครื่องเดิม ไม่ต้องเปิด approval port ออก Internet หรือปิดการป้องกันของเบราว์เซอร์. หากยังไม่สำเร็จ ให้ดู Live Logs และแจ้ง error โดยปิดบังข้อมูลลับ
+8. เมื่อ Install และ Connect สำเร็จ เลือก `@lnwjud` ในแชทที่รองรับ แล้วลองเรียก `workspace_list` แบบอ่านอย่างเดียว; หลังอัปเดต tools ให้ Refresh connection จากหน้ารายละเอียด Plugins
+
+[คู่มือสร้าง custom MCP plugin ปัจจุบันของ OpenAI](https://developers.openai.com/api/docs/guides/custom-mcp-server) · [วิธีสร้าง Custom App สำหรับหน้าจอเดิม](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
 
 ตั้งแต่ v4.62.0 **ไม่ต้องซื้อหรือจดโดเมนเองเพื่อให้ Public MCP URL คงที่**: บัญชี ngrok มี development domain ที่ระบบกำหนดให้ และเมื่อ lnwjud เปิด Remote MCP สำเร็จครั้งแรก lnwjud จะจำ HTTPS origin นั้นไว้ใน encrypted Remote MCP state. ครั้งถัดไป/หลังอัปเดต lnwjud จะส่ง origin เดิมกลับให้ ngrok ผ่าน `--url` และจะหยุดพร้อมแจ้งเตือนแทนการเปลี่ยน URL ของ ChatGPT แบบเงียบ ๆ หาก ngrok ไม่สามารถใช้ URL เดิมได้. Custom domain ยังเป็นทางเลือกเสริม ไม่ใช่ข้อบังคับ. ถ้าตั้งใจเปลี่ยนบัญชี ngrok หรือโดเมน ให้บันทึก ngrok Authtoken ใหม่หนึ่งครั้งเพื่อ reset URL ที่จำไว้ แล้ว Start Remote MCP เพื่อเรียนรู้ URL ใหม่
 
@@ -193,13 +197,12 @@ Runtime key ถูกเก็บด้วย secure storage ของระบ�
 
 ## 5. เชื่อม lnwjud เข้ากับ ChatGPT
 
-1. เปิด Developer mode ของ ChatGPT ถ้า plan/workspace รองรับ
-2. เปิดหน้า Plugins/Connections
-3. เพิ่ม connection ใหม่
-4. เลือก Connection แบบ **Tunnel**
-5. เลือก Tunnel ที่สร้างไว้ หรือใส่ `tunnel_id`
-6. หากใช้ Runtime API key สำหรับ Tunnel ใน lnwjud ให้เลือก **ไม่มีการยืนยันตัวตน** ในฟอร์ม ChatGPT แล้วสร้างแอป MCP; Runtime API key ใช้ยืนยันตัวตนระหว่าง tunnel-client กับ OpenAI อยู่แล้ว ไม่ใช่ OAuth client ID ของแอป MCP
-7. ตรวจว่าเห็น tools ของ lnwjud หาก ChatGPT แจ้ง `Invalid MCP tool schema` ให้อัปเดต lnwjud เป็น v5.6.4 หรือใหม่กว่า
+1. เปิด **ChatGPT บนเว็บ → Plugins → + → Add custom MCP server**
+2. ตั้งชื่อปลั๊กอิน เช่น `lnwjud` และเลือก Connection แบบ **Tunnel**
+3. เลือก Tunnel ที่สร้างไว้ หรือใส่ `tunnel_id` ตามที่ฟอร์มรองรับ
+4. หากใช้ Runtime API key สำหรับ Tunnel ใน lnwjud ให้เลือก **No authentication** ในฟอร์ม ChatGPT; Runtime API key ใช้ยืนยันระหว่าง tunnel-client กับ OpenAI ไม่ใช่ OAuth client secret
+5. ยืนยันคำเตือน กด **Create as a plugin** แล้ว **Install**. ถ้า workspace ยังใช้เมนู Apps แบบเดิม ให้เปิด Developer mode เฉพาะเมื่อจำเป็นตามสิทธิ์ของ workspace และทำขั้นตอนสร้าง/เผยแพร่เดิม
+6. เปิดแชทที่รองรับ เลือก `@lnwjud` และเรียก `workspace_list` แบบอ่านอย่างเดียว. หลังอัปเดต tools ให้ Refresh connection ที่หน้ารายละเอียด Plugins
 
 หน้า admin ของ tunnel-client ใช้ `http://127.0.0.1:<พอร์ตปัจจุบัน>/ui` ซึ่งพอร์ตเปลี่ยนได้ทุกครั้งที่ runtime เริ่มใหม่ ดู URL ของ runtime ที่กำลังรันจาก **Settings → Persistent Tunnel Runtime → Tunnel admin UI** หรือบรรทัด `WEB UI` ล่าสุดใน Tunnel Live Logs; อย่าใช้ `/ui` บนพอร์ต Local MCP (`/mcp`) หรือ URL จาก log รอบเก่า
 
@@ -260,58 +263,28 @@ ChatGPT → OpenAI Secure MCP Tunnel → bundled tunnel-client → lnwjud Deskto
 
 ## 8. Durable Goal Continuation / ทำงานต่อจากจุดเดิม
 
-v4.11.0 เพิ่มเครื่องมือ `run_goal`, `get_goal`, `checkpoint_goal`, `finish_goal` และ `list_goals` สำหรับงานที่ต้องทำต่อหลายรอบ/หลาย session โดยไม่พึ่งข้อความแชทอย่างเดียว
+อ้างอิง native v6.0.7 source ไม่ใช่ compatibility runtime 5.x
 
-- Goal ถูกเก็บใน SQLite ด้วย `workspaceId + goalKey` ที่คงที่
-- checkpoint เป็นประวัติ append-only และแต่ละการแก้ state ใช้ revision compare-and-swap เพื่อกันสอง turn เขียนทับกัน
-- Durable Goal เก็บแผน งานที่ติดตาม Checkpoint และหลักฐานการทำงาน สิทธิ์ลงมือแก้ไขใช้การยืนยันตัวตนและสิทธิ์ Workspace ของแต่ละคำสั่ง
-- owner ผูกกับ stable MCP `clientId` จึง resume ต่อได้แม้ session/tunnel reconnect เปลี่ยนไป แต่ client อื่นไม่สามารถแย่ง goal ได้
-- `get_goal_plan` แสดง authoritative plan และ `update_goal_plan` อัปเดต plan/step progress ชุดเดียวกันที่ Watcher ใช้แสดงผล ดังนั้นเมื่อสถานะ step เปลี่ยนต้องอัปเดตทันที ไม่สร้าง planner หรือ progress state แยกอีกชุด
-- `trackedTasks` เป็นรูปแบบใหม่ที่เก็บความสัมพันธ์ระหว่าง goal กับงานพื้นหลัง โดยแต่ละรายการมี `taskId`, `provider` (`process`/`codex`/`shell`), `role` (`blocking_job` หรือ `supporting_service`) และ `cancelWithGoal`. เฉพาะ `blocking_job` เท่านั้นที่ใช้ตัดสิน liveness; service กลาง เช่น MariaDB ไม่ block continuation และไม่ถูกยกเลิกเว้นแต่ระบุว่า goal เป็นเจ้าของ lifecycle. `activeTaskIds` ยังรับได้เพื่อ backward compatibility และจะถูก decode เป็น legacy blocking job แบบ conservative
-- `cancel_goal` เก็บ binding เดิมไว้ใน checkpoint และคืน `taskCancellations` ครบทุก task: รายการที่ `cancelWithGoal=false` จะเป็น `status=skipped` และยังทำงานต่อโดยเจตนา ส่วน provider ที่ระบุแต่ไม่มี backend หรือยืนยันการหยุดไม่ได้จะเป็น `status=failed`; ดังนั้น `allTasksStopped` จะเป็น `false` จนกว่าจะตรวจงานค้างเหล่านั้น
-- `finish_goal` ปิด goal เป็น `completed`, `failed` หรือ `blocked`; ถ้ายังมี recurring Native ChatGPT watchdog ที่ต้องทำให้ non-runnable จะคืน `status=active` พร้อม `completionState=pending_native_cleanup` ก่อน และต้องทำตาม `scheduledTaskCancellation`, บันทึก host receipt แล้วเรียก `finish_goal` ซ้ำ จึงจะได้ `completionState=completed`; หลัง finish ต้องอ่าน `get_goal` ยืนยัน terminal จริง และ goal ที่จบแล้วจะไม่ถูกเปิดกลับเอง
-- ข้อมูล summary/evidence ที่เข้าข่าย token/password/API key ถูก redact ก่อน persist/log
+1. เรียกปลั๊กอิน lnwjud เครื่องที่ผู้ใช้ระบุ ตรวจ workspace และ Goal เดิม
+2. ใช้ `run_goal` กับ goalKey เดิม หรือ `engineering_start_task` สำหรับ Engineering Goal ระบุ scheduledContinuation auto เฉพาะเมื่อได้รับอนุญาต
+3. อ่าน get_goal และ get_scheduled_continuation เรียก prepare_scheduled_continuation แล้วทำตามผล create/reuse/reconcile เก็บ ID และ receipt ที่ host คืนจริง
+4. ใช้ Native ChatGPT Scheduled Task รายชั่วโมงเพียงตัวเดียว ทุก wake เรียก claim_scheduled_continuation ด้วย ID เดิมก่อนเปลี่ยน workspace
+5. ใช้ checkpoint_goal พร้อม revision ปัจจุบัน, stepUpdates, blockers, evidence, trackedTasks และ resumeContext ที่ทำงานต่อได้ ตรวจ process/CI เดิม ไม่เริ่มซ้ำ
+6. เมื่อผลลัพธ์และหลักฐานครบ ให้ cancel_scheduled_continuation ปิด task เดิมผ่าน host ตรวจ receipt จริง บันทึกด้วย record_scheduled_continuation_receipt แล้ว finish_goal และตรวจ get_goal ว่า terminal
 
-สำหรับงานยาว ให้ checkpoint **ทันที** หลัง milestone สำคัญ เช่น step/task/blocker/commit/push/hosted CI/package เปลี่ยนสถานะ และถ้าทำงานต่อเนื่องโดยไม่มี milestone ตามธรรมชาติให้ refresh อย่างน้อยทุก 10 นาที พร้อม `nextAction` และ `resumeContext` ที่ reconstruct งานต่อได้โดยไม่เดา: changed files, คำสั่งพร้อมผล pass/fail/running, decisions, failed attempts, pending validation, resume prerequisites, state facts และ artifacts. checkpoint เป็น state persistence ไม่ใช่จุดหยุดงาน; ถ้า CI/test/build/package/release validation ล้มเหลวแบบแก้ได้ ให้เปิดผลล้มเหลวจริง วิเคราะห์ root cause แก้ และ validate ต่อใน turn เดิม. Goal ที่งานเสร็จแล้วหรือถูกแทนที่/abandon แล้วต้องไม่ปล่อยค้าง `Active` ใน Watcher; ให้ reconcile/finish ตามหลักฐานจริงก่อนรายงานผู้ใช้
-
-### ใช้ recurring Native ChatGPT watchdog ตัวเดียวต่อ durable goal
-
-ตั้งแต่ v4.53.0 `prepare_scheduled_continuation` จะ checkpoint แล้ว **ensure recurring Native ChatGPT watchdog เพียง 1 ตัว** ต่อ active durable goal. Watchdog ใหม่ใช้ `occurrence=interval`, `intervalMinutes=60`, current chat และ request cloud execution. ถ้าไม่ระบุ `successorDelayMinutes` รอบแรกจะอยู่ที่ประมาณ 60 นาที; ค่า legacy 2–25 นาทีที่ยังส่งมาได้จะเปลี่ยนเฉพาะ **first firing** เท่านั้น แต่ cadence หลังจากนั้นยังเป็นทุก 1 ชั่วโมง. `dueAt` ของ recurring row จึงเป็นเวลารอบแรก ไม่ใช่ handoff deadline. ถ้ามี v4.52.x one-time watchdog เดิมที่ยัง live อยู่ ระบบจะ reuse ตัวเดิมจนเป็น historical ก่อนและห้ามสร้าง recurring ซ้อน. หลัง host สร้าง task ต้อง record native task ID กับ dueAt จริงทันที; `runsOn: cloud` ใช้ได้เมื่อ host ยืนยันจริง ส่วน host ที่ยืนยัน task/schedule แต่ไม่เปิด execution mode ให้เก็บ `unverified`. ถ้า host คืน explicit lookup/dispatch failure เช่น `Resource not found` ที่พิสูจน์ว่า create ยังไม่ dispatch ให้ re-resolve Native Scheduled Task operation จาก host surface ปัจจุบัน 1 ครั้งและ retry exact operation เดิม 1 ครั้ง; ambiguous possible-success ห้าม retry. ถ้ายังสร้างไม่ได้ให้ record `create_failed` ตามจริงและคง goal เป็น `active` เพราะ scheduler transport degradation ไม่ใช่ผลลัพธ์ของงาน. ห้าม fallback ไป lnwjud scheduler, Windows Task Scheduler, cron, shell timer, DOM/browser automation หรือ scheduler ภายนอก.
-
-เมื่อ Scheduled Task รายชั่วโมงทำงาน ให้เรียก `claim_scheduled_continuation` พร้อม continuation ID, Goal ID และ workspace ID เดิม หากได้ `recurring_acquired` ให้อ่าน Checkpoint ล่าสุดและทำงานที่ผู้ใช้อนุญาตต่อ หากได้ `workspace_busy_noop` หรือ `already_claimed` ให้จบการปลุกครั้งนั้นโดยเก็บ task เดิมไว้ หากได้ `terminal_cleanup_required` ให้ยกเลิกหรือปิด Schedule ตัวเดิมผ่าน Native Scheduled Task และบันทึก receipt เมื่ออัปเดต Goal ให้ใช้ revision ปัจจุบัน การตรวจสิทธิ์ Workspace และ process ownership ยังคงทำงานตามปกติ
-
-`checkpoint_goal` บันทึกความคืบหน้าและงานที่ต้องติดตาม หลัง checkpoint ให้ทำงานที่ยังมีประโยชน์ต่อใน turn เดิม หากอ่านสถานะหรือผลของงานพื้นหลังไม่สำเร็จ ให้ตรวจจาก provider เดิมอีกครั้ง เมื่อได้ผล terminal ให้อ่านผลจริงก่อนตัดสินใจดำเนินงานต่อ.
-
-`expedite_scheduled_continuation` ใน v4.53 ใช้ได้เฉพาะ **historical `occurrence=once` ที่ยัง pending** เท่านั้น; recurring `occurrence=interval` ห้าม expedite เพราะ cadence ถูกล็อกไว้ทุก 1 ชั่วโมงและ host contract ไม่มี immediate-run operation ที่พิสูจน์ได้. ระหว่างมี `trackedTasks` ให้ bounded wait เฉพาะ `blocking_job` จนอ่าน terminal result จริง ห้ามสรุป completion จาก progress log. เมื่อ acceptance ครบจริง, durable plan ทุก step เป็น `completed`, `blockers` ว่าง, ไม่มี blocking task ค้าง และถ้า Engineering Harness มีผล required engineering gates/review findings ต้องผ่านหรือ resolve จาก evidence จริง จึงเรียก `finish_goal(status: completed)` ได้; `failed`/`blocked` ต้องเป็นผลลัพธ์ของงานจริง ไม่ใช่ทางหนีจาก `create_failed` หรือ `Resource not found`. ถ้า `finish_goal` คืน `status=active` กับ `completionState=pending_native_cleanup`, ต้องทำ **exact recurring native task เดิม** ให้ non-runnable ผ่าน host operation ที่ expose จริง: prefer true delete; ถ้ามีเพียง disable ให้ใช้ host-confirmed disable และ record operation/state ตามจริง. การที่ recurring task ยิงไปหนึ่งรอบ **ไม่ใช่** consumed cleanup proof และห้ามใช้ `consumed` เพื่อปิด interval task. ถ้า hourly wake รอบถัดไปพบ `terminal_cleanup_required` ให้ทำ cleanup อย่างเดียว ห้าม resume goal work. หลัง cleanup ให้อ่าน Goal revision ล่าสุด เรียก `finish_goal` ซ้ำ แล้วอ่าน `get_goal` เพื่อยืนยันว่า Goal จบจริงก่อนรายงาน. ใช้เฉพาะ Native ChatGPT Scheduled Tasks; ห้าม lnwjud scheduler, Windows Task Scheduler, `schtasks.exe`, cron, shell timer, browser automation หรือ undocumented OpenAI API.
+ไม่มี Workspace Writer Lease ใน native v6.0.7 แต่ยังตรวจ owner, workspace, สิทธิ์ และงานที่กำลังรันจริง ไม่จำลองผลและไม่ใช้ scheduler อื่นแทนโดยพลการ
 
 ## 8A. Engineering Harness — Senior coding workflow
 
-Engineering Harness เป็น workflow สำหรับงานเขียนโปรแกรมที่ **ปิดเป็นค่าเริ่มต้น (Default Off)** เพื่อไม่เปลี่ยนพฤติกรรมของผู้ใช้ทั่วไป ถ้าต้องการใช้ ให้เปิด **Settings → Engineering Harness** แล้วเลือก Preset:
+- เปิด Settings → Engineering Harness เลือก preset ตามความเสี่ยง (ปิดเป็นค่าเริ่มต้น)
+- engineering_prepare_task ตรวจ manifest, AGENTS.md และ scoped policy แบบ read-only; engineering_start_task สร้างหรือ resume Goal เดิม
+- engineering_get_status ตรวจ revision, policy, required gates และผลจริง; engineering_inspect_diff เก็บหลักฐาน source
+- เมื่อ policy เปลี่ยน ใช้ refreshPolicyRevision กับ objective/scope เดิม ไม่สร้าง Goal ใหม่หรือทิ้ง required gate เดิม
+- งานแก้ behavior ที่พ่วง README ยังคงมี behavioral gates; typo/docs ล้วนไม่เพิ่ม regression test โดยไม่มีเหตุผล; release/deploy ต้องมีหลักฐาน exact SHA และ artifacts
+- ตั้ง schedule จาก Engineering Goal ได้ด้วย scheduledContinuation; การ refresh/adopt policy ทำแยกจากการเปลี่ยน schedule
+- หาก review/check ไม่มีหลักฐานหรือ provider ใช้ไม่ได้ ให้คง gate ค้าง ไม่กรอกผลผ่านเอง
 
-- **Senior** — แนะนำ: วิเคราะห์ข้ามไฟล์เมื่อจำเป็น, ตรวจผลกระทบ, review และ validation ตามความเสี่ยง
-- **Standard** — เบากว่า เหมาะกับงานทั่วไป
-- **Strict** — เข้มขึ้นสำหรับงานเสี่ยง/ระบบสำคัญ
-- **Custom** — เลือก Analysis, Review, Validation และ docs-impact check เอง
-
-โดยปกติ Scope คือ **เฉพาะโปรเจกต์/งานเขียนโค้ด** และสามารถ Override ราย Workspace เป็น On/Off พร้อม Preset ของ Workspace ได้. ถ้า Workspace หรือ project profile ปิด Harness ชัดเจน ระบบต้องเคารพ opt-out และไม่เปิดกลับเอง. Project profile สามารถเพิ่มความเข้มของ policy ได้ แต่ไม่ควรใช้เพื่อลดข้อกำหนดที่ผู้ใช้ตั้งไว้โดยไม่บอก.
-
-เมื่อ Harness เปิดอยู่สำหรับงาน coding:
-
-1. เรียก `engineering_prepare_task` เพื่ออ่านสัญญาณโปรเจกต์, `AGENTS.md`, `.lnwjud/project-profile.json` และคำนวณ effective policy แบบ read-only
-2. เรียก `engineering_start_task` เพื่อสร้าง/Resume durable Goal เดิม และรับ `engineeringTask` binding
-3. แนบ `engineeringTask` binding ปัจจุบันกับ first-party development mutation ที่ถูก guard เช่น file edit/patch, Git, shell/process/project commands, verification, Codex/Agent Swarm และ worktree operations
-4. ถ้า Goal revision, user-intent revision, session หรือ policy digest เปลี่ยน binding เก่าจะถูกปฏิเสธแบบ recoverable ให้ refresh ผ่าน `engineering_get_status`/`engineering_start_task`
-5. Required gate จะไม่ถือว่าผ่านจนมี evidence ที่ตรงชนิด; mechanical checks เช่น test/build/package ต้องใช้ host-observed evidence ที่ตรวจสอบได้ ไม่ใช่คำยืนยันลอย ๆ
-6. Requirement ใหม่จะเพิ่ม `userIntentRevision` และทำให้เฉพาะ gate ที่ได้รับผลกระทบเป็น `stale`; งานที่พิสูจน์แล้วและไม่เกี่ยวข้องยังคงอยู่
-7. `finish_goal(completed)` จะถูกบล็อกถ้ายังมี required gate Pending/Running/Failed/Blocked/Stale หรือมี blocking review finding ที่ยังไม่ resolve
-
-ตั้งแต่ source v5.8.5 การ resume Goal เดิมจะ reconcile workflow classification และ gate contract จาก Goal snapshot และ revision ปัจจุบัน แม้ policy digest ไม่เปลี่ยน. Gate ที่สัญญาไม่เปลี่ยนจะเก็บ evidence ที่ยังใช้ได้ ส่วน gate ที่เปลี่ยนจะกลับเป็น stale. การตรวจ source, deployment ที่มีอยู่ หรือ release history แบบอ่านอย่างเดียวไม่ใช่คำสั่งให้ deploy หรือ release; ระบุ action ปลายทางแยกให้ชัดเมื่อร้องขอ delivery.
-
-หน้า Settings แสดง Effective policy, เหตุผลที่ Harness inactive, Task kind, Risk, Phase, Next action และ Required checks พร้อมสถานะ **Pending / Running / Passed / Failed / Blocked / Needs re-check**. สี/สถานะ Passed ต้องมาจากหลักฐานจริง ไม่ใช่เพราะมีข้อความสรุปว่า “เสร็จแล้ว”.
-
-**ขอบเขต enforcement ใน v5.7.0:** first-party development routes ถูก guard เชิงกล แต่ `mcp_call` ไป external MCP, Office ทั่วไป, web และ native UI routes ยังเป็น advisory ของ Engineering Harness และยังคงใช้ permission/security control เดิมของ lnwjud. Engineering Harness ไม่ได้เพิ่มสิทธิ์และไม่ข้าม Active Project, Recovery, approval, Full Bypass semantics.
-
-การเปิด Harness หรือเปิด Preview ของ project profile **ไม่เขียนไฟล์โปรเจกต์, ไม่ commit/push/deploy และไม่สร้าง Scheduled Task เอง**. Scheduled continuation เป็นการตัดสินใจแยกต่างหากของผู้ใช้; ถ้าผู้ใช้ปิด scheduler ต้องทำงานต่อแบบ manual/durable โดยไม่เปิดกลับเอง.
+อ่าน [คู่มือ native](CHATGPT_LONG_SESSION.md) และ [skill](../.agents/skills/lnwjud-scheduled-continuation/SKILL.md)
 
 ## 9. Active Projects และหลายแชทพร้อมกัน
 

@@ -103,6 +103,11 @@ Page custom ScopePageCreate ScopePageLeave
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom TasksPageCreate TasksPageLeave
 !insertmacro MUI_PAGE_INSTFILES
+!ifndef FIXTURE_INSTALL_DIR
+  ; The checked-by-default Finish option applies only to the interactive wizard.
+  !define MUI_FINISHPAGE_RUN "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}"
+  !define MUI_FINISHPAGE_RUN_FUNCTION LaunchInstalledDesktop
+!endif
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -119,6 +124,8 @@ LangString WrongPath ${LANG_ENGLISH} "Select the existing lnwjud installation fo
 LangString WrongPath ${LANG_THAI} "เลือกโฟลเดอร์ที่ติดตั้ง lnwjud เดิมเพื่อลงทับ"
 LangString MissingWebView ${LANG_ENGLISH} "Install the Microsoft Edge WebView2 Runtime and run lnwjud Setup again. An all-users installation requires the machine-wide runtime."
 LangString MissingWebView ${LANG_THAI} "ติดตั้ง Microsoft Edge WebView2 Runtime แล้วเปิดตัวติดตั้ง lnwjud อีกครั้ง การติดตั้งสำหรับผู้ใช้ทุกคนต้องใช้ Runtime สำหรับทั้งเครื่อง"
+LangString FinishLaunchFailed ${LANG_ENGLISH} "lnwjud was installed successfully, but could not be opened automatically. Open lnwjud from the Start menu or installation folder."
+LangString FinishLaunchFailed ${LANG_THAI} "ติดตั้ง lnwjud สำเร็จแล้ว แต่ไม่สามารถเปิดโปรแกรมอัตโนมัติได้ กรุณาเปิด lnwjud จากเมนู Start หรือโฟลเดอร์ติดตั้ง"
 
 LangString ScopeTitle ${LANG_ENGLISH} "Choose who can use lnwjud"
 LangString ScopeTitle ${LANG_THAI} "เลือกผู้ใช้ที่สามารถใช้งาน lnwjud"
@@ -1129,6 +1136,28 @@ Section "Install lnwjud"
       ${EndIf}
     !endif
 SectionEnd
+
+!ifndef FIXTURE_INSTALL_DIR
+Function LaunchInstalledDesktop
+  ; MUI invokes this only when Finish is clicked with Run selected. Never
+  ; relaunch during a silent install: the update worker owns that lifecycle.
+  IfSilent finish_launch_done
+  ${If} $LegacyUpdaterRelaunch == "yes"
+    Return
+  ${EndIf}
+  ; The elevated All Users child must not start the app with its own token.
+  Push "$INSTDIR\${RELEASE_SUBDIR}\${DESKTOP_PROGRAM}"
+  Push "open"
+  Push ""
+  StdUtils::ExecShellAsUser /NOUNLOAD
+  Pop $0
+  ${If} $0 != "ok"
+    !insertmacro SetupTrace "Installed ${RELEASE_ID}; Finish page Desktop launch was not confirmed: $0"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "$(FinishLaunchFailed)"
+  ${EndIf}
+  finish_launch_done:
+FunctionEnd
+!endif
 
 Function un.onInit
   !insertmacro OwnSetup

@@ -226,6 +226,23 @@ describe('Windows Setup uninstall', () => {
     ordered(scope, ['${If} $LegacyPath != ""', 'Return', 'StrCpy $Scope "all"']);
   });
 
+  it('launches the activated Desktop from interactive Finish by default without elevating it or disturbing silent updates', () => {
+    const finish = between(setup, '!insertmacro MUI_PAGE_INSTFILES', '!insertmacro MUI_PAGE_FINISH');
+    expect(finish).toContain('!ifndef FIXTURE_INSTALL_DIR');
+    expect(finish).toContain('!define MUI_FINISHPAGE_RUN_FUNCTION LaunchInstalledDesktop');
+    expect(finish).not.toContain('MUI_FINISHPAGE_RUN_NOTCHECKED');
+    const launch = between(setup, 'Function LaunchInstalledDesktop', 'FunctionEnd');
+    ordered(launch, [
+      'IfSilent finish_launch_done',
+      '${If} $LegacyUpdaterRelaunch == "yes"',
+      'Push "$INSTDIR\\${RELEASE_SUBDIR}\\${DESKTOP_PROGRAM}"',
+      'StdUtils::ExecShellAsUser',
+      '$(FinishLaunchFailed)',
+    ]);
+    expect(install).not.toContain('Call LaunchInstalledDesktop');
+    expect(launch).not.toContain('SetErrorLevel');
+  });
+
   it('commits shortcut intent transactionally and uninstalls new desktop links', () => {
     const init = between(setup, 'Function .onInit', 'FunctionEnd');
     expect(init).toContain('StrCpy $CreateDesktop "1"');

@@ -120,7 +120,7 @@ impl ProfileHost {
     ) -> Result<WorkspaceRegistration> {
         self.state.mcp_processes.refresh_all();
         self.state.desktop_processes.refresh_all();
-        let _mutation = self.state.enter_unleased_mutation(id)?;
+        let _mutation = self.state.enter_mutation(id)?;
         let mut database = self.state.connection()?;
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let registration = manageable_workspace(&transaction, id)?;
@@ -162,7 +162,7 @@ impl ProfileHost {
         }
         self.state.mcp_processes.refresh_all();
         self.state.desktop_processes.refresh_all();
-        let _mutation = self.state.enter_unleased_mutation(id)?;
+        let _mutation = self.state.enter_mutation(id)?;
         let mut database = self.state.connection()?;
         manageable_workspace(&database, id)?;
         self.require_idle_project(&database, id)?;
@@ -240,13 +240,12 @@ impl ProfileHost {
             || jobs::active_in_workspace(database, id)?
             || self.state.desktop_processes.blocks_workspace_mutation(id)
             || self.state.mcp_processes.has_active_in_workspace(id)?
-            || self.state.legacy_writer_is_active(id)?
         {
             return Err(RuntimeError::Conflict(
                 "Wait for this project's running work before changing its registration".to_owned(),
             ));
         }
-        crate::migration::verify_migrated_writes_settled(database, id)
+        Ok(())
     }
 }
 

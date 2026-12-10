@@ -71,11 +71,11 @@ export class SharedManagedWriterAdmission {
   /**
    * Acquire a short-lived repository-import-class barrier across the durable
    * shell/process index. It inspects and conservatively refuses active or
-   * unverifiable tasks before a workspace lease is acquired or released.
-   * The caller holds the barrier across its SQLite admission transaction.
+   * unverifiable tasks before a repository import proceeds.
+   * The caller holds the barrier only for the operation.
    */
   async holdExclusiveProbe(workspaceId: string): Promise<Result<ManagedWriterAdmissionLease>> {
-    if (!workspaceId) return err(appError('INVALID_INPUT', 'Workspace lease probe requires a workspace ID'));
+    if (!workspaceId) return err(appError('INVALID_INPUT', 'Repository import probe requires a workspace ID'));
     const id = 'workspace-writer-probe-' + randomUUID();
     const requestDigest = createHash('sha256').update(id + ':' + workspaceId).digest('hex');
     const probe: DurableTaskReservation = {

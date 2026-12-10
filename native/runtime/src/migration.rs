@@ -66,6 +66,7 @@ pub fn stage_legacy_database(legacy_database: &Path, stage_dir: &Path) -> Result
             .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))?,
     };
     crate::goals::prepare_schema(&transaction)?;
+    retire_writer_state(&transaction)?;
     transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
@@ -154,28 +155,10 @@ fn stage_exists() -> RuntimeError {
     RuntimeError::Conflict("The destination already contains a profile database".to_owned())
 }
 
-// Historical records can describe real writes that still lack verified termination.
-pub(crate) fn verify_migrated_writes_settled(db: &Connection, workspace: &str) -> Result<()> {
-    if migrated_writes_pending(db, workspace)? {
-        return Err(RuntimeError::Conflict(
-            "A migrated workspace writer still requires verified reconciliation".to_owned(),
-        ));
-    }
+// Remove retired ownership records from the active profile. Never alter the original legacy profile.
+pub(crate) fn retire_writer_state(db: &Connection) -> Result<()> {
+    db.execute_batch("DROP TABLE IF EXISTS native_writer_calls;\n        DROP TABLE IF EXISTS native_writer_leases;\n        DROP TABLE IF EXISTS goal_fenced_mutation_calls;")?;
     Ok(())
-}
-
-pub(crate) fn migrated_writes_pending(db: &Connection, workspace: &str) -> Result<bool> {
-    let legacy_table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'goal_fenced_mutation_calls')",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(legacy_table && db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM goal_fenced_mutation_calls c JOIN goals g ON g.id = c.goal_id
-            WHERE g.workspace_id = ?1 AND c.completed_at IS NULL)",
-        [workspace],
-        |row| row.get(0),
-    )?)
 }
 
 #[cfg(test)]

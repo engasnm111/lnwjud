@@ -280,7 +280,6 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
     Some(match name {
         "workspace_list"
         | "workspace_info"
-        | "workspace_writer_lease_status"
         | "workspace_tree"
         | "git_status"
         | "git_diff"
@@ -324,9 +323,6 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
         "write_file"
         | "edit_file"
         | "restore_checkpoint"
-        | "workspace_writer_lease_acquire"
-        | "workspace_writer_lease_renew"
-        | "workspace_writer_lease_release"
         | "engineering_start_task"
         | "engineering_inspect_diff"
         | "run_goal"

@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { sendBrowserPage } from './browser-page.js';
 import { buildTunnelOAuthAuthorizationUrl, createTunnelOAuthLoginTransaction, parseTunnelOAuthCallback, type TunnelOAuthLoginTransaction } from './tunnel-oauth-core.js';
 import { TunnelAuthCoordinator } from './tunnel-auth-coordinator.js';
 import { OAuthTunnelAuthProvider, type TunnelOAuthProvisioningBackend } from './tunnel-oauth-provider.js';
@@ -96,8 +97,7 @@ export class TunnelOAuthLoginManager {
   private async handleRequest(method: string, rawUrl: string, response: import('node:http').ServerResponse): Promise<void> {
     const active = this.inFlight;
     if (active === null) {
-      response.writeHead(410, { 'content-type': 'text/plain; charset=utf-8' });
-      response.end('OAuth login is no longer active.');
+      sendBrowserPage(response, 410, 'Authentication expired', '<p>OAuth login is no longer active. Return to lnwjud and start a new sign-in.</p>');
       return;
     }
     try {
@@ -123,15 +123,13 @@ export class TunnelOAuthLoginManager {
       }
       this.state = 'completed';
       this.message = 'OAuth tunnel authentication activated';
-      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-      response.end('<!doctype html><meta charset="utf-8"><title>lnwjud</title><p>Authentication completed. You can return to lnwjud.</p>');
+      sendBrowserPage(response, 200, 'Authentication completed', '<p>Authentication completed. You can return to lnwjud.</p><p class="foot">You may close this tab.</p>');
       this.closeInFlight();
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'OAuth login failed';
       this.state = 'failed';
       this.message = message;
-      response.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
-      response.end('OAuth login failed. Return to lnwjud for details.');
+      sendBrowserPage(response, 400, 'Authentication failed', '<p>OAuth login failed. Return to lnwjud for details.</p>');
       this.closeInFlight();
     }
   }

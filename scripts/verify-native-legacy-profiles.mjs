@@ -170,8 +170,14 @@ async function verifyTag(tag, fixtureRoot) {
     }
     const objects = after.prepare('SELECT name FROM sqlite_schema ORDER BY name').all();
     const copied = new Set(objects.map(({ name }) => name));
-    for (const { name } of before.prepare('SELECT name FROM sqlite_schema ORDER BY name').all()) {
-      assert.ok(copied.has(name), `${tag}: missing SQLite object ${name}`);
+    const retiredWriterTables = new Set(['goal_fenced_mutation_calls', 'native_writer_calls', 'native_writer_leases']);
+    for (const { name, tbl_name: table } of before.prepare('SELECT name, tbl_name FROM sqlite_schema ORDER BY name').all()) {
+      if (retiredWriterTables.has(table)) {
+        assert.ok(!copied.has(name), `${tag}: retired writer object survived: ${name}`);
+        assert.ok(backup.prepare('SELECT 1 FROM sqlite_schema WHERE name = ?').get(name), `${tag}: original writer history missing from backup: ${name}`);
+      } else {
+        assert.ok(copied.has(name), `${tag}: missing SQLite object ${name}`);
+      }
     }
   } finally {
     after.close();
@@ -346,20 +352,6 @@ async function verifyLegacyEngineering(call, dataPath) {
   assert.equal((await start({})).error.code, 'CONFLICT');
   assert.match((await start({ adoptLegacyRevision: 3 })).error.message, /revision changed/);
   assert.equal((await start({ adoptLegacyRevision: 4, scopedPath: 'unrelated' })).error.code, 'PERMISSION_DENIED');
-  const fixture = new DatabaseSync(join(dataPath, 'lnwjud.sqlite'));
-  try {
-    fixture.function('lnwjud_goal_contract_schema', { deterministic: true }, () => 3);
-    const observed = new Date().toISOString();
-    fixture.prepare(`INSERT INTO goal_fenced_mutation_calls
-      (call_id, goal_id, lease_generation, started_at, heartbeat_at, expires_at)
-      VALUES ('unresolved-adoption-writer', ?, 7, ?, ?, ?)`)
-      .run(goalId, observed, observed, observed);
-    assert.equal((await start({ adoptLegacyRevision: 4 })).error.code, 'CONFLICT');
-    fixture.prepare("UPDATE goal_fenced_mutation_calls SET completed_at = ? WHERE call_id = 'unresolved-adoption-writer'")
-      .run(observed);
-  } finally {
-    fixture.close();
-  }
   const adopted = await start({ adoptLegacyRevision: 4 });
   assert.equal(adopted.goalId, goalId);
   assert.equal(adopted.acquired, true);
@@ -419,33 +411,16 @@ async function verifyRecurringClaim(call, dataPath, legacyProfile, originalDueAt
     writer.prepare(`INSERT INTO workspace_writer_leases (workspace_id, generation, lease_id, expires_at)
       VALUES ('recorded-workspace', 3, 'old-writer', ?)`)
       .run(Date.now() + 60_000);
-    const before = await readFile(writerPath);
-    assert.equal((await claim()).outcome, 'workspace_busy_noop');
-    assert.deepEqual(await readFile(writerPath), before, 'Claim wrote to the original writer database');
-    writer.prepare('UPDATE workspace_writer_leases SET lease_id = NULL, expires_at = 0').run();
   } finally {
     writer.close();
   }
+  const before = await readFile(writerPath);
   const first = await claim();
+  assert.deepEqual(await readFile(writerPath), before, 'Claim wrote to the original legacy writer database');
   assert.equal(first.outcome, 'recurring_acquired');
   assert.equal(first.continuation.nativeTaskId, taskId);
   assert.equal(first.continuation.dueAt, originalDueAt);
   assert.equal((await claim()).outcome, 'already_claimed');
-
-  const database = new DatabaseSync(join(dataPath, 'lnwjud.sqlite'));
-  database.function('lnwjud_goal_contract_schema', { deterministic: true }, () => 3);
-  const observed = new Date().toISOString();
-  try {
-    database.prepare(`INSERT INTO goal_fenced_mutation_calls
-      (call_id, goal_id, lease_generation, started_at, heartbeat_at, expires_at)
-      VALUES ('unresolved-fixture-writer', ?, ?, ?, ?, ?)`)
-      .run(goalId, 1, observed, observed, new Date(Date.now() + 30_000).toISOString());
-    assert.equal((await claim()).outcome, 'workspace_busy_noop');
-    database.prepare("UPDATE goal_fenced_mutation_calls SET completed_at = ? WHERE call_id = 'unresolved-fixture-writer'")
-      .run(observed);
-  } finally {
-    database.close();
-  }
 
   const resumed = await claim();
   assert.equal(resumed.outcome, 'already_claimed');
@@ -455,7 +430,7 @@ async function verifyRecurringClaim(call, dataPath, legacyProfile, originalDueAt
   const handoff = await checkpoint(first.goal.revision);
   assert.equal(handoff.currentPhase, 'Continue imported goal');
   assert.equal((await checkpoint(first.goal.revision)).error.code, 'CONFLICT');
-  console.log('Imported hourly schedule delivered once, preserved its exact task, and kept unresolved legacy writes protected.');
+  console.log('Imported hourly schedule delivered once, preserved its exact task, without requiring retired writer metadata.');
 }
 
 function execute(...args) {

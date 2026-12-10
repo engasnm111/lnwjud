@@ -6,9 +6,6 @@ import {
   workspaceListSchema,
   workspaceRegisterSchema,
   workspacePathPreflightSchema,
-  workspaceWriterLeaseAcquireSchema,
-  workspaceWriterLeaseStatusSchema,
-  workspaceWriterLeaseProofActionSchema,
   workspaceTreeSchema,
 } from './schemas.js';
 
@@ -33,52 +30,13 @@ export function workspaceTools(context: McpToolContext): McpToolDefinition[] {
     }),
     defineTool({
       name: 'workspace_path_preflight',
-      description: 'Read-only exact absolute-path preflight before workspace registration. Requires explicit authorization; probes only the nominated path and ancestors without directory listing, registration, indexing, shell, writes or lease. Windows effective ACL/reparse proof is reported UNVERIFIABLE where the runtime cannot prove it. Registration always revalidates independently.',
+      description: 'Read-only exact absolute-path preflight before workspace registration. Requires explicit authorization; probes only the nominated path and ancestors without directory listing, registration, indexing, shell, or writes. Windows effective ACL/reparse proof is reported UNVERIFIABLE where the runtime cannot prove it. Registration always revalidates independently.',
       permission: 'READ',
       annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: workspacePathPreflightSchema,
       handler: async (input, _signal, authorization) => context.services.workspaceInfo?.preflight === undefined
         ? missingService()
         : context.services.workspaceInfo.preflight(context.actor, { path: input.path, ...(input.userConfirmed === undefined ? {} : { userConfirmed: input.userConfirmed }) }, authorization),
-    }),
-    defineTool({
-      name: 'workspace_writer_lease_acquire',
-      description: 'Acquire an exclusive writer lease for one registered workspace. Reconciliation requires an authenticated terminal or never-launched receipt for the exact reservation. When the receipt was lost, the Windows service can recover only from a verified newer boot and proven absent attempt Job. A denied acquire returns the reservation fingerprint and required proof. Explicit recoverAbandoned with user confirmation may fence an idle previous session of the same client after the stale grace period.',
-      permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: false },
-      inputSchema: workspaceWriterLeaseAcquireSchema,
-      handler: async (input) => context.services.workspaceWriterLease === undefined ? missingService()
-        : context.services.workspaceWriterLease.acquire(input.workspaceId, context.actor.clientId, context.actor.sessionId ?? context.actor.clientId, input.ttlSeconds ?? 600,
-          input.recoverAbandoned === true && input.userConfirmed === true),
-    }),
-    defineTool({
-      name: 'workspace_writer_lease_status',
-      description: 'Inspect a registered workspace writer lease without exposing its credential.',
-      permission: 'READ', annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: workspaceWriterLeaseStatusSchema,
-      handler: async (input) => context.services.workspaceWriterLease === undefined ? missingService()
-        : context.services.workspaceWriterLease.inspect(input.workspaceId),
-    }),
-    defineTool({
-      name: 'workspace_writer_lease_renew',
-      description: 'Renew only the exact matching workspace writer lease for this caller session.',
-      permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: false },
-      inputSchema: workspaceWriterLeaseProofActionSchema,
-      handler: async (input) => context.services.workspaceWriterLease === undefined ? missingService()
-        : context.services.workspaceWriterLease.renew(input.workspaceId, context.actor.clientId, context.actor.sessionId ?? context.actor.clientId, input.writerLease, input.ttlSeconds ?? 600),
-    }),
-    defineTool({
-      name: 'workspace_writer_lease_release',
-      description: 'Release an owned workspace writer lease only when no fenced invocation is active.',
-      permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: false },
-      inputSchema: workspaceWriterLeaseProofActionSchema,
-      handler: async (input) => {
-        if (context.services.workspaceWriterLease === undefined) return missingService();
-        const result = await context.services.workspaceWriterLease.release(
-          input.workspaceId, context.actor.clientId, context.actor.sessionId ?? context.actor.clientId, input.writerLease,
-        );
-        if (!result.ok) return result;
-        return ok({ workspaceId: input.workspaceId, released: true, generation: input.writerLease.generation });
-      },
     }),
     defineTool({
       name: 'workspace_register',

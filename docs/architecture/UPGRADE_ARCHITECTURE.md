@@ -1,6 +1,6 @@
 # lnwjud upgrade architecture contract
 
-Status: TypeScript architecture checkpoint synchronized for `v6.0.6`.
+Status: TypeScript architecture checkpoint synchronized for `v6.0.7`.
 
 This document records the 5.x architecture and its safety invariants. Use it as a compatibility reference. The Rust release tracks the retained behavior separately and requires evidence tied to the native binaries. [Rust architecture](../codebase/ARCHITECTURE.md#rust-application-in-the-current-source) · [Release process](../development/RELEASE_PROCESS.md)
 

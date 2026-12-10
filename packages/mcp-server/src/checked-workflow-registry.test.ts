@@ -49,9 +49,8 @@ describe('checked workflows through registered tools', () => {
   it('previews exact admission without dispatch, host approval, or starting a managed writer', async () => {
     const execute = vi.fn(async () => ok({ accepted: true }));
     const approval = vi.fn(async () => true);
-    const begin = vi.fn(async () => ok({ required: false }));
     const registry = new ToolRegistry({
-      capabilities: { execute }, workspaceWriterLease: { begin } as never,
+      capabilities: { execute },
     }, actor, {
       profileProvider: (): PermissionProfile => permissionProfiles.full,
       authorizationModeProvider: (): 'full_bypass' => 'full_bypass',
@@ -64,7 +63,6 @@ describe('checked workflows through registered tools', () => {
     });
     expect(execute).not.toHaveBeenCalled();
     expect(approval).not.toHaveBeenCalled();
-    expect(begin).not.toHaveBeenCalled();
   });
 
   it('shares active-project and explicit command workspace refusal with actual dispatch', async () => {

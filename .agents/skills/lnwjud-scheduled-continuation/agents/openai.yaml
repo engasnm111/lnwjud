@@ -1,0 +1,4 @@
+interface:
+  display_name: "lnwjud Scheduled Continuation"
+  short_description: "Resume native lnwjud work and close it with verified evidence."
+  default_prompt: "Use $lnwjud-scheduled-continuation to continue the existing task on the correct lnwjud connector until verified completion."

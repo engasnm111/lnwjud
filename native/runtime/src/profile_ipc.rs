@@ -206,14 +206,9 @@ impl Broker {
         } else {
             get(desktop::owner_occupied)
         };
-        app = app.merge(
-            Router::new()
-                .route("/desktop", desktop_handler)
-                .layer(middleware::from_fn_with_state(
-                    digest,
-                    desktop::authorize_peer,
-                )),
-        );
+        app = app.merge(Router::new().route("/desktop", desktop_handler).layer(
+            middleware::from_fn_with_state(digest, desktop::authorize_peer),
+        ));
         let app = app
             .layer(DefaultBodyLimit::max(MAX_REQUEST))
             .with_state(Arc::new(state));
@@ -293,24 +288,50 @@ impl Broker {
             self.job_maintenance.abort();
             let _ = (&mut self.job_maintenance).await;
         }
+        // Axum connection tasks can release the graceful-shutdown signal
+        // before dropping their RouterState. Keep our own reference to the
+        // profile lock and wait for all actual owners to drain, rather than
+        // promising that a completed listener task means the file is closed.
+        let mut owner = self.desktop.host.lock().await.owner.clone();
         let updating = self.desktop.host.lock().await.app_update_pending();
-        if !updating {
+        let result = if !updating {
             let _ = self.close_http().await;
-            return self.desktop.host.lock().await.close_desktop().await;
-        }
-        let (result, updating) = {
-            let mut host = self.desktop.host.lock().await;
-            let result = host.close_desktop().await;
-            let updating = *host.state.update_shutdown.borrow();
-            (result, updating)
+            self.desktop.host.lock().await.close_desktop().await
+        } else {
+            let (result, updating) = {
+                let mut host = self.desktop.host.lock().await;
+                let result = host.close_desktop().await;
+                let updating = *host.state.update_shutdown.borrow();
+                (result, updating)
+            };
+            // Same-profile STDIO adapters receive the authenticated shutdown
+            // signal before their broker exits.
+            if updating {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let _ = self.close_http().await;
+            result
         };
-        // Same-profile STDIO adapters receive the authenticated shutdown signal
-        // before their broker exits. No force-kill of unrelated programs.
-        if updating {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(self);
+        result?;
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+        loop {
+            match Arc::try_unwrap(owner) {
+                Ok(lock) => {
+                    // Close synchronously before reporting shutdown success.
+                    drop(lock);
+                    return Ok(());
+                }
+                Err(retained) => owner = retained,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RuntimeError::Conflict(
+                    "Profile shutdown is incomplete: an existing operation still owns the profile"
+                        .to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let _ = self.close_http().await;
-        result
     }
 
     /// Keeps serving an attached Desktop window after its stdio client leaves.
@@ -1125,9 +1146,12 @@ mod adapter_tests {
         assert_eq!(fs::read(&marker)?, original);
 
         drop(bridge);
-        tokio::time::timeout(Duration::from_secs(10), owner.wait_for_handover(&mut shutdown))
-            .await
-            .expect("the handover never completed after the last window left");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            owner.wait_for_handover(&mut shutdown),
+        )
+        .await
+        .expect("the handover never completed after the last window left");
         owner.stop().await?;
         assert!(!marker.exists());
         Ok(())
@@ -1149,9 +1173,12 @@ mod adapter_tests {
             .state
             .update_shutdown
             .send_replace(true);
-        tokio::time::timeout(Duration::from_secs(1), owner.wait_for_handover(&mut shutdown))
-            .await
-            .expect("an authorized update left the handover waiting on the window");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            owner.wait_for_handover(&mut shutdown),
+        )
+        .await
+        .expect("an authorized update left the handover waiting on the window");
         owner.stop().await?;
         drop(bridge);
         Ok(())
@@ -1227,13 +1254,17 @@ mod adapter_tests {
         }
         let owner = Broker::start(profile, None, false).await?;
         let adapter = Adapter::open(data.path(), None).await?;
-        let before = adapter.call("workspace_list".to_owned(), Map::new()).await?;
+        let before = adapter
+            .call("workspace_list".to_owned(), Map::new())
+            .await?;
         assert!(!before.is_error.unwrap_or(false));
 
         owner.stop().await?;
         let replacement = ProfileHost::open(data.path())?;
         let owner = Broker::start(replacement, None, false).await?;
-        let after = adapter.call("workspace_list".to_owned(), Map::new()).await?;
+        let after = adapter
+            .call("workspace_list".to_owned(), Map::new())
+            .await?;
         assert!(!after.is_error.unwrap_or(false));
         assert!(!adapter.update_requested().await);
 
@@ -1257,7 +1288,25 @@ mod adapter_tests {
             matches!(&error, RuntimeError::Denied(message) if message == NOT_ACTIVE_MESSAGE),
             "{error}"
         );
-        owner.stop().await?;
+        // Model the last connection task retaining RouterState after the
+        // listener reports graceful shutdown. The broker must not claim
+        // success or release the actual lock while that reference survives.
+        let connection_owner = owner.desktop.host.lock().await.owner.clone();
+        let stopping = tokio::spawn(owner.stop());
+        tokio::time::timeout(SHUTDOWN_GRACE, async {
+            while data.path().join(RUNTIME_MARKER).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| RuntimeError::Conflict("Broker did not close its listener".into()))?;
+        assert!(!stopping.is_finished());
+        assert!(matches!(
+            ProfileHost::open(data.path()),
+            Err(RuntimeError::ProfileLocked)
+        ));
+        drop(connection_owner);
+        stopping.await.map_err(|_| RuntimeError::Unavailable)??;
 
         let workspace = tempfile::tempdir()?;
         let elsewhere = tempfile::tempdir()?;

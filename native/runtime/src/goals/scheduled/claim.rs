@@ -115,7 +115,14 @@ fn claim_recurring(
     let since_anchor = (now - anchor).whole_seconds();
     let tick = format!("interval-{}", since_anchor.max(0) / INTERVAL_SECONDS);
 
-    if goal.status != "active" && matches!(status, "scheduled" | "create_uncertain") {
+    let schedule_policy: Option<String> = db.query_row(
+        "SELECT native_schedule_policy FROM goals WHERE id=?1",
+        [&goal.goal_id],
+        |row| row.get(0),
+    )?;
+    if (goal.status != "active" || schedule_policy.as_deref() == Some("off"))
+        && matches!(status, "scheduled" | "create_uncertain")
+    {
         let id = continuation.id()?.to_owned();
         let version = continuation.record["version"]
             .as_u64()
@@ -125,7 +132,7 @@ fn claim_recurring(
             &id,
             version,
             "cancel_required",
-            "Terminal goal requires cleanup of its native task",
+            "Terminal or opted-out goal requires cleanup of its native task",
         )?;
         continuation = select(db, &goal.workspace_id, actor, Selector::Id(&id))?;
     }
@@ -167,15 +174,7 @@ fn claim_recurring(
     } else {
         INTERVAL_SECONDS - since_anchor % INTERVAL_SECONDS
     };
-    let providers_ready = match require_native_engineering_policy(&goal) {
-        Ok(()) => true,
-        Err(RuntimeError::Conflict(_)) => false,
-        Err(error) => return Err(error),
-    };
     if mutation_busy
-        || !providers_ready
-        || crate::migration::migrated_writes_pending(db, &goal.workspace_id)?
-        || crate::writer_lease::blocks_unleased_mutation(db, &goal.workspace_id)?
         || jobs::active_in_workspace(db, &goal.workspace_id)?
         || store
             .desktop_processes
@@ -183,9 +182,26 @@ fn claim_recurring(
         || store
             .mcp_processes
             .has_active_in_workspace(&goal.workspace_id)?
-        || store.legacy_writer_is_active(&goal.workspace_id)?
     {
         return busy(db, &goal, &continuation, &tick, now, tick_wait);
+    }
+
+    // Imported Engineering policy is an actionable recovery condition, not a
+    // running worker. Do not consume the interval before explicit adoption.
+    match require_native_engineering_policy(&goal) {
+        Ok(()) => {}
+        Err(RuntimeError::Conflict(_)) => {
+            let mut response = no_work(
+                &goal,
+                &continuation,
+                "engineering_adoption_required",
+                Some(&tick),
+            )?;
+            response["nextRequiredAction"] =
+                "inspect_and_adopt_existing_engineering_goal_then_retry_claim".into();
+            return Ok(response);
+        }
+        Err(error) => return Err(error),
     }
 
     // Recording delivery prevents duplicate notifications for this interval.
@@ -244,6 +260,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_goal_completion_requires_finished_plan_and_no_blockers() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let workspace = store.register_workspace(project.path())?.id;
+        let actor = "fixture-owner";
+        let goal = store.run_goal(
+            &workspace,
+            actor,
+            serde_json::from_value(json!({
+                "goalKey":"complete-plan", "objective":"Validate completion",
+                "plan":{"steps":[{"id":"verify","title":"Verify behavior"}]}
+            }))
+            .unwrap(),
+        )?;
+        let finish = |revision: &Value| {
+            store.finish_goal(
+                &workspace,
+                actor,
+                serde_json::from_value(json!({"goalId":goal["goalId"],"expectedRevision":revision,
+                "status":"completed","summary":"Verified completion"}))
+                .unwrap(),
+            )
+        };
+        assert!(matches!(
+            finish(&goal["revision"]),
+            Err(RuntimeError::Conflict(_))
+        ));
+        let blocked = store.checkpoint_goal(&workspace, actor, serde_json::from_value(json!({
+            "goalId":goal["goalId"], "expectedRevision":goal["revision"],
+            "currentPhase":"verify", "summary":"Observed blocker", "nextAction":"Resolve blocker",
+            "stepUpdates":[{"stepId":"verify","status":"completed"}], "blockers":["pending evidence"]
+        })).unwrap())?;
+        assert!(matches!(
+            finish(&blocked["revision"]),
+            Err(RuntimeError::Conflict(_))
+        ));
+        let ready = store.checkpoint_goal(
+            &workspace,
+            actor,
+            serde_json::from_value(json!({
+                "goalId":goal["goalId"], "expectedRevision":blocked["revision"],
+                "currentPhase":"verify", "summary":"Evidence verified", "nextAction":"Finish",
+                "blockers":[]
+            }))
+            .unwrap(),
+        )?;
+        assert_eq!(finish(&ready["revision"])?["status"], "completed");
+        Ok(())
+    }
+
+    #[test]
     fn due_claim_checks_actual_mutation_not_abandoned_worker_state() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let project = tempfile::tempdir()?;
@@ -298,6 +366,18 @@ mod tests {
         assert!(busy.get("leaseToken").is_none());
         assert_eq!(busy["continuation"]["nativeTaskId"], "fixture-hourly-task");
         drop(guard);
+        store.connection()?.execute(
+            "UPDATE goals SET engineering_metadata_json=?2 WHERE id=?1",
+            params![
+                goal["goalId"].as_str().unwrap(),
+                r#"{"nativePolicyVersion":0}"#
+            ],
+        )?;
+        assert_eq!(claim()?["outcome"], "engineering_adoption_required");
+        store.connection()?.execute(
+            "UPDATE goals SET engineering_metadata_json=NULL WHERE id=?1",
+            [goal["goalId"].as_str().unwrap()],
+        )?;
         let acquired = claim()?;
         assert_eq!(acquired["outcome"], "recurring_acquired");
         assert!(acquired.get("leaseToken").is_none());
@@ -306,6 +386,22 @@ mod tests {
             "fixture-hourly-task"
         );
         assert_eq!(claim()?["outcome"], "already_claimed");
+        store.run_goal(
+            &workspace,
+            actor,
+            serde_json::from_value(json!({
+                "goalKey":"scheduled-mutation-fence", "objective":"Validate scheduling",
+                "scheduledContinuation":"off"
+            }))
+            .unwrap(),
+        )?;
+        let cleanup = claim()?;
+        assert_eq!(cleanup["outcome"], "terminal_cleanup_required");
+        assert_eq!(
+            cleanup["continuation"]["nativeTaskId"],
+            "fixture-hourly-task"
+        );
+        assert_eq!(cleanup["goal"]["status"], "active");
         Ok(())
     }
 }

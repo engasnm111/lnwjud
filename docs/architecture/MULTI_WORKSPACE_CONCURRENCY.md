@@ -568,40 +568,18 @@ Use `task_list` for reservation fingerprints and `recovery_status` for host
 readiness. The task list is session scoped. Writer reservation counts describe
 the shared index, so zero visible tasks provides no terminal proof.
 
-1. Call `workspace_writer_lease_acquire` for the registered workspace. With
-   approval, `recoverAbandoned: true` can recover an idle lease owned by the same
-   stable client. On conflict, use `reservation_id`, `blocker_state`, and
-   `native_reason` to distinguish active work from missing proof. Wait for the
-   owning task if it is active. If the service reports a package mismatch,
-   repair the matching all-users installation. Restart Windows only when the
-   authenticated service reports `SERVICE_RECOVERY_NEW_BOOT_REQUIRED`.
-2. The containment service checks the full attempt binding and may reconcile
-   a terminal receipt, a verified never-started attempt, or an existing
-   protected `TerminationUnknown` record with an independently verified absent Job
-   after a newer boot. For missing native evidence, retain the reservation and
-   follow the [Windows writer recovery guide](../codebase/2026-11-11-windows-writer-recovery.md).
-   Concurrent lease probes can proceed for independently
-   resolved disjoint roots. Linked checkouts, opaque process work, and import
-   reservations keep global exclusion where shared resources are unproven.
-3. For a shell task tracked by a Durable Goal, call `task_result` with both
-   `goalId` and `taskId` from an authorized session of the same client. The receipt
-   contains the verified terminal state and observed exit code when available.
-   An interrupted attempt has no observed target exit code. Raw task output
-   still requires the original task session.
+1. Workspace writer leases were removed in v6.0.7. New work needs no lease credentials. Check actual managed process and task status before resuming a conflicting operation.
+2. For a shell task tracked by a Durable Goal, use its exact task receipt to inspect the observed terminal state and exit code. An interrupted attempt has no observed target exit code. Preserve independent native process evidence where required.
 
-For an authorized transfer, save the exact checkout, commands, validation,
-review findings, and pending work with `checkpoint_goal`. Stop or transfer any
-active work through the host, make scheduled continuation historical if
-configured, then release the owned workspace writer lease. Use `session_handoff` with `workspaceId`, `goalId`,
-and `verifyTransfer: true`. The host checks tracked blocking jobs, pending managed writes,
-the writer index, and the current HEAD and source digest. Transfer the resulting
-state only to the authorized executor. It must acquire its own writer lease
-and run the outstanding gates. Source changes require fresh evidence.
+For authorized transfer, save the exact checkout, commands, validation,
+review findings, and pending work with `checkpoint_goal`. Stop or transfer
+active work through the host and retire scheduled continuation if appropriate.
+Revalidate task state, HEAD and source digest before resuming outstanding gates.
 
 Register a linked checkout at its exact root and activate it in Desktop
 Active Projects before running commands under standard permissions. If an
 existing goal points at the parent, keep its handoff and historical findings,
-release its writers, and prepare a successor for the exact linked workspace.
+finish or stop its active writers, and prepare a successor for the exact linked workspace.
 Record both goal IDs in the successor checkpoint. An active, quiescent old goal
 can be retired through `reconcile_goals` with `reason: "superseded"` and
 `supersededByGoalId`. The worktree and its dirty changes stay in place.

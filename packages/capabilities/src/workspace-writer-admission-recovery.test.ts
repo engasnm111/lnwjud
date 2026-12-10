@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WindowsNativeAuthority, type NativeAttemptBinding, type WindowsContainmentRpcRequest, type WindowsContainmentServiceClient } from '@lnwjud/process';
 import { DurableShellTaskStore, durableShellNativeBinding, type DurableTaskMetadata, type DurableShellTaskState } from './durable-shell-task-store.js';
 import { SharedManagedWriterAdmission } from './shared-managed-writer-admission.js';
-import { SqliteWorkspaceWriterLease } from './workspace-writer-lease.js';
 import { ShellCapabilityBackend } from './shell-backend.js';
 import type { CapabilityTaskOwner } from './task-ownership.js';
 
@@ -171,27 +170,24 @@ interface FixtureContext {
   readonly taskDirectory: string;
   readonly mock: MockAuthorityContext;
   readonly admission: SharedManagedWriterAdmission;
-  readonly lease: SqliteWorkspaceWriterLease;
   readonly store: DurableShellTaskStore;
   readonly backend: ShellCapabilityBackend;
-  readonly advanceTime: (ms: number) => void;
-  readonly getTime: () => number;
 }
 
-async function fixture(currentTime = 10_000): Promise<FixtureContext> {
+async function fixture(): Promise<FixtureContext> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-admission-recovery-'));
   temporaryRoots.push(root);
   const taskDirectory = path.join(root, 'tasks');
-  const dbPath = path.join(root, 'leases.sqlite');
-  let now = currentTime;
-  const nowProvider = (): number => now;
 
   const mock = createMockAuthority(root);
   // This suite models the Windows service authority through a mock, so the
   // admission must select the Windows proof path even on a macOS CI host.
   const admission = new SharedManagedWriterAdmission(taskDirectory, mock.authority, 'win32');
-  const lease = new SqliteWorkspaceWriterLease(dbPath, nowProvider, admission);
   const store = new DurableShellTaskStore(taskDirectory, { windowsNativeAuthority: mock.authority });
+  // Initialize the reservation index before creating task directories. Previously
+  // acquiring a workspace lease initialized it as an incidental side effect.
+  // A late initialization imports a fixture task as an unbound legacy marker.
+  await (store as unknown as { activeIndex: { initialize(): Promise<void> } }).activeIndex.initialize();
   const backend = new ShellCapabilityBackend({
     allowedRoots: [root],
     taskStateDirectory: taskDirectory,
@@ -203,11 +199,8 @@ async function fixture(currentTime = 10_000): Promise<FixtureContext> {
     taskDirectory,
     mock,
     admission,
-    lease,
     store,
     backend,
-    advanceTime: (ms: number): void => { now += ms; },
-    getTime: (): number => now,
   };
 }
 
@@ -257,7 +250,7 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
     expect(JSON.parse(stored)).toMatchObject({ state: 'timed_out', exit_code: 1, request_digest: digest, containmentBinding: binding });
     expect(await f.store.verifyTerminalForMaintenance(taskId, { requestDigest: digest, ownerClientId: clientId, ownerWorkspaceId: workspaceId, nativeBinding: binding })).toBe(true);
     // A fresh host's initial maintenance pass must reconcile without a new
-    // shell call, lease request, or manual recovery.
+    // shell call or manual recovery.
     const restarted = new SharedManagedWriterAdmission(f.taskDirectory, f.mock.authority, 'win32');
     const stop = restarted.startTerminalReconciliation(() => { throw new Error('Maintenance failed'); });
     await stop();
@@ -265,13 +258,11 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
     expect(f.mock.getCancelledAttempts()).toEqual([]);
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
-  it('1. Expired Lease + Terminal Reservation: releases verified reservation and acquires lease', async () => {
-    const f = await fixture(10_000);
+  it('1. Terminal reservation: releases verified reservation before repository import', async () => {
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
 
-    const initial = await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
-    expect(initial.ok).toBe(true);
 
     f.mock.setPhase(4, { outcome: 0, exitCode: 0 }); // completed
     const taskId = randomUUID();
@@ -313,21 +304,18 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
       ownerWorkspaceId: workspaceId,
     });
 
-    f.advanceTime(35_000); // Expire lease
 
-    const recovered = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
+    const recovered = await f.admission.holdExclusiveProbe(workspaceId);
     expect(recovered.ok).toBe(true);
     if (!recovered.ok) return;
-    expect(recovered.value.generation).toBe(initial.ok ? initial.value.generation + 1 : 2);
+    await recovered.value.releaseAfterVerifiedTermination();
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
-  it('2. Expired Lease + Active Worker: refuses lease takeover while worker is running', async () => {
-    const f = await fixture(10_000);
+  it('2. Active worker: refuses repository import while worker is running', async () => {
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
 
-    const initial = await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
-    expect(initial.ok).toBe(true);
 
     f.mock.setPhase(3, { targetPid: 12345 }); // running
     const taskId = randomUUID();
@@ -368,13 +356,12 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
       ownerWorkspaceId: workspaceId,
     });
 
-    f.advanceTime(35_000);
 
-    const attempt = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
+    const attempt = await f.admission.holdExclusiveProbe(workspaceId);
     expect(attempt.ok).toBe(false);
     if (!attempt.ok) {
       expect(attempt.error.code).toBe('CONFLICT');
-      expect(attempt.error.message).toContain('Workspace writer lease is blocked by an observed active writer');
+      expect(attempt.error.message).toContain('Repository import is blocked by an observed active writer');
       expect(attempt.error.details).toMatchObject({
         reservation_id: createHash('sha256').update(taskId).digest('hex'),
         scope: 'requested_workspace', blocker_state: 'active', marker_origin: 'native_attempt_recorded_unverified',
@@ -382,12 +369,11 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
     }
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
-  it('3. Expired Lease + Unknown Worker: refuses lease takeover without verified proof', async () => {
-    const f = await fixture(10_000);
+  it('3. Unknown worker: refuses repository import without verified proof', async () => {
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
 
-    await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
 
     f.mock.setPhase(5, { reason: 'unverified' });
     const taskId = randomUUID();
@@ -427,9 +413,8 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
       ownerWorkspaceId: workspaceId,
     });
 
-    f.advanceTime(35_000);
 
-    const attempt = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
+    const attempt = await f.admission.holdExclusiveProbe(workspaceId);
     expect(attempt.ok).toBe(false);
     if (!attempt.ok) {
       expect(attempt.error.code).toBe('CONFLICT');
@@ -438,7 +423,7 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
   it('4. Missing/Corrupt Task Metadata: safely blocks without silently dropping reservation', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
 
@@ -465,7 +450,7 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
   });
 
   it('5. Cross-Session Recovery: allows same client to inspect and cancel across sessions', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
     const taskId = randomUUID();
@@ -532,7 +517,7 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
   it('6. Ownership Rejection: strictly rejects foreign client and foreign workspace', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const taskId = randomUUID();
     const digest = createHash('sha256').update(taskId).digest('hex');
 
@@ -580,55 +565,8 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
     });
   });
 
-  it('7. Concurrent Recovery Race: guarantees fencing serialization and distinct generation', async () => {
-    const f = await fixture(10_000);
-    const workspaceId = 'workspace-1';
-
-    const first = await f.lease.acquire(workspaceId, 'client-1', 'session-1', 30);
-    expect(first.ok).toBe(true);
-
-    f.advanceTime(35_000);
-
-    const [raceA, raceB] = await Promise.all([
-      f.lease.acquire(workspaceId, 'client-2', 'session-2', 30, true),
-      f.lease.acquire(workspaceId, 'client-3', 'session-3', 30, true),
-    ]);
-
-    const winners = [raceA, raceB].filter((r) => r.ok);
-    expect(winners.length).toBeGreaterThanOrEqual(1);
-    if (raceA.ok && raceB.ok) {
-      expect(raceA.value.generation).not.toBe(raceB.value.generation);
-      expect(raceA.value.leaseToken).not.toBe(raceB.value.leaseToken);
-    }
-  }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
-
-  it('8. Application Restart: state persists and recovers seamlessly on reopen', async () => {
-    const f = await fixture(10_000);
-    const workspaceId = 'workspace-1';
-    const clientId = 'client-1';
-
-    const acquired1 = await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
-    expect(acquired1.ok).toBe(true);
-
-    f.advanceTime(35_000);
-
-    const reopenedLease = new SqliteWorkspaceWriterLease(path.join(f.root, 'leases.sqlite'), f.getTime, f.admission);
-    const inspected = await reopenedLease.inspect(workspaceId);
-    expect(inspected.ok).toBe(true);
-    if (inspected.ok) {
-      expect(inspected.value.state).toBe('expired');
-      expect(inspected.value.generation).toBe(1);
-    }
-
-    const acquired2 = await reopenedLease.acquire(workspaceId, clientId, 'session-restart', 60, true);
-    expect(acquired2.ok).toBe(true);
-    if (acquired2.ok) {
-      expect(acquired2.value.generation).toBe(2);
-    }
-  }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
-
   it('9. Process Crash: cleans up after verified native proof without leaving stuck markers', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
     const taskId = randomUUID();
@@ -683,7 +621,7 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
   });
 
   it('10. Repository Import Conflict: exclusive repository import blocks and unblocks correctly', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
 
     const probe1 = await f.admission.holdExclusiveProbe(workspaceId);
@@ -700,7 +638,7 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
   });
 
   it('11. Goal Resume: cancelForGoal recovers cross-session tasks for same client and workspace', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
     const taskId = randomUUID();
@@ -755,43 +693,11 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
     if (probe.ok) await probe.value.releaseAfterVerifiedTermination();
   });
 
-  it('12. Lease Generation Fencing: rejects mutations with stale generation or invalid token', async () => {
-    const f = await fixture(10_000);
-    const workspaceId = 'workspace-1';
-    const clientId = 'client-1';
-
-    const lease1 = await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
-    expect(lease1.ok).toBe(true);
-    if (!lease1.ok) return;
-
-    const validBegin = await f.lease.begin(workspaceId, clientId, 'session-1', 'call-1', lease1.value);
-    expect(validBegin.ok).toBe(true);
-    await f.lease.end(workspaceId, 'call-1', lease1.value.generation);
-
-    f.advanceTime(35_000); // Expire lease 1
-
-    const lease2 = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
-    expect(lease2.ok).toBe(true);
-    if (!lease2.ok) return;
-    expect(lease2.value.generation).toBe(2);
-
-    const staleBegin = await f.lease.begin(workspaceId, clientId, 'session-1', 'call-stale', lease1.value);
-    expect(staleBegin.ok).toBe(false);
-    if (!staleBegin.ok) {
-      expect(staleBegin.error.code).toBe('CONFLICT');
-    }
-
-    const gen2Begin = await f.lease.begin(workspaceId, clientId, 'session-2', 'call-gen2', lease2.value);
-    expect(gen2Begin.ok).toBe(true);
-    await f.lease.end(workspaceId, 'call-gen2', lease2.value.generation);
-  }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
-
   it('13. Service Restart Recovery: recovers abandoned reservation when attempt is lost from service memory', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
 
-    await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
 
     const taskId = randomUUID();
     const digest = createHash('sha256').update(taskId).digest('hex');
@@ -833,12 +739,11 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
 
     // Simulate service restart: attempt is lost from service memory
     f.mock.setAttemptLost(true);
-    f.advanceTime(35_000); // Expire lease
 
-    const recovered = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
+    const recovered = await f.admission.holdExclusiveProbe(workspaceId);
     expect(recovered.ok).toBe(true);
     if (!recovered.ok) return;
-    expect(recovered.value.generation).toBe(2);
+    await recovered.value.releaseAfterVerifiedTermination();
 
     // Verify task.json was safely reconciled to failed with exit_code -1
     const snapshot = await f.store.snapshot(taskId, undefined, { clientId, sessionId: 'session-2', workspaceId });
@@ -850,11 +755,10 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
   it('14. Managed Writer Undispatched Attempt Recovery: aborts undispatched attempt and unblocks repository import', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
 
-    await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
 
     f.mock.setPhase(0);
     const taskId = randomUUID();
@@ -884,20 +788,18 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
       ownerWorkspaceId: workspaceId,
     });
 
-    f.advanceTime(35_000);
 
-    const recovered = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
+    const recovered = await f.admission.holdExclusiveProbe(workspaceId);
     expect(recovered.ok).toBe(true);
     if (!recovered.ok) return;
-    expect(recovered.value.generation).toBe(2);
+    await recovered.value.releaseAfterVerifiedTermination();
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
   it('15. Managed Writer Live Descendants: blocks repository import while descendants remain active', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
 
-    await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
 
     f.mock.setPhase(5, { reason: 'ACTIVE_PROCESSES_REMAIN' });
     const taskId = randomUUID();
@@ -927,19 +829,17 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
       ownerWorkspaceId: workspaceId,
     });
 
-    f.advanceTime(35_000);
 
-    const recovered = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
+    const recovered = await f.admission.holdExclusiveProbe(workspaceId);
     expect(recovered.ok).toBe(false);
     if (recovered.ok) return;
     expect(recovered.error.details).toMatchObject({ blocker_state: 'unknown', terminal_proof: 'not_observed' });
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
   it('15b. Missing service ledger with active native Job never releases writer', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
-    await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
     const taskId = randomUUID();
     const digest = createHash('sha256').update(taskId).digest('hex');
     const binding: NativeAttemptBinding = {
@@ -954,8 +854,7 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
     });
     f.mock.setAttemptLost(true);
     f.mock.setRecoveryJobActive(true);
-    f.advanceTime(35_000);
-    const recovered = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
+    const recovered = await f.admission.holdExclusiveProbe(workspaceId);
     expect(recovered.ok).toBe(false);
     if (!recovered.ok) expect(recovered.error.details).toMatchObject({
       blocker_state: 'unknown', native_reason: 'SERVICE_RECOVERY_JOB_UNVERIFIED',
@@ -963,11 +862,10 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
   it('16. Crash After Dispatch + Terminal Reconciled: recovers cleanly once kernel confirms termination', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
 
-    await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
 
     f.mock.setPhase(4, { outcome: 0, exitCode: 0 });
     const taskId = randomUUID();
@@ -997,41 +895,15 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
       ownerWorkspaceId: workspaceId,
     });
 
-    f.advanceTime(35_000);
 
-    const recovered = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
+    const recovered = await f.admission.holdExclusiveProbe(workspaceId);
     expect(recovered.ok).toBe(true);
     if (!recovered.ok) return;
-    expect(recovered.value.generation).toBe(2);
-  }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
-
-  it('17. Idempotent Recovery: repeated recovery calls yield identical generation and valid lease', async () => {
-    const f = await fixture(10_000);
-    const workspaceId = 'workspace-1';
-    const clientId = 'client-1';
-
-    await f.lease.acquire(workspaceId, clientId, 'session-1', 30);
-    f.advanceTime(35_000);
-
-    const recovered1 = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
-    expect(recovered1.ok).toBe(true);
-    if (!recovered1.ok) return;
-    expect(recovered1.value.generation).toBe(2);
-
-    // Active lease can be renewed cleanly
-    const renewed = await f.lease.renew(workspaceId, clientId, 'session-2', recovered1.value, 60);
-    expect(renewed.ok).toBe(true);
-
-    // Inspect confirms active state and generation 2
-    const inspected = await f.lease.inspect(workspaceId);
-    expect(inspected.ok).toBe(true);
-    if (!inspected.ok) return;
-    expect(inspected.value.state).toBe('active');
-    expect(inspected.value.generation).toBe(2);
+    await recovered.value.releaseAfterVerifiedTermination();
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);
 
   it('18. Persisted termination-unknown durable shell task reconciles only through verified new-boot proof', async () => {
-    const f = await fixture(10_000);
+    const f = await fixture();
     const workspaceId = 'workspace-1';
     const clientId = 'client-1';
     const sessionId = 'session-1';
