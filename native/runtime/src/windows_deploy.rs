@@ -32,6 +32,12 @@ const STDIO_RECEIPT: &str = "stdio-launcher.json";
 const LAUNCHER_LIMIT: u64 = 16 * 1024;
 const RECEIPT_LIMIT: u64 = 96 * 1024;
 
+// The idle guard observes every matching Windows process and refuses unknown
+// image paths. Keep its fixtures exclusive with the busy-image fixture through
+// child teardown and temporary-directory cleanup.
+#[cfg(test)]
+static PROCESS_TABLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StdioReceipt {
@@ -442,6 +448,7 @@ mod tests {
 
     #[test]
     fn deployment_retries_without_overwriting_the_legacy_or_verified_release() -> Result<()> {
+        let _process_table = PROCESS_TABLE_TEST_LOCK.lock().unwrap();
         let fixture = tempfile::tempdir()?;
         let source = fixture.path().join("payload");
         let root = fixture.path().join("legacy install");
@@ -522,7 +529,10 @@ mod tests {
         let busy = root.join("busy");
         fs::create_dir_all(&busy)?;
         let image = busy.join(EXECUTABLES[0]);
-        fs::copy(PathBuf::from(system).join("System32").join("ping.exe"), &image)?;
+        fs::copy(
+            PathBuf::from(system).join("System32").join("ping.exe"),
+            &image,
+        )?;
         let busy = BusyImage {
             child: std::process::Command::new(&image)
                 .args(["-n", "120", "127.0.0.1"])
@@ -556,6 +566,7 @@ mod tests {
 
     #[test]
     fn a_recorded_release_reactivates_without_stopping_the_running_portable_app() -> Result<()> {
+        let _process_table = PROCESS_TABLE_TEST_LOCK.lock().unwrap();
         let fixture = tempfile::tempdir()?;
         let source = fixture.path().join("payload");
         let root = fixture.path().join("portable");
