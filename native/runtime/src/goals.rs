@@ -605,6 +605,89 @@ impl Store {
         Ok(response)
     }
 
+    /// Rebind changed source-derived policy without replacing the Goal or its
+    /// native schedule. Old evidence stays archived; all required checks are
+    /// re-established under the new policy digest.
+    pub(crate) fn refresh_native_engineering(
+        &self,
+        workspace: &str,
+        actor: &str,
+        goal_id: &str,
+        expected_revision: i64,
+        metadata: &Value,
+    ) -> Result<Value> {
+        // engineering_start_task already holds the MCP workspace mutation permit.
+        // Do not acquire the non-reentrant permit again while refreshing policy.
+        self.mcp_processes.refresh_all();
+        self.desktop_processes.refresh_all();
+        let mut connection = self.connection()?;
+        let db = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let goal = require_goal(&db, workspace, actor, goal_id)?;
+        verify_revision(&goal, expected_revision, None)?;
+        let previous = goal
+            .engineering
+            .as_ref()
+            .filter(|entry| entry["nativePolicyVersion"] == 1)
+            .ok_or_else(|| conflict("Only native Engineering Goals can refresh policy"))?;
+        if goal.status != "active"
+            || previous["scopedPath"] != metadata["scopedPath"]
+            || previous["deliveryScope"] != metadata["deliveryScope"]
+        {
+            return Err(conflict(
+                "Refresh requires the active Goal with unchanged scope",
+            ));
+        }
+        if previous["policyDigest"] == metadata["policyDigest"] {
+            return Err(conflict("Engineering policy is unchanged; resume normally"));
+        }
+        require_no_tracked_blocking_jobs(&goal)?;
+        if crate::jobs::active_in_workspace(&db, workspace)?
+            || self.desktop_processes.blocks_workspace_mutation(workspace)
+            || self.mcp_processes.has_active_in_workspace(workspace)?
+        {
+            return Err(conflict(
+                "Observe existing workspace jobs before refreshing Engineering policy",
+            ));
+        }
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS native_engineering_policy_history (
+                goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE RESTRICT,
+                source_revision INTEGER NOT NULL, metadata_json TEXT NOT NULL,
+                archived_at TEXT NOT NULL, PRIMARY KEY(goal_id, source_revision)
+             );",
+        )?;
+        db.execute(
+            "INSERT INTO native_engineering_policy_history (goal_id, source_revision, metadata_json, archived_at)
+             VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            params![goal_id, expected_revision, json_string(previous)?],
+        )?;
+        let changed = db.execute(
+            "UPDATE goals SET engineering_metadata_json = ?3, revision = revision + 1,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?1 AND revision = ?2 AND status = 'active'",
+            params![goal_id, expected_revision, json_string(metadata)?],
+        )?;
+        if changed != 1 {
+            return Err(conflict(
+                "The Goal changed before Engineering policy refresh",
+            ));
+        }
+        db.execute(
+            "INSERT INTO goal_checkpoints (id, goal_id, revision, current_phase, summary, step_updates_json,
+                next_action, blockers_json, evidence_json, active_task_ids_json, tracked_tasks_json,
+                resume_context_json, created_at)
+             SELECT ?1, g.id, g.revision, g.current_phase, 'Refreshed native Engineering policy; revalidate required gates',
+                '[]', g.next_action, g.blockers_json, '[]', g.active_task_ids_json, g.tracked_tasks_json,
+                (SELECT resume_context_json FROM goal_checkpoints WHERE goal_id = g.id ORDER BY revision DESC LIMIT 1),
+                strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM goals g WHERE g.id = ?2",
+            params![Uuid::new_v4().to_string(), goal_id],
+        )?;
+        let updated = require_goal(&db, workspace, actor, goal_id)?;
+        let response = start_result(&updated)?;
+        db.commit()?;
+        Ok(response)
+    }
+
     pub fn get_goal(&self, workspace: &str, actor: &str, request: GetGoal) -> Result<Value> {
         let connection = self.connection()?;
         let goal = match (request.goal_id, request.goal_key) {
@@ -1241,6 +1324,18 @@ impl Store {
         if !crate::jobs::active_for_goal(&transaction, &goal.goal_id)?.is_empty() {
             return Err(conflict(
                 "Observe or cancel the live Engineering checks before finishing this goal",
+            ));
+        }
+        if matches!(request.status, FinishStatus::Completed)
+            && (!goal.blockers.is_empty()
+                || goal
+                    .plan
+                    .steps
+                    .iter()
+                    .any(|step| step.status != StepStatus::Completed))
+        {
+            return Err(conflict(
+                "Complete the Goal plan and resolve its blockers before finishing",
             ));
         }
         if matches!(request.status, FinishStatus::Completed)

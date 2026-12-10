@@ -825,7 +825,10 @@ fn tool_success(mut value: Value, image_read: bool) -> CallToolResult {
 pub(crate) fn server_info() -> ServerConfig {
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::new("lnwjud", env!("CARGO_PKG_VERSION")))
-        .with_instructions("Native lnwjud MCP host scoped to a registered workspace.")
+        .with_instructions(concat!(
+            "Native lnwjud MCP host scoped to a registered workspace. Use the following continuation guidance only for authorized work.\n\n",
+            include_str!("../../../.agents/skills/lnwjud-scheduled-continuation/SKILL.md")
+        ))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]

@@ -1,5 +1,7 @@
 # Scheduled Continuation Capability Evidence
 
+> Historical 4.x/5.x evidence, not native v6.0.7 results. For current operation see [the native guide](../CHATGPT_LONG_SESSION.md).
+
 ## v4.53.0 hourly recurring watchdog implementation baseline — 2026-09-04
 
 The v4.53 implementation changes the durable continuation mainline from a chain of one-time native tasks to **one Native ChatGPT hourly recurring watchdog per active goal**. New rows use `occurrence=interval` with `interval_minutes=60`; the native task identity remains stable across ordinary firings, each firing is deduplicated through a durable run ledger, and the recurring cadence is independent of the 600-second worker lease.

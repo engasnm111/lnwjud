@@ -326,94 +326,11 @@ completely.
 
 ## The packaged stdio launcher
 
-`lnwjud.exe` is the graphical desktop entrypoint. **Direct local STDIO clients**
-such as Codex CLI should use the generated launcher below. Secure MCP Tunnel does
-not use this launcher; it forwards to the Desktop loopback HTTP MCP:
+The v6 desktop and direct STDIO client use the native Rust runtime and protected profile model. Secure MCP Tunnel forwards to the desktop HTTP MCP endpoint rather than invoking STDIO. Use the launcher and arguments supplied by the installed release for your platform.
 
-```text
-lnwjud-mcp-stdio.cmd --workspace D:\projects\my-app
-```
+### Bundled continuation guidance
 
-The build generates a Windows `lnwjud-mcp-stdio.cmd` launcher and a POSIX
-`lnwjud-mcp-stdio` shell launcher. Both invoke the packaged Electron executable
-with `--mcp-stdio`, preserve arguments, and use the same protected checkpoint
-storage as Desktop. No private Node executable or CJS stdio bundle is shipped.
-
-### Bundled autonomous continuation skill (Setup and Portable)
-
-Both `lnwjud-Setup-*.exe` and `lnwjud-Portable-*.exe` ship the same
-`lnwjud-scheduled-continuation` skill under the packaged resources directory.
-No repository checkout is required. `skills_list` returns this bundled skill
-together with every discovered machine-global and active-workspace skill; it
-does not replace the user's Cursor, Claude, Agents, Codex, Codex-plugin, GitHub
-workspace, or configured extra roots.
-
-When the client exposes skill names directly, a user on either distribution can
-start the full autonomous chain with a prompt such as:
-
-```text
-Use $lnwjud-scheduled-continuation in workspace D:\projects\my-app. Create or resume one durable goal with goalKey release-audit and keep it authoritative until the objective and acceptance checks are complete. Maintain exactly one Native ChatGPT recurring watchdog in cloud mode for that goal, reuse the same native task ID across ordinary wakes, checkpoint meaningful progress, and make every scheduled wake call claim_scheduled_continuation before workspace mutation. Never substitute browser/DOM automation, Windows Task Scheduler, cron, shell timers, or another scheduler. Call finish_goal(status: completed) only after every plan step and acceptance criterion is complete, blockers are empty, blocking tasks are terminal, and the exact native watchdog has been made non-runnable with truthful cleanup evidence; then verify get_goal is terminal before reporting completion.
-```
-
-For clients that do not expose `$skill-name` syntax, ask the agent to call
-`skills_list`, choose the source-qualified `lnwjud-scheduled-continuation`
-result, call `skills_read`, and follow that skill. The first run creates or
-resumes the durable goal and prepares exactly one hourly recurring Native
-ChatGPT cloud watchdog. The Durable Goal remains the authoritative work state;
-when plan or step progress changes, `update_goal_plan` updates that same durable
-plan so Watcher presents the current plan/progress rather than a stale shadow.
-Call `checkpoint_goal` immediately after meaningful step/task/blocker/commit/
-push/hosted-CI/package milestones, and refresh at least every 10 minutes during
-sustained work with no natural milestone. Meaningful checkpoints and handoffs
-must carry reconstruction-grade `resumeContext` (changed files, exact commands
-and results, decisions, failed attempts, pending validation, prerequisites,
-state facts, and artifacts); a short summary alone is not sufficient.
-Ordinary checkpoints persist progress while work continues. A request to stop
-future scheduling cancels the exact Native Scheduled Task. Use the terminal
-result for any blocking job before finishing its Durable Goal.
-
-For an authorized recurring schedule, call `claim_scheduled_continuation`
-with the exact continuation, Goal, and workspace IDs. On `recurring_acquired`,
-read the latest checkpoint and continue under the normal workspace permissions.
-On `workspace_busy_noop`, the runtime observed an active or unresolved writer or
-blocking job. On `already_claimed`, that interval was already delivered. Keep the
-same scheduled task and hourly cadence for both outcomes. If the reply is
-`terminal_cleanup_required`, record the host receipt after disabling or
-deleting the exact scheduled task.
-
-v5.0.0 adds a richer durable state model around that watchdog. `get_goal_plan`
-projects the authoritative plan, `update_goal_plan` updates that same plan and
-its Watcher-visible progress, `update_goal_acceptance` records explicit
-completion evidence, and `revise_goal_intent` increments `userIntentRevision`
-so older generated work cannot outrank newer accepted user steering. Bounded
-immutable Context Capsules can summarize objective, decisions, validation,
-completed/remaining work, changed files, artifacts, blockers, and next action
-for compact/resume or `session_handoff`; they are task state, never private
-chain-of-thought and never a browser transport. Delivery receipts preserve
-ambiguous dispatch states without blind retry, while bounded iteration cannot
-exceed its configured maximum.
-
-A Native Scheduled Task host failure such as unavailable, unsupported, or
-`Resource not found` is a **scheduler transport degradation**, not a durable
-work outcome. Keep the goal active when useful work remains, record host state
-truthfully, and never substitute Windows Task Scheduler, the lnwjud local
-scheduler, cron, shell timers, another provider, or browser/DOM automation.
-A concrete fixable CI, test, build, packaging, release-validation, or tool
-failure is the next unit of work: inspect the exact failure, diagnose and repair
-the root cause, and run the relevant validation in the same host turn while safe
-useful actions remain instead of ending with a status-only report.
-`finish_goal(status: completed)` remains guarded: all plan steps and acceptance
-criteria must be complete, durable blockers must be empty, no blocking task may
-remain tracked, and Engineering Harness goals must have every required gate and
-blocking review finding resolved from real evidence. Before terminal completion,
-make the exact native watchdog non-runnable using the strongest host operation
-actually exposed and record truthful cleanup evidence. Reconcile stale duplicate,
-superseded, or abandoned Goal cards when authoritative evidence shows the work is
-no longer live. After `finish_goal`, verify `get_goal` is terminal before
-reporting completion; completed work must not remain Active in Watcher.
-
-Durable Goals retain state across authenticated sessions. Workspace permissions,
-process ownership, and writer admission apply independently to their resources.
+Native v6.0.7 embeds the canonical [scheduled continuation skill](.agents/skills/lnwjud-scheduled-continuation/SKILL.md) in MCP initialization instructions. The older compatibility build's `skills_list` / `skills_read` packaging is not a guarantee of those tools on native v6. Follow the [native continuation guide](docs/CHATGPT_LONG_SESSION.md) for Goal lifecycle, host receipts, Engineering Harness, cancellation and completion. Use the actual advertised schema and exact connector.
 
 ### STDIO permission profiles and strict roots
 

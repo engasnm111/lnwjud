@@ -1,5 +1,7 @@
 # Mutation Safety Matrix
 
+> This is the machine-checked TypeScript compatibility inventory, not the native v6 tool list. Native v6.0.7 removes persistent Workspace Writer Lease admission and proof tools; operation/process, permission and workspace checks remain. See [native workflow](../CHATGPT_LONG_SESSION.md).
+
 This document is the release-time inventory for every MCP tool advertised by `ToolRegistry` when optional Codex tools are enabled. The executable policy remains authoritative; this matrix documents the reviewed safety family for each advertised name and is machine-checked by `packages/mcp-server/src/mutation-inventory.test.ts` so a newly advertised tool cannot silently escape this inventory.
 
 ## Safety contract
