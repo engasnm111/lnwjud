@@ -158,19 +158,6 @@ interface SelfHealFix {
   readonly requiresConfirmation: boolean;
 }
 
-interface SelfHealSupportedRecovery {
-  readonly id: 'reconcile-native-writer-reservations';
-  readonly kind: 'authenticated_native_reconciliation';
-  readonly applies_to: 'native_attempt_recorded_unverified';
-  readonly affected_reservations: number;
-  readonly tool: 'workspace_writer_lease_acquire';
-  readonly args: Record<string, unknown>;
-  readonly description: string;
-  readonly preconditions: readonly string[];
-  readonly automatic: false;
-  readonly requiresConfirmation: true;
-}
-
 interface SelfHealPlan {
   readonly tool: 'self_heal_plan';
   readonly status: 'ready';
@@ -179,7 +166,7 @@ interface SelfHealPlan {
   readonly planId: string;
   readonly mutationRequired: boolean;
   readonly safeReversibleFixes: readonly SelfHealFix[];
-  readonly supportedRecovery: readonly SelfHealSupportedRecovery[];
+  readonly supportedRecovery: readonly never[];
   readonly manualIssues: readonly Record<string, unknown>[];
   readonly observationState: 'complete' | 'partial';
   readonly automaticDestructiveRetry: false;
@@ -1466,7 +1453,7 @@ export class UpgradeRuntimeService {
     };
     const fixes: SelfHealFix[] = [];
     const manualIssues: Record<string, unknown>[] = [];
-    const supportedRecovery: SelfHealSupportedRecovery[] = [];
+    const supportedRecovery: never[] = [];
     let indexObserved = false;
     let tasksObserved = false;
     let reservationsObserved = false;
@@ -1538,14 +1525,11 @@ export class UpgradeRuntimeService {
             };
             reservationsObserved = true;
             if (nativeBound > 0) {
-              const recovery = nativeWriterReservationRecovery(workspaceId, nativeBound);
-              supportedRecovery.push(recovery);
               manualIssues.push({
                 provider: 'writer-reservations',
                 reason: 'Native-bound writer reservations remain held; diagnostics never prove them stale',
                 affectedReservations: nativeBound,
-                supportedRecoveryId: recovery.id,
-                action: 'Use workspace_writer_lease_acquire to check authenticated proof for each exact attempt. Follow the returned native_reason. For SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING, preserve the original evidence and follow the Windows writer recovery guide for independent-environment migration.',
+                action: 'Inspect the exact task and its containment diagnostics. Preserve original evidence if the native process state cannot be verified.',
               });
             }
             const unbound = byMarkerOrigin.v2_unbound + byMarkerOrigin.legacy_unbound + byMarkerOrigin.unreadable;
@@ -3131,30 +3115,6 @@ function boundManagedTaskStatusOutput(value: Record<string, unknown>): Record<st
   }
   if (outputTruncated) bounded.status_output_truncated = true;
   return bounded;
-}
-
-function nativeWriterReservationRecovery(workspaceId: string | undefined, affected: number): SelfHealSupportedRecovery {
-  return {
-    id: 'reconcile-native-writer-reservations',
-    kind: 'authenticated_native_reconciliation',
-    applies_to: 'native_attempt_recorded_unverified',
-    affected_reservations: affected,
-    tool: 'workspace_writer_lease_acquire',
-    args: {
-      ...(workspaceId === undefined ? {} : { workspaceId }),
-      ttlSeconds: 600,
-      recoverAbandoned: true,
-      userConfirmed: true,
-    },
-    description: 'Acquire the workspace writer lease so the containment service can reconcile the exact original attempt. SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING requires original evidence or independent-environment migration. A restart cannot recover missing evidence.',
-    preconditions: [
-      'A matching all-users installation with the LnwjudContainment service available',
-      'A registered workspace and the owning client for any previous workspace lease',
-      'An exact original native attempt and a verified newer Windows boot when the service reports SERVICE_RECOVERY_NEW_BOOT_REQUIRED',
-    ],
-    automatic: false,
-    requiresConfirmation: true,
-  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

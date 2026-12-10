@@ -1,8 +1,8 @@
 {
   "name": "@lnwjud/desktop",
-  "version": "6.0.6",
+  "version": "6.0.7",
   "private": true,
-  "description": "Cross-platform local AI-agent runtime and MCP gateway with 289 total tool definitions.",
+  "description": "Cross-platform local AI-agent runtime and MCP gateway with 285 total tool definitions.",
   "author": "Adisorn",
   "homepage": "https://github.com/engasnm111/lnwjud#readme",
   "repository": {

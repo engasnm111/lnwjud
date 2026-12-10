@@ -121,10 +121,8 @@ pub fn record_local_review(data: &Path, workspace: &Path, input: impl Read) -> R
         Some(&workspace),
     )?)?;
     let workspace = &files.workspace().id;
-    let _mutation = store.enter_unleased_mutation(workspace)?;
-    if crate::jobs::active_in_workspace(&*store.connection()?, workspace)?
-        || store.legacy_writer_is_active(workspace)?
-    {
+    let _mutation = store.enter_mutation(workspace)?;
+    if crate::jobs::active_in_workspace(&*store.connection()?, workspace)? {
         return Err(RuntimeError::Conflict(
             "Workspace work is still active; record the review after it settles".to_owned(),
         ));

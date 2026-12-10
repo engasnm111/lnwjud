@@ -4,6 +4,7 @@ import patch603Release from '../features/release-notes/v6.0.3.json' with { type:
 import patch604Release from '../features/release-notes/v6.0.4.json' with { type: 'json' };
 import patch605Release from '../features/release-notes/v6.0.5.json' with { type: 'json' };
 import patch606Release from '../features/release-notes/v6.0.6.json' with { type: 'json' };
+import patch607Release from '../features/release-notes/v6.0.7.json' with { type: 'json' };
 
 export type MessageKey = keyof typeof th;
 
@@ -958,6 +959,10 @@ export const th = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.th.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.th.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.th.description,
+  'whatsNew.607.writerRemoval.title': patch607Release.entries.writerRemoval.th.title,
+  'whatsNew.607.writerRemoval.description': patch607Release.entries.writerRemoval.th.description,
+  'whatsNew.607.setupLaunch.title': patch607Release.entries.setupLaunch.th.title,
+  'whatsNew.607.setupLaunch.description': patch607Release.entries.setupLaunch.th.description,
   'whatsNew.606.startup.title': patch606Release.entries.startup.th.title,
   'whatsNew.606.startup.description': patch606Release.entries.startup.th.description,
   'whatsNew.606.profiles.title': patch606Release.entries.profiles.th.title,
@@ -2269,6 +2274,10 @@ export const en = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.en.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.en.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.en.description,
+  'whatsNew.607.writerRemoval.title': patch607Release.entries.writerRemoval.en.title,
+  'whatsNew.607.writerRemoval.description': patch607Release.entries.writerRemoval.en.description,
+  'whatsNew.607.setupLaunch.title': patch607Release.entries.setupLaunch.en.title,
+  'whatsNew.607.setupLaunch.description': patch607Release.entries.setupLaunch.en.description,
   'whatsNew.606.startup.title': patch606Release.entries.startup.en.title,
   'whatsNew.606.startup.description': patch606Release.entries.startup.en.description,
   'whatsNew.606.profiles.title': patch606Release.entries.profiles.en.title,

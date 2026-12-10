@@ -726,8 +726,7 @@ interface MarkerRead {
 }
 
 function writerConflict(input: DurableTaskReservation, marker: MarkerRecord, state: ActiveTaskInspection | 'changed', nativeReason?: string): Result<never> {
-  const probe = isWorkspaceWriterProbe(input);
-  const operation = probe ? 'Workspace writer lease' : 'Repository import';
+  const operation = 'Repository import';
   const active = state === 'active';
   const nativeBound = marker.nativeBinding !== undefined;
   const legacy = marker.legacy === true || marker.version === 1 || marker.requestDigest === null;

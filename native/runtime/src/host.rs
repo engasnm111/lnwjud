@@ -236,10 +236,7 @@ fn dependency_check_row(
         )
     );
     let (detail, status) = if selection_changed {
-        (
-            "Applying the selected executable".to_owned(),
-            "checking",
-        )
+        ("Applying the selected executable".to_owned(), "checking")
     } else {
         match observed {
             Some(DependencyStatus::Available { binding }) => match binding {
@@ -256,10 +253,9 @@ fn dependency_check_row(
                     if present { "available" } else { "missing" },
                 ),
             },
-            Some(DependencyStatus::Checking) => (
-                "Verifying the managed release".to_owned(),
-                "checking",
-            ),
+            Some(DependencyStatus::Checking) => {
+                ("Verifying the managed release".to_owned(), "checking")
+            }
             Some(DependencyStatus::RetryPending { cached, code }) => match cached {
                 Some(DependencyBinding::Auto { staged }) => (
                     format!(
@@ -495,7 +491,10 @@ impl ProfileHost {
                     Provider::TunnelClient => "OpenAI Secure MCP Tunnel",
                     Provider::Cloudflare => "Cloudflare Tunnel",
                 };
-                let observed = self.dependencies.get(&provider).map(DependencyWorker::status);
+                let observed = self
+                    .dependencies
+                    .get(&provider)
+                    .map(DependencyWorker::status);
                 view.rows
                     .push(dependency_check_row(name, setting, observed));
             }
@@ -705,9 +704,10 @@ impl ProfileHost {
                 .or_else(crate::profiles::default_legacy_tunnel_dir);
             let process = process.guarded(provider, previous_directory)?;
             let reconnect_store = self.state.clone();
-            let tunnel = TunnelService::start(&self.data, provider, download, process, move || {
-                tunnel_retry_limit(&reconnect_store)
-            })?;
+            let tunnel =
+                TunnelService::start(&self.data, provider, download, process, move || {
+                    tunnel_retry_limit(&reconnect_store)
+                })?;
             let status = tunnel.status();
             let selection = serde_json::to_string(&TunnelSelection {
                 provider,
@@ -990,7 +990,11 @@ impl ProfileHost {
             && let Some(selection) = selection
             && selection.workspace_id == workspace
             && let Err(error) = self
-                .start_tunnel(selection.provider, &selection.workspace_id, selection.config)
+                .start_tunnel(
+                    selection.provider,
+                    &selection.workspace_id,
+                    selection.config,
+                )
                 .await
         {
             // The renderer already renders this as the tunnel startup error.
@@ -1913,11 +1917,6 @@ impl ProfileHost {
             ));
         }
         let mutation_guard = self.state.mutation_gate.block_for_update()?;
-        if crate::writer_lease::blocks_profile_update(&*self.state.connection()?)? {
-            return Err(RuntimeError::Conflict(
-                "A durable workspace writer prevents safe updating".to_owned(),
-            ));
-        }
         let registrations = crate::store::workspace_registrations(&*self.state.connection()?)?;
         for registration in registrations {
             let workspace = registration.workspace;
@@ -1927,7 +1926,6 @@ impl ProfileHost {
                     .mcp_processes
                     .has_active_in_workspace(&workspace.id)?
                 || crate::jobs::active_in_workspace(&*self.state.connection()?, &workspace.id)?
-                || self.state.legacy_writer_is_active(&workspace.id)?
             {
                 return Err(RuntimeError::Conflict(
                     "An active workspace process prevents safe updating".to_owned(),
@@ -2185,7 +2183,7 @@ impl ProfileHost {
                 let result = host
                     .registered_files(&workspace_id)
                     .and_then(|files| {
-                        let _mutation = host.state.enter_unleased_mutation(&workspace_id)?;
+                        let _mutation = host.state.enter_mutation(&workspace_id)?;
                         if host
                             .state
                             .mcp_processes
@@ -3497,9 +3495,7 @@ mod tests {
         // A stop that could not drain the local listener must not have already
         // torn down Remote MCP or cleared its desired state.
         assert_eq!(
-            host.state
-                .setting(crate::remote_mcp::DESIRED)?
-                .as_deref(),
+            host.state.setting(crate::remote_mcp::DESIRED)?.as_deref(),
             Some("true")
         );
         let status = host
@@ -3557,9 +3553,7 @@ mod tests {
             Some("running")
         );
         assert_eq!(
-            host.state
-                .setting(crate::remote_mcp::DESIRED)?
-                .as_deref(),
+            host.state.setting(crate::remote_mcp::DESIRED)?.as_deref(),
             Some("true")
         );
         assert!(
@@ -3647,44 +3641,6 @@ mod tests {
         assert!(other.mutation_gate.try_enter("workspace-b")?.is_none());
         drop(host);
         assert!(other.mutation_gate.try_enter("workspace-b")?.is_some());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn app_update_retains_durable_writer_until_verified_settlement() -> Result<()> {
-        let data = tempfile::tempdir()?;
-        let project = tempfile::tempdir()?;
-        let mut host = ProfileHost::open(data.path())?;
-        let other = Store::open(data.path())?;
-        let workspace = other.register_workspace(project.path())?.id;
-        let acquired =
-            crate::writer_lease::acquire(&other, &workspace, "client", "session", 60, false)?;
-        let proof: crate::writer_lease::Proof = serde_json::from_value(acquired).unwrap();
-        assert!(matches!(
-            host.prepare_app_update().await,
-            Err(RuntimeError::Conflict(_))
-        ));
-        let call = uuid::Uuid::new_v4();
-        let generation = crate::writer_lease::begin(
-            &other,
-            &workspace,
-            "client",
-            "session",
-            call,
-            Some(&proof),
-        )?;
-        other
-            .connection()?
-            .execute("UPDATE native_writer_leases SET expires_ms=0", [])?;
-        // A restarted process may have lost its lock, but the durable call remains.
-        drop(other);
-        assert!(matches!(
-            host.prepare_app_update().await,
-            Err(RuntimeError::Conflict(_))
-        ));
-        let reopened = Store::open(data.path())?;
-        crate::writer_lease::settle(&reopened, &workspace, "client", "session", call, generation)?;
-        host.prepare_app_update().await?;
         Ok(())
     }
 
@@ -3988,9 +3944,7 @@ mod tests {
             "stopped"
         );
         assert_eq!(
-            host.state
-                .setting(crate::remote_mcp::DESIRED)?
-                .as_deref(),
+            host.state.setting(crate::remote_mcp::DESIRED)?.as_deref(),
             Some("false")
         );
         TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, gateway_port)).await?;
@@ -4018,11 +3972,7 @@ mod tests {
         let running = host.mcp.as_mut().ok_or(RuntimeError::Unavailable)?;
         running.task.abort();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while host
-            .mcp
-            .as_ref()
-            .is_some_and(|mcp| !mcp.task.is_finished())
-        {
+        while host.mcp.as_ref().is_some_and(|mcp| !mcp.task.is_finished()) {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the aborted listener never finished"
@@ -4160,9 +4110,12 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         let launcher = root.join("lnwjud-mcp-stdio.cmd");
         std::fs::write(&launcher, b"@echo off\r\n")?;
-        let command =
-            launcher_command(&launcher, &StdioProfile::PortableRoot(root.clone()), Path::new("/w"))
-                .unwrap();
+        let command = launcher_command(
+            &launcher,
+            &StdioProfile::PortableRoot(root.clone()),
+            Path::new("/w"),
+        )
+        .unwrap();
         assert!(!command.contains("--portable-root"), "{command}");
         assert!(command.contains("--workspace"), "{command}");
 
@@ -4292,8 +4245,7 @@ fn a_factory_reset_drops_the_legacy_migration_receipt_it_would_reimport() -> Res
     let host = ProfileHost::open(&active.data_path)?;
     drop(host);
 
-    let cleared =
-        crate::desktop_profile::read_active(&root)?.ok_or(RuntimeError::Unavailable)?;
+    let cleared = crate::desktop_profile::read_active(&root)?.ok_or(RuntimeError::Unavailable)?;
     assert_eq!(cleared.data_path, active.data_path);
     assert!(cleared.source.is_none(), "{cleared:?}");
     assert!(cleared.upgrade_receipt.is_none(), "{cleared:?}");

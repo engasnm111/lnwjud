@@ -165,7 +165,7 @@ async fn execute(
             }
             return observe_existing(store, job, false).await;
         }
-        let mutation = store.enter_unleased_mutation(workspace)?;
+        let mutation = store.enter_mutation(workspace)?;
         let prepared = engineering::prepare_scoped(
             store,
             files,
@@ -214,10 +214,8 @@ async fn execute(
         Action::Inspect => observe_existing(store, job, false).await,
         Action::Cancel => observe_existing(store, job, true).await,
         Action::Record => {
-            let _mutation = store.enter_unleased_mutation(workspace)?;
-            if crate::jobs::active_in_workspace(&*store.connection()?, workspace)?
-                || store.legacy_writer_is_active(workspace)?
-            {
+            let _mutation = store.enter_mutation(workspace)?;
+            if crate::jobs::active_in_workspace(&*store.connection()?, workspace)? {
                 return Err(conflict(
                     "Workspace work is still active; record the gate after it settles",
                 ));
@@ -337,11 +335,6 @@ fn reserve(
     if store.desktop_processes.blocks_workspace_mutation(workspace) {
         return Err(conflict(
             "A Desktop managed process is still active in this workspace",
-        ));
-    }
-    if store.legacy_writer_is_active(workspace)? {
-        return Err(conflict(
-            "A writer from the previous profile still owns this workspace",
         ));
     }
     if crate::jobs::active_in_workspace(&transaction, workspace)? {

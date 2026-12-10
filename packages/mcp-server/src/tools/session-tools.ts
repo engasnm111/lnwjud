@@ -91,7 +91,7 @@ export function sessionTools(context: McpToolContext, verifier: IncrementalVerif
   return [
     defineTool({
       name: 'session_handoff',
-      description: 'Create recovery state for the selected durable goal or the most recent goal in this workspace, with bounded task and Git state. Pass goalId and verifyTransfer to require an exact source receipt, a released workspace writer lease, no live schedule or unknown blocking jobs, and clear native writer admission. The transfer receipt is read-only. Acquire workspace writer permission where required and revalidate evidence before acting.',
+      description: 'Create recovery state for the selected durable goal or the most recent goal in this workspace, with bounded task and Git state. Pass goalId and verifyTransfer to require an exact source receipt, no live schedule or unknown blocking jobs, and clear native process admission. The transfer receipt is read-only. Revalidate evidence before acting.',
       permission: 'READ',
       annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: sessionHandoffSchema,
@@ -175,21 +175,17 @@ export async function createSessionHandoff(
 
   let transfer: Record<string, unknown> | undefined;
   if (input.verifyTransfer === true && goalState !== null) {
-    if (goals?.inspectEngineeringHandoff === undefined || context.services.workspaceWriterLease === undefined || gitState !== 'ready') {
-      return err(appError('CONFLICT', 'The host cannot verify the checkout, goal and writer state for transfer.'));
+    if (goals?.inspectEngineeringHandoff === undefined || gitState !== 'ready') {
+      return err(appError('CONFLICT', 'The host cannot verify the checkout and goal state for transfer.'));
     }
     const verified = await goals.inspectEngineeringHandoff(context.actor, input.workspaceId, goalState.goalId, goalState.revision);
     if (!verified.ok) return verified;
-    transfer = { kind: 'host_observed', ...verified.value, goalRevision: goalState.revision, nextExecutorMustAcquireWriterLease: true };
+    transfer = { kind: 'host_observed', ...verified.value, goalRevision: goalState.revision };
   }
   const backgroundTasks = await readBackgroundTasks(context, input.workspaceId, signal);
   if (signal.aborted) return cancelledHandoff();
-  if (transfer !== undefined) {
-    const writer = await context.services.workspaceWriterLease!.inspect(input.workspaceId);
-    if (!writer.ok) return writer;
-    if (writer.value.state !== 'unleased' || writer.value.activeCalls !== 0 || backgroundTasks.exclusiveWriterBlocked !== false) {
-      return err(appError('CONFLICT', 'Release the workspace writer lease and inspect recovery_status for active or unresolved reservations before transfer.', true));
-    }
+  if (transfer !== undefined && backgroundTasks.exclusiveWriterBlocked !== false) {
+    return err(appError('CONFLICT', 'Inspect recovery_status for active or unresolved process reservations before transfer.', true));
   }
   const changedFiles = status.ok ? [...new Set(status.value.entries.map((entry) => entry.path))].sort() : [];
   const diffSummary = compactDiff(unstaged.ok ? unstaged.value.patch : '', staged.ok ? staged.value.patch : '', maxDiffBytes);

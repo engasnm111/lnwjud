@@ -2,7 +2,7 @@
 
 Operational release sequencing is defined by [`docs/development/RELEASE_PROCESS.md`](../docs/development/RELEASE_PROCESS.md). This checklist records current-version acceptance evidence and does not override that sequence.
 
-**Current version:** `v6.0.6`
+**Current version:** `v6.0.7`
 
 ## Native release acceptance
 
@@ -21,7 +21,7 @@ The public release is v5.9.7. The local v6 Windows installer fixtures verify the
 
 The rest of this checklist records the published 5.x package contracts and historical release tests.
 
-The Electron reference MCP registry has **289 total definitions / 277 advertised by default / all 289 with Codex delegation plus Agent Swarm enabled**.
+The Electron reference MCP registry has **285 total definitions / 273 advertised by default / all 285 with Codex delegation plus Agent Swarm enabled**.
 
 ## v5.9.0 manual-only release; automatic updater acceptance deferred
 
@@ -85,7 +85,7 @@ Issue #26 / secret migration boundary: the JavaScript runtime must not ship Powe
 - Distribution-aware updater verification proves Installer uses `latest.yml`/Setup while Portable uses `portable.yml`/Portable, with no channel crossover. Portable replacement must wait for exit, replace the exact outer EXE path, keep rollback backup, restart after success, and restore/restart the old EXE on replacement failure.
 - Multi-workspace and multi-session Desktop MCP acceptance passes with one listener, parallel A/B flows, scoped ownership, logs, and destructive boundaries.
 - Project lifecycle tests verify archive/restore/remove semantics: archived projects leave the active MCP trust boundary, removal preserves project files/history, duplicate paths restore the existing registration, and machine-root workspaces remain protected.
-- Tool catalog synchronization passes with 289 total definitions, 277 advertised by default, and all 289 advertised when the 12 Codex-backed delegation front doors are enabled: the six `codex_*` tools, `agent_swarm_run`, `delegate`, `delegate_status`, `delegate_cancel`, `delegate_result`, and `parallel_delegate`. Hard Settings/runtime eligibility must outrank per-tool overrides: a stale `enabled` preference cannot expose Codex-family tools while Codex Delegation is OFF, and a system-ineligible/setup-required tool must not present a misleading usable enable action. The Tools UI switch reflects `effectiveExposed`, uses a disabled `Setup first / ตั้งค่าก่อน` state when prerequisites are unsatisfied, while ready tools still support persisted disable/re-enable. Tools/Doctor share one cached requirement snapshot, all six readiness states are covered, permission deny projects `blocked`, and selected recheck updates both surfaces. External MCP tools whose server connection and `tools/list` discovery succeed project `ready` transport/catalog status, while child-server permission, profile, cancellation, and dry-run metadata remain explicitly undeclared/unverified instead of inheriting first-party claims.
+- Tool catalog synchronization passes with 285 total definitions, 273 advertised by default, and all 285 advertised when the 12 Codex-backed delegation front doors are enabled: the six `codex_*` tools, `agent_swarm_run`, `delegate`, `delegate_status`, `delegate_cancel`, `delegate_result`, and `parallel_delegate`. Hard Settings/runtime eligibility must outrank per-tool overrides: a stale `enabled` preference cannot expose Codex-family tools while Codex Delegation is OFF, and a system-ineligible/setup-required tool must not present a misleading usable enable action. The Tools UI switch reflects `effectiveExposed`, uses a disabled `Setup first / ตั้งค่าก่อน` state when prerequisites are unsatisfied, while ready tools still support persisted disable/re-enable. Tools/Doctor share one cached requirement snapshot, all six readiness states are covered, permission deny projects `blocked`, and selected recheck updates both surfaces. External MCP tools whose server connection and `tools/list` discovery succeed project `ready` transport/catalog status, while child-server permission, profile, cancellation, and dry-run metadata remain explicitly undeclared/unverified instead of inheriting first-party claims.
 - Readiness probes remain side-effect-free: no tool invocation, project-file creation, project command, input control, or Office-document open is used to prove availability. Remediation URLs/commands/settings targets are main-process allowlisted rather than renderer-controlled.
 - Remediation acceptance proves Managed Browser can be started directly from Tools/Doctor and PDF Provider setup downloads the pinned Poppler archive, verifies SHA-256 before extraction, installs it under app data, and configures `pdftotext.exe` automatically; manual provider configuration remains supported.
 - Issue-first Doctor acceptance covers required `fail` and `unknown` startup blocking, optional failure non-blocking behavior, affected-tool listing, remediation actions, passed-check collapsing, and selected recheck recovery.

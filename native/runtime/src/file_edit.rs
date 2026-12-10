@@ -16,7 +16,6 @@ use crate::{
     Result, RuntimeError,
     file_checkpoints::{self, RestoreCheckpoint},
     files::WorkspaceFiles,
-    migration::verify_migrated_writes_settled,
     store::Store,
 };
 
@@ -288,15 +287,9 @@ pub(crate) fn write(
     let id = &files.workspace().id;
     let mut database = store.connection()?;
     let tx = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    verify_migrated_writes_settled(&tx, id)?;
     if store.desktop_processes.blocks_workspace_mutation(id) {
         return Err(RuntimeError::Conflict(
             "A Desktop managed process is still active in this workspace".to_owned(),
-        ));
-    }
-    if store.legacy_writer_is_active(id)? {
-        return Err(RuntimeError::Conflict(
-            "A writer from the previous profile still owns this workspace".to_owned(),
         ));
     }
     if crate::jobs::active_in_workspace(&tx, id)? {
@@ -469,12 +462,6 @@ pub(crate) fn authorize_action(
         .map_err(|_| RuntimeError::Input("Invalid approval ID".to_owned()))?;
     let mut connection = store.connection()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    verify_migrated_writes_settled(&transaction, workspace)?;
-    if store.legacy_writer_is_active(workspace)? {
-        return Err(RuntimeError::Conflict(
-            "A writer from the previous profile still owns this workspace".to_owned(),
-        ));
-    }
     if crate::jobs::active_in_workspace(&transaction, workspace)? {
         return Err(RuntimeError::Conflict(
             "A contained Engineering process is active in this workspace".to_owned(),
@@ -717,13 +704,13 @@ mod tests {
             )
         };
         assert!(call("new.md")?.created);
-        // Real unresolved migrated mutations remain fenced, not a timer.
+        // Historical worker metadata must not block a new edit.
         store.connection()?.execute(
             "INSERT INTO goal_fenced_mutation_calls VALUES (?1,NULL)",
             [id],
         )?;
-        assert!(matches!(call("blocked.md"), Err(RuntimeError::Conflict(_))));
-        assert!(!project.path().join("blocked.md").exists());
+        assert!(call("after-migration.md")?.created);
+        assert!(project.path().join("after-migration.md").exists());
         Ok(())
     }
 

@@ -99,7 +99,7 @@ struct Managed {
     logs: Arc<Mutex<LogRing>>,
     started: Instant,
     state: &'static str,
-    mutation: Option<crate::writer_lease::MutationPermit>,
+    mutation: Option<crate::mutation_gate::MutationPermit>,
 }
 
 #[derive(Default)]
@@ -174,9 +174,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             let input: ProcessStart = decode(arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
             host.verify_idle_workspace()?;
-            let mutation = host
-                .store
-                .enter_unleased_mutation(&host.files.workspace().id)?;
+            let mutation = host.store.enter_mutation(&host.files.workspace().id)?;
             host.verify_idle_workspace()?;
             host.verify_development_mutation()?;
             host.processes.start(
@@ -252,7 +250,7 @@ impl Processes {
 
     fn start(
         &self,
-        mutation: crate::writer_lease::MutationPermit,
+        mutation: crate::mutation_gate::MutationPermit,
         workspace_id: &str,
         session_id: &str,
         root: &Path,

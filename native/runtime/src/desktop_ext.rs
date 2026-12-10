@@ -1011,13 +1011,12 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
         || store
             .desktop_processes
             .blocks_workspace_mutation(&args.workspace_id)
-        || store.legacy_writer_is_active(&args.workspace_id)?
     {
         return Err(RuntimeError::Conflict(
             "Another writer still owns this workspace".to_owned(),
         ));
     }
-    let _mutation = store.enter_unleased_mutation(&args.workspace_id)?;
+    let _mutation = store.enter_mutation(&args.workspace_id)?;
     let workspace = store
         .list_workspaces()?
         .into_iter()
@@ -1027,7 +1026,6 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
     let mut connection = store.connection()?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    crate::migration::verify_migrated_writes_settled(&transaction, &args.workspace_id)?;
     if crate::jobs::active_in_workspace(&transaction, &args.workspace_id)? {
         return Err(RuntimeError::Conflict(
             "A contained Engineering process is still active in this workspace".to_owned(),
@@ -1574,14 +1572,13 @@ pub(crate) fn restore_task_checkpoint(store: &Store, args: RestoreTaskArgs) -> R
     let _handoff = store.mcp_handoff.try_write().map_err(|_| {
         RuntimeError::Conflict("Wait for active MCP calls before restoring a checkpoint".to_owned())
     })?;
-    let _mutation = store.enter_unleased_mutation(&args.workspace_id)?;
+    let _mutation = store.enter_mutation(&args.workspace_id)?;
     if store
         .mcp_processes
         .has_active_in_workspace(&args.workspace_id)?
         || store
             .desktop_processes
             .blocks_workspace_mutation(&args.workspace_id)
-        || store.legacy_writer_is_active(&args.workspace_id)?
     {
         return Err(RuntimeError::Conflict(
             "Another writer still owns this workspace".to_owned(),
@@ -1593,7 +1590,6 @@ pub(crate) fn restore_task_checkpoint(store: &Store, args: RestoreTaskArgs) -> R
         .find(|workspace| workspace.id == args.workspace_id)
         .ok_or_else(|| RuntimeError::NotFound("Workspace was not found".to_owned()))?;
     let connection = store.connection()?;
-    crate::migration::verify_migrated_writes_settled(&connection, &args.workspace_id)?;
     if crate::jobs::active_in_workspace(&connection, &args.workspace_id)? {
         return Err(RuntimeError::Conflict(
             "A contained Engineering process is still active in this workspace".to_owned(),

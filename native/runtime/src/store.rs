@@ -1,13 +1,13 @@
 //! Profile state for the native host. Only an initialized native profile is writable.
 
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -43,7 +43,7 @@ pub struct Store {
     pub(crate) update_shutdown: tokio::sync::watch::Sender<bool>,
     pub(crate) mcp_processes: Arc<crate::mcp::ManagedMcpProcesses>,
     pub(crate) desktop_processes: Arc<crate::processes::ManagedProcesses>,
-    pub(crate) mutation_gate: crate::writer_lease::MutationGate,
+    pub(crate) mutation_gate: crate::mutation_gate::MutationGate,
 }
 
 impl Store {
@@ -57,7 +57,7 @@ impl Store {
         crate::goals::configure_connection(&connection)?;
         initialize(&mut connection)?;
         Ok(Self {
-            mutation_gate: crate::writer_lease::MutationGate::new(&data_dir),
+            mutation_gate: crate::mutation_gate::MutationGate::new(&data_dir),
             profile_dir: data_dir,
             connection: Mutex::new(connection),
             activity: ActivityTracker::default(),
@@ -68,57 +68,16 @@ impl Store {
         })
     }
 
-    /// Admission for mutation paths that do not yet accept writer proof.
-    /// Keep the lock until the caller has verified completion or transferred
-    /// responsibility to a durable protected job. Never clear a lease here.
-    pub(crate) fn enter_unleased_mutation(
+    /// Hold a live operation lock until the mutation or managed process finishes.
+    pub(crate) fn enter_mutation(
         &self,
         workspace: &str,
-    ) -> Result<crate::writer_lease::MutationPermit> {
-        let permit = self.mutation_gate.enter(workspace)?;
-        if crate::writer_lease::blocks_unleased_mutation(&*self.connection()?, workspace)? {
-            return Err(RuntimeError::Conflict(
-                "A native workspace writer lease or unresolved invocation owns this workspace"
-                    .to_owned(),
-            ));
-        }
-        Ok(permit)
+    ) -> Result<crate::mutation_gate::MutationPermit> {
+        self.mutation_gate.enter(workspace)
     }
 
     pub(crate) fn profile_dir(&self) -> &Path {
         &self.profile_dir
-    }
-
-    pub(crate) fn legacy_writer_is_active(&self, workspace: &str) -> Result<bool> {
-        let Some(source) = crate::profiles::prepared_source(&self.profile_dir)? else {
-            return Ok(false);
-        };
-        if !dunce::canonicalize(&source).is_ok_and(|path| path == source && path.is_dir()) {
-            return Err(RuntimeError::Conflict(
-                "The migrated writer profile identity cannot be verified".to_owned(),
-            ));
-        }
-        let path = source.join("workspace-writer-leases.sqlite");
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        if !crate::profiles::is_regular(&metadata) || metadata.len() > 64 * 1024 * 1024 {
-            return Err(RuntimeError::Conflict(
-                "The migrated workspace writer database cannot be verified".to_owned(),
-            ));
-        }
-        let database = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        database.busy_timeout(Duration::from_millis(500))?;
-        database.pragma_update(None, "trusted_schema", "OFF")?;
-        Ok(database.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_writer_calls WHERE workspace_id = ?1)
-                OR EXISTS(SELECT 1 FROM workspace_writer_leases WHERE workspace_id = ?1
-                    AND lease_id IS NOT NULL AND expires_at > CAST(unixepoch('subsec') * 1000 AS INTEGER))",
-            [workspace],
-            |row| row.get(0),
-        )?)
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
@@ -347,7 +306,7 @@ fn initialize(connection: &mut Connection) -> Result<()> {
     }
     crate::file_edit::prepare_schema(&transaction)?;
     crate::jobs::prepare_schema(&transaction)?;
-    crate::writer_lease::prepare_schema(&transaction)?;
+    crate::migration::retire_writer_state(&transaction)?;
     crate::audit::prepare_schema(&transaction)?;
     transaction.commit()?;
     Ok(())

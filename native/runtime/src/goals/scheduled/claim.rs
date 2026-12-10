@@ -174,8 +174,6 @@ fn claim_recurring(
     };
     if mutation_busy
         || !providers_ready
-        || crate::migration::migrated_writes_pending(db, &goal.workspace_id)?
-        || crate::writer_lease::blocks_unleased_mutation(db, &goal.workspace_id)?
         || jobs::active_in_workspace(db, &goal.workspace_id)?
         || store
             .desktop_processes
@@ -183,7 +181,6 @@ fn claim_recurring(
         || store
             .mcp_processes
             .has_active_in_workspace(&goal.workspace_id)?
-        || store.legacy_writer_is_active(&goal.workspace_id)?
     {
         return busy(db, &goal, &continuation, &tick, now, tick_wait);
     }

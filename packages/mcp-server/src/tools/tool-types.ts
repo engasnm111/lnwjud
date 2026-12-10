@@ -1,6 +1,6 @@
 import { err, ok, type InvocationAuthorization, type Result } from '@lnwjud/domain';
 import type { CheckedInvocationEnvelope, McpRegistryRuntimePort } from '../registry-runtime-port.js';
-import type { CapabilityService, EventLogBackendOptions, ShellCapabilityBackend, WorkspaceWriterLeasePort } from '@lnwjud/capabilities';
+import type { CapabilityService, EventLogBackendOptions, ShellCapabilityBackend } from '@lnwjud/capabilities';
 import type { ExtensionsService } from '@lnwjud/extensions';
 import type {
   AgentSwarmService,
@@ -101,7 +101,6 @@ export interface McpApplicationServices {
   readonly debugSessions?: Pick<DapSessionService, 'attach' | 'request' | 'status' | 'disconnect'>;
   readonly extensions?: ExtensionsService;
   readonly workspaceInfo?: WorkspaceInfoPort;
-  readonly workspaceWriterLease?: WorkspaceWriterLeasePort;
   readonly workspaceQuery?: Pick<WorkspaceQueryService, 'tree'>;
   readonly projectSnapshot?: ProjectSnapshotPort;
   readonly project?: Pick<ProjectService, 'detect'>;

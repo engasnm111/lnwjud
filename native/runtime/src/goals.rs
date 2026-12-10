@@ -557,11 +557,8 @@ impl Store {
             return Err(conflict("Adoption requires an active Goal"));
         }
         require_no_tracked_blocking_jobs(&goal)?;
-        crate::migration::verify_migrated_writes_settled(&db, workspace)?;
-        if crate::writer_lease::blocks_unleased_mutation(&db, workspace)?
-            || crate::jobs::active_in_workspace(&db, workspace)?
+        if crate::jobs::active_in_workspace(&db, workspace)?
             || self.desktop_processes.blocks_workspace_mutation(workspace)
-            || self.legacy_writer_is_active(workspace)?
         {
             return Err(conflict(
                 "Confirm that the previous Engineering writer has finished before adoption",

@@ -714,22 +714,10 @@ async function verifyTools(request) {
       assert.equal(result.isError, false, JSON.stringify(result));
       return result.structuredContent;
     });
-  const releaseContract = listing.tools.find((tool) => tool.name === 'workspace_writer_lease_release');
-  assert.deepEqual(releaseContract?.outputSchema?.required, ['workspaceId', 'released', 'generation']);
-  assert.equal(releaseContract.outputSchema.properties.released.const, true);
-  const scope = { workspaceId: workspace.id };
-  const { leaseId, leaseToken, generation } = await observe('workspace_writer_lease_acquire', scope);
-  const statusBeforeRelease = await observe('workspace_writer_lease_status', scope);
-  assert.equal(statusBeforeRelease.state, 'active');
-  assert.equal(statusBeforeRelease.generation, generation);
-  assert.ok(!JSON.stringify(statusBeforeRelease).includes(leaseToken));
-  const owned = { ...scope, writerLease: { leaseId, leaseToken, generation } };
-  const renewed = await observe('workspace_writer_lease_renew', owned);
-  assert.ok(Number.isFinite(Date.parse(renewed.expiresAt)));
-  const released = await observe('workspace_writer_lease_release', owned);
-  assert.deepEqual(released, { ...scope, released: true, generation });
-  assert.equal((await observe('workspace_writer_lease_status', scope)).state, 'unleased');
-  observeTools('workspace_writer_lease_acquire', 'workspace_writer_lease_status', 'workspace_writer_lease_renew', 'workspace_writer_lease_release');
+  assert.ok(!listing.tools.some(tool => tool.name.startsWith('workspace_writer_lease_')));
+  for (const name of ['write_file', 'edit_file', 'restore_checkpoint']) {
+    assert.equal(Object.hasOwn(listing.tools.find(tool => tool.name === name).inputSchema.properties, 'writerLease'), false);
+  }
   const available = await observe('tool_search', { query: 'read_file', topK: 3, reranker: 'local' });
   assert.equal(available.rankedCandidates[0].name, 'read_file');
   assert.equal(available.rankedCandidates[0].permissionMetadata.authorization, 'not_granted_by_ranking');

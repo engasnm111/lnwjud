@@ -39,13 +39,7 @@ describe('owned recovery plans', () => {
     }, actor);
     const result = await runtime.execute('recovery_status', { workspaceId: 'ws-1' });
     expect(result).toMatchObject({ ok: true, value: {
-      recommendedActions: [expect.objectContaining({
-        id: 'reconcile-native-writer-reservations',
-        affected_reservations: 1,
-        tool: 'workspace_writer_lease_acquire',
-        requiresConfirmation: true,
-        args: expect.objectContaining({ workspaceId: 'ws-1', recoverAbandoned: true, userConfirmed: true }),
-      })],
+      recommendedActions: [],
       observations: {
         durableTasks: { status: 'observed', total: 0, running: 0 },
         writerReservations: {
@@ -62,7 +56,7 @@ describe('owned recovery plans', () => {
     expect(JSON.stringify(result)).not.toContain('private-two');
   });
 
-  it('surfaces the supported native reconciliation route without auto-reclaiming reservations', async () => {
+  it('reports unresolved native process reservations without advertising a removed recovery tool', async () => {
     const runtime = new UpgradeRuntimeService({
       capabilities: { async execute(): Promise<ReturnType<typeof ok>> {
         return ok({
@@ -87,9 +81,7 @@ describe('owned recovery plans', () => {
     const result = await runtime.execute('self_heal_plan', { workspaceId: 'ws-1' });
     expect(result).toMatchObject({ ok: true, value: {
       safeReversibleFixes: [],
-      supportedRecovery: [{ id: 'reconcile-native-writer-reservations', affected_reservations: 2, automatic: false, requiresConfirmation: true,
-        description: expect.stringContaining('SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING'),
-        preconditions: expect.arrayContaining([expect.stringContaining('SERVICE_RECOVERY_NEW_BOOT_REQUIRED')]) }],
+      supportedRecovery: [],
       manualIssues: [expect.objectContaining({ provider: 'writer-reservations', affectedReservations: 2 })],
       observationState: 'partial',
     } });

@@ -39,7 +39,6 @@ import {
   createHostWindowsNativeAuthority,
   createHostPosixProcessRuntime,
   SharedManagedWriterAdmission,
-  SqliteWorkspaceWriterLease,
   SecureRepositoryImportRuntime,
   type LocalCapabilityService,
   type PlatformWindowsCapabilityOptions,
@@ -166,7 +165,6 @@ export function createStdioMcpRuntime(
   const stopTerminalReconciliation = writerAdmission.startTerminalReconciliation(() => {
     console.warn('Native writer terminal reconciliation failed; retained reservations will be retried');
   });
-  const workspaceWriterLease = new SqliteWorkspaceWriterLease(path.join(dataPath, 'workspace-writer-leases.sqlite'), Date.now, writerAdmission);
   const processService = new ProcessService(workspaceRepository, {
     writerAdmission,
     ...(nativeAuthority === undefined ? {} : { nativeAuthority }),
@@ -270,7 +268,6 @@ export function createStdioMcpRuntime(
   const scheduledContinuationService = new ScheduledContinuationService(goalRepository, {
     workerLiveness: goalTaskLiveness,
     automationResumes: automationRepository,
-    workspaceWriterFence: workspaceWriterLease,
   });
   const sharedActivityLease = createSharedActivityLease(process.env.TUNNEL_CLIENT_PROFILE_DIR);
   const activityReady = sharedActivityLease.then(async (lease) => lease?.initialize());
@@ -330,7 +327,6 @@ export function createStdioMcpRuntime(
     debugSessions,
     extensions,
     workspaceInfo: new WorkspaceInfoService(workspaceRepository, workspaceService, effectiveUnrestricted),
-    workspaceWriterLease,
     workspaceQuery,
     projectSnapshot: new ProjectSnapshotService(workspaceRepository, {
       projectService,

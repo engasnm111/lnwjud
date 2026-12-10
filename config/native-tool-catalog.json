@@ -378,26 +378,6 @@
       "scope": "default"
     },
     {
-      "name": "workspace_writer_lease_acquire",
-      "permission": "WRITE",
-      "scope": "default"
-    },
-    {
-      "name": "workspace_writer_lease_release",
-      "permission": "WRITE",
-      "scope": "default"
-    },
-    {
-      "name": "workspace_writer_lease_renew",
-      "permission": "WRITE",
-      "scope": "default"
-    },
-    {
-      "name": "workspace_writer_lease_status",
-      "permission": "READ",
-      "scope": "default"
-    },
-    {
       "name": "write_file",
       "permission": "WRITE",
       "scope": "default"
