@@ -53,7 +53,7 @@
 
 ## Current published version: v6.0.5
 
-## Current source version: v6.0.5
+## Current source version: v6.0.6
 
 The source includes a Rust runtime and a Tauri desktop that embeds the original React Agent Control Center. The native runtime advertises **80 core MCP tools**; the 289-tool TypeScript compatibility inventory reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows fixtures launched the desktop after clean installation and upgrades using the flat and slotted 5.x layouts. Migration keeps the original profile and stages a separate working profile with a verified backup. The Windows installer restores the previous registration, shortcuts, and MCP launcher on rollback. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 

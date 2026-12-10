@@ -14,11 +14,11 @@ const ponytailSkillNames = [
 ] as const;
 
 describe('cross-platform desktop packaging', () => {
-  it('[version-contract] pins the product release to v6.0.5', async () => {
+  it('[version-contract] pins the product release to v6.0.6', async () => {
     const rootPackage = JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8')) as { version?: unknown };
     const desktopPackage = JSON.parse(await readFile(path.join(desktopRoot, 'package.json'), 'utf8')) as { version?: unknown };
-    expect(rootPackage.version).toBe('6.0.5');
-    expect(desktopPackage.version).toBe('6.0.5');
+    expect(rootPackage.version).toBe('6.0.6');
+    expect(desktopPackage.version).toBe('6.0.6');
   });
 
   it('[version-contract] keeps every workspace package and runtime version aligned', async () => {
@@ -41,12 +41,12 @@ describe('cross-platform desktop packaging', () => {
     }
     for (const packagePath of packagePaths) {
       const packageJson = JSON.parse(await readFile(packagePath, 'utf8')) as { version?: unknown };
-      expect(packageJson.version, packagePath).toBe('6.0.5');
+      expect(packageJson.version, packagePath).toBe('6.0.6');
     }
     const ipcContracts = await readFile(path.join(repositoryRoot, 'packages', 'ipc-contracts', 'src', 'index.ts'), 'utf8');
     const shared = await readFile(path.join(repositoryRoot, 'packages', 'shared', 'src', 'index.ts'), 'utf8');
-    expect(ipcContracts).toContain("APP_VERSION = '6.0.5'");
-    expect(shared).toContain("APP_VERSION = '6.0.5'");
+    expect(ipcContracts).toContain("APP_VERSION = '6.0.6'");
+    expect(shared).toContain("APP_VERSION = '6.0.6'");
     const version = (JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8')) as { version: string }).version;
     for (const [directory, name] of [
       ['runtime', 'lnwjud-runtime'], ['desktop-preview', 'lnwjud-desktop-preview'], ['desktop', 'lnwjud-desktop'],
