@@ -54,7 +54,7 @@ Keep the backup until the new installation has survived repeated launches and re
 
 ## Windows Setup: installation scope and shortcuts
 
-### Published v6.0.5 behavior
+### Earlier v6.0.5 behavior
 
 The tagged [v6.0.5 NSIS installer](https://github.com/engasnm111/lnwjud/blob/v6.0.5/native/windows-setup/setup.nsi) has no interactive Installation Scope page. It defaults to Current User on a fresh installation and recognizes this command-line option:
 
@@ -66,13 +66,13 @@ This selects All Users **only when no existing installation was detected**. An u
 
 In that version the Desktop shortcut is recreated only when an existing Desktop shortcut was backed up. Consequently a fresh install without an earlier shortcut does not create one automatically. The Start Menu shortcut can be used to launch the app; any manually created Desktop shortcut should be checked again after an update because its target may point to a versioned release.
 
-### v6.0.6 development build
+### v6.0.6 behavior
 
-The local v6.0.6 installer exposes Current User / All Users selection, preserves scope during upgrades, requests elevation for machine-wide installation, and offers Desktop / Start Menu shortcut choices enabled by default for a fresh install. Explicit shortcut preferences persist across silent updates, and reinstall repairs enabled shortcuts that are missing.
+The v6.0.6 installer exposes Current User / All Users selection, preserves scope during upgrades, requests elevation for machine-wide installation, and offers Desktop / Start Menu shortcut choices enabled by default for a fresh install. Explicit shortcut preferences persist across silent updates, and reinstall repairs enabled shortcuts that are missing.
 
 Windows Current User acceptance passed with the freshly built v6.0.6 binaries in isolated install/profile directories: default shortcuts, opt-out persistence, repair, activation rollback, original-renderer first launch, clean uninstall, and preservation of unrelated pre-existing shortcuts. A separate upgrade fixture using v5.9.7 slotted data passed profile preservation, MCP launch, and restoration of the prior registration and shortcuts.
 
-These are local development results; v6.0.5 remains the published release. The All Users fixture is wired into Windows CI but was not executed on the unelevated local runner. Real UAC credential prompts and Public Desktop behavior still require an elevated or manual Windows check.
+The v6.0.6 release also passed the isolated All Users fixture on an elevated [Windows CI runner](https://github.com/engasnm111/lnwjud/actions/runs/48465629916). That fixture verifies machine-scope registration, shortcut defaults and stored choices, repair and rollback behavior, installed renderer startup, and uninstall behavior using unique registration keys and fixture-local shortcut directories. It does not exercise an interactive UAC credential prompt or the actual Public Desktop location; those behaviors require separate interactive verification.
 
 ## macOS: closing the window then clicking the Dock icon does nothing
 
@@ -80,7 +80,7 @@ These are local development results; v6.0.5 remains the published release. The A
 
 In v6.0.3, the native application could keep running after closing its main window to the tray, but the event loop did not handle macOS `RunEvent::Reopen`. Clicking the Dock icon did not call the existing show/unminimize/focus path.
 
-Commit [3572f56798ce328cb77242408466c148a5c91c66](https://github.com/engasnm111/lnwjud/commit/3572f56798ce328cb77242408466c148a5c91c66) added that handler in [native/desktop/src/main.rs](../../native/desktop/src/main.rs). The fix is included in the **v6.0.4 and v6.0.5 source**. The existing [show_main_window helper](../../native/desktop/src/shell.rs) restores the retained main window.
+Commit [3572f56798ce328cb77242408466c148a5c91c66](https://github.com/engasnm111/lnwjud/commit/3572f56798ce328cb77242408466c148a5c91c66) added that handler in [native/desktop/src/main.rs](../../native/desktop/src/main.rs). The fix is included in the **v6.0.4, v6.0.5, and v6.0.6 source**. The existing [show_main_window helper](../../native/desktop/src/shell.rs) restores the retained main window.
 
 For the reported v6.0.3 case, update to a release containing that fix. This investigation did not reproduce the behavior on a physical Mac and does not prove that every possible Dock or window-lifecycle failure is resolved.
 
@@ -96,7 +96,7 @@ For the reported v6.0.3 case, update to a release containing that fix. This inve
 
 Existing native macOS package checks exercise renderer startup. They do not currently verify a real close-to-tray followed by Dock reopen. Windows checks or source inspection are not substitutes for that macOS UI evidence.
 
-## Scope of the current startup hardening work
+## Scope of the v6.0.6 startup hardening
 
 Two code-level failure modes were reproduced and fixed separately from the historical incident:
 

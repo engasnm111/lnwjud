@@ -8,7 +8,7 @@ The canonical sequence starts with local verification on `dev`. Push `dev` and v
 
 ## Rust cutover status
 
-The published release is v5.9.7. The v6 source includes the original React renderer in Tauri and a Rust runtime shared by Desktop and direct STDIO. The Windows fixture verifies clean installation, 5.x profile preservation, startup, and rollback. The tag workflow consumes five `native-production-<target>-<main merge SHA>` bundles from the successful exact-main push CI. The native collector validates package inventory, digest-bound provenance, renderer and MCP parity, and installed acceptance. Missing native production artifacts fail publication. The exact-main CI still needs target jobs that perform full parity and installed acceptance and upload the resulting bundles before the v6 tag can be created.
+Published native v6 releases use the original React renderer in Tauri and a Rust runtime shared by Desktop and direct STDIO. The protected exact-main push CI has five `Native Production Release` jobs for Windows x64, macOS arm64/x64, and Linux x64/arm64. Each job performs target-native build, parity, and installed-acceptance checks, then uploads a `native-production-<target>-<main merge SHA>` bundle. The tag workflow consumes those bundles from the successful exact-main run. The native collector validates package inventory, digest-bound provenance, renderer and MCP parity, and installed acceptance. Missing or invalid native production artifacts block publication.
 
 On a native runner in the protected main push CI job, stage a bundle after both receipts pass. Provide the actual binaries, the directory containing the exact tested packages, and the two receipts:
 
@@ -365,17 +365,13 @@ branch as mergeable/up to date under the configured protection rules.
 
 Merge through the protected-branch path and record the resulting exact `main` SHA. The Release workflow requires a completed push-event `ci.yml` run on that SHA and uses its package attestations. If the merge credential suppresses the downstream Actions event, publication stays blocked until an exact `main` push run exists. The run must pass each configured target check.
 
-- The full Windows workspace suite and the remaining Windows release gate both
-  succeed. The build job uploads `windows-release-<main merge SHA>` and their
-  aggregate `Authoritative Release Verification (Windows)` check passes.
-- `Native Platform Contract` passes on Windows, macOS, and Linux, including
-  Swift protocol tests on macOS and locked Cargo tests on Linux.
-- `Native Package Verification` builds on macOS 15 arm64, macOS 15 Intel x64,
-  Ubuntu 24.04 x64, and Ubuntu 24.04 arm64, then the exact macOS artifacts
-  must also pass the macOS 26 arm64/x64 compatibility gate before release;
-  the package jobs upload the four `native-<platform>-<arch>-<main merge SHA>` artifacts.
+- The Windows workspace release tests and Windows release build/checks both succeed, and their aggregate `Authoritative Release Verification (Windows)` check passes.
+- `Native Platform Contract` passes on Windows, macOS, and Linux.
+- All five `Native Production Release (<platform>-<arch>)` jobs succeed and upload `native-production-<target>-<main merge SHA>` bundles for the exact main SHA.
 
-Each target artifact must contain the matching package, `SHA256SUMS.txt`, and `PROVENANCE.json`. The current hosted collector expects the following published 5.x package and update layout. Before the Rust release, update the hosted producers and collector together and verify the resulting native release evidence.
+Each native production bundle contains the exact tested packages and applicable compatibility feeds, `NATIVE-PROVENANCE.json`, `native-parity.json`, and `native-acceptance.json`. `scripts/collect-native-release-assets.mjs` verifies their complete inventory and binds the package bytes and receipts to the clean source commit, target, successful main CI run, and permitted run attempt.
+
+The following table records the historical 5.x Electron package layout. Its `native-<platform>-<arch>-<SHA>` artifacts, blockmaps, and merged macOS feed do not substitute for v6 native production evidence. The retained legacy `Native Package Verification` and macOS 26 package jobs are disabled in the current workflow.
 
 | Target | Release packages | Update metadata |
 | --- | --- | --- |
@@ -394,34 +390,27 @@ After all exact-SHA `main` jobs succeed, verify that the intended `vX.Y.Z` tag
 does not already exist. Create the tag at that exact `main` SHA and push it.
 Never force-replace an existing public release tag.
 
-The Release workflow checks the package-version/tag match and locates a
-successful exact-SHA `ci.yml` push run. A `workflow_dispatch` fallback is not
-accepted, because it cannot carry the package attestation. It downloads
-every target artifact and invokes `apps/desktop/scripts/verify-release-evidence.mjs`
-with an explicit installer directory for each target.
-`scripts/collect-release-assets.mjs` then produces:
+The Release workflow checks the package-version/tag match and locates a successful exact-SHA `ci.yml` push run on `main`. A `workflow_dispatch` run does not substitute for that main push run.
 
-- target packages and updater metadata;
-- `PROVENANCE-<platform>-<arch>.json` and
-  `SHA256SUMS-<platform>-<arch>.txt` evidence;
-- merged `latest-mac.yml` containing both macOS zip entries;
-- `latest-linux.yml` and `latest-linux-arm64.yml` for the Linux updater;
-- `RELEASE_MANIFEST.json` and aggregate `SHA256SUMS.txt`.
+For native v6 releases, it downloads the five `native-production-<target>-<main merge SHA>` bundles and runs `scripts/collect-native-release-assets.mjs`. The collector produces the target packages, applicable compatibility feeds, `NATIVE-PROVENANCE-<target>.json`, `NATIVE-PARITY-<target>.json`, `NATIVE-ACCEPTANCE-<target>.json`, `RELEASE_MANIFEST.json`, and aggregate `SHA256SUMS.txt`.
+
+For v6.0.x, compatibility feeds are `latest.yml` for Windows Setup, `portable.yml` for Windows Portable, and separate `latest-linux.yml` / `latest-linux-arm64.yml` feeds for Linux AppImage. Native macOS packages are distributed through the GitHub Release downloads; this native collector does not produce `latest-mac.yml`.
+
+The historical 5.x path uses `apps/desktop/scripts/verify-release-evidence.mjs` and `scripts/collect-release-assets.mjs`, including the merged macOS update feed and per-target legacy checksum/provenance files.
 
 ## 5. Verify the GitHub Release
 
 Wait for the tag-triggered `Release` workflow to finish successfully. Confirm:
 
 - the release tag resolves to the intended `main` SHA;
-- all five target packages are present and match the target evidence;
-- macOS `latest-mac.yml` contains both arm64 and x64 zip entries;
-- Linux x64 and arm64 feeds are separate and point to their matching
-  AppImages;
-- Windows `latest.yml` points to Setup and `portable.yml` points to Portable;
-- `RELEASE_MANIFEST.json`, per-target provenance, and aggregate SHA-256
-  verification succeed;
+- the tag-triggered workflow completed successfully using that SHA's successful main push CI;
+- packages for all five native targets are present and match their evidence;
+- for v6.0.x, Windows `latest.yml` and `portable.yml` reference the matching Setup and Portable packages, and the two Linux feeds reference their matching AppImages;
+- for historical 5.x releases, the merged `latest-mac.yml` contains both macOS zip entries;
+- native provenance, parity, installed-acceptance receipts, `RELEASE_MANIFEST.json`, and aggregate SHA-256 verification succeed;
+- both the version-tag release endpoint and the latest-release endpoint identify the same public release, with the exact expected assets, sizes, and SHA-256 digests;
 - signing status matches the configured Windows/macOS credentials;
-- clean-machine smoke is recorded separately for Windows, macOS, and Linux.
+- target-native installed acceptance is recorded separately for Windows, macOS, and Linux.
 
 Do not claim macOS/Linux runtime acceptance from a Windows package test. The
 macOS and Linux install guides define the required permission, session, secure

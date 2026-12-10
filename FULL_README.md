@@ -1,6 +1,6 @@
 > **Expanded reference:** this is the long-form technical guide. See [README.md](README.md) for installation and product overview, and [GitHub Releases](https://github.com/engasnm111/lnwjud/releases) for version Highlights and Changes.
 >
-> Installation and connection examples apply to the published 5.x release. The generated tool catalog describes the TypeScript reference registry in this checkout. The Rust runtime has separate release checks. [Windows packaging](docs/development/PACKAGING_WINDOWS.md)
+> The published native release uses a Rust runtime and Tauri Desktop. This guide also retains TypeScript/Electron compatibility examples and a generated catalog for that reference implementation; those sections do not describe the native tool count or package build path. See [README.md](README.md) for current installation and profile locations, and [Windows packaging](docs/development/PACKAGING_WINDOWS.md) for native release evidence.
 
 <p align="center">
   <img src="assets/logo/logo-256x256.png" width="160" alt="lnwjud logo" />
@@ -52,11 +52,13 @@ The tunnel is outbound-only: `tunnel-client` runs beside lnwjud, reaches OpenAI
 over outbound HTTPS, forwards MCP work to lnwjud's Desktop loopback HTTP MCP,
 and returns the response without opening a public inbound port on the host.
 
-## Current published version: v6.0.5
+## Current published version: v6.0.6
 
 ## Current source version: v6.0.6
 
 The Rust desktop uses Tauri and the original React renderer. Desktop and direct STDIO open the same Rust-managed profile. The native runtime advertises 80 core MCP tools; the 289-tool TypeScript compatibility inventory later in this document reflects the current source after removing ECC/Ponytail; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows installs verified clean startup, 5.x profile staging, the Rust MCP launcher, and restoration of the previous launchers on rollback. The Rust runtime keeps manual dependency paths and verifies downloads for tunnel dependencies selected in Auto mode. Production Setup requires verified coverage of the retained desktop and MCP behavior. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
+
+For native profile roots, the active-generation layout, and custom Desktop profile options, see [Local data vs workspace metadata](README.md#local-data-vs-workspace-metadata). The `LNWJUD_DATA_PATH` example in the TypeScript/Electron build section applies to that reference workflow; native Desktop uses its own profile-selection options.
 
 ## Security model you should understand before using it
 
@@ -124,23 +126,20 @@ Choose the guide for the host you will run lnwjud on:
 
 1. Download the latest published installer from
    [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/latest).
-   Current published Windows 10/11 x64 v6.0.5 artifacts are `lnwjud-Setup-6.0.5.exe` (recommended installer) and `lnwjud-Portable-6.0.5.exe` (no installation required).
+   Current published Windows 10/11 x64 v6.0.6 artifacts are `lnwjud-Setup-6.0.6.exe` (recommended installer) and `lnwjud-Portable-6.0.6.exe` (no installation required).
 2. Run the NSIS installer and launch **lnwjud Agent Control Center**.
 3. Add or select the project/workspace you want lnwjud to operate on.
 4. Review **Settings** before attaching an AI client, especially Permission
    Profile and Unrestricted Mode.
 
-If you prefer not to install the app, run the currently published `lnwjud-Portable-6.0.5.exe` directly.
-Portable mode uses the same per-user lnwjud data/settings location as the installer;
-it is a portable executable, not a keep-all-data-next-to-the-EXE mode.
+If you prefer not to install the app, run the currently published `lnwjud-Portable-6.0.6.exe` directly.
+By default, native Windows Portable keeps its application profiles in `lnwjud-portable\profiles\` beside the portable executable. Windows Setup keeps each user's native profiles in the Roaming AppData root, `%APPDATA%\lnwjud-native`. These are separate profile roots; see [Local data vs workspace metadata](README.md#local-data-vs-workspace-metadata) for the active-generation layout and recovery guidance.
 Use the top-left version button to check for updates. The Windows installer flow waits for active work, verifies the downloaded package, and requires your confirmation and any Windows authorization. Windows Setup and Portable use `latest.yml` and `portable.yml`, respectively. The Linux and macOS guides describe how each published package type updates. [Linux update guide](docs/INSTALL_LINUX.md#updating-linux) · [macOS update guide](docs/INSTALL_MACOS.md#updating-macos)
 
 
-The graphical desktop app and the packaged **local STDIO** launcher are
-self-contained. Target packages ship Electron and a native launcher, so end
-users do **not** need a separate system Node.js installation. Secure Tunnel uses
-the running Desktop HTTP MCP plus the bundled official target-native
-`tunnel-client`; it does not spawn the packaged STDIO launcher.
+Published native packages include the Rust runtime and Tauri Desktop. The packaged **local STDIO** launcher starts the Rust runtime. Installed-release users do **not** need a separate Node.js installation or a Rust toolchain.
+
+Secure Tunnel uses the running Desktop HTTP MCP plus the bundled official target-native `tunnel-client`; it does not spawn the packaged STDIO launcher.
 
 ### Windows vision / Set-of-Marks requirements
 
@@ -243,12 +242,12 @@ Use lnwjud to list registered workspaces, report Git status for the selected pro
 
 ## Quick start: install the Windows release (ภาษาไทย)
 
-ส่วนนี้สำหรับผู้ใช้ Windows ที่ต้องการติดตั้ง lnwjud แล้วเชื่อมกับ ChatGPT แบบง่ายที่สุด โดย **วิธีหลักที่แนะนำสำหรับ v6.0.5 คือ Remote MCP ผ่าน ngrok + OAuth** ไม่ต้องมี OpenAI Tunnel ID และไม่ต้องสร้าง Runtime API key สำหรับขั้นตอนหลักนี้ ส่วน **Tunnel ID + Runtime API key** ยังคงรองรับ แต่เป็นทางเลือก/โหมดขั้นสูงสำหรับผู้ที่ต้องการ OpenAI Secure MCP Tunnel โดยเฉพาะ
+ส่วนนี้สำหรับผู้ใช้ Windows ที่ต้องการติดตั้ง lnwjud แล้วเชื่อมกับ ChatGPT แบบง่ายที่สุด โดย **วิธีหลักที่แนะนำสำหรับ v6.0.6 คือ Remote MCP ผ่าน ngrok + OAuth** ไม่ต้องมี OpenAI Tunnel ID และไม่ต้องสร้าง Runtime API key สำหรับขั้นตอนหลักนี้ ส่วน **Tunnel ID + Runtime API key** ยังคงรองรับ แต่เป็นทางเลือก/โหมดขั้นสูงสำหรับผู้ที่ต้องการ OpenAI Secure MCP Tunnel โดยเฉพาะ
 
 ### 1. ติดตั้ง lnwjud หรือใช้ Portable
 
-1. แบบแนะนำ: ดาวน์โหลด public release ล่าสุด `lnwjud-Setup-6.0.5.exe` แล้วติดตั้งตามปกติ
-2. ถ้าไม่ต้องการติดตั้ง: ดาวน์โหลด `lnwjud-Portable-6.0.5.exe` แล้วเปิดได้ทันที
+1. แบบแนะนำ: ดาวน์โหลด public release ล่าสุด `lnwjud-Setup-6.0.6.exe` แล้วติดตั้งตามปกติ
+2. ถ้าไม่ต้องการติดตั้ง: ดาวน์โหลด `lnwjud-Portable-6.0.6.exe` แล้วเปิดได้ทันที
 3. เปิด **lnwjud Agent Control Center**
 4. เพิ่มหรือเลือก Project/Workspace ที่ต้องการให้ ChatGPT ทำงานด้วย
 
@@ -281,7 +280,7 @@ public ngrok URL นี้ชี้เข้า OAuth gateway แยกต่า
 6. รอ Configure/Doctor ผ่าน แล้วกด **Start Tunnel**
 7. ใน ChatGPT เพิ่ม Connection แบบ **Tunnel** แล้วเลือก tunnel ที่สร้างไว้หรือใส่ `tunnel_id`
 
-`lnwjud-Setup-6.0.5.exe` และ `lnwjud-Portable-6.0.5.exe` รวม official OpenAI `tunnel-client` ที่ตรวจสอบเวอร์ชันและ provenance ตามไฟล์ Release มาให้แล้ว จึง **ไม่ต้องดาวน์โหลด `tunnel-client.exe` เอง** ช่อง path เป็น override สำหรับ troubleshooting เท่านั้น; หากต้องการกลับไปใช้ตัว bundled ให้ล้าง override แล้วเลือก **Use bundled** อย่างชัดเจน
+`lnwjud-Setup-6.0.6.exe` และ `lnwjud-Portable-6.0.6.exe` รวม official OpenAI `tunnel-client` ที่ตรวจสอบเวอร์ชันและ provenance ตามไฟล์ Release มาให้แล้ว จึง **ไม่ต้องดาวน์โหลด `tunnel-client.exe` เอง** ช่อง path เป็น override สำหรับ troubleshooting เท่านั้น; หากต้องการกลับไปใช้ตัว bundled ให้ล้าง override แล้วเลือก **Use bundled** อย่างชัดเจน
 
 `Persistent Tunnel Identity` จำ Tunnel ID แยกจาก Run/Stop intent. เมื่อผู้ใช้กด **Stop Tunnel** lnwjud จะคงสถานะ stopped ข้ามการ restart และจะไม่ auto-reconnect จนกด Start อีกครั้ง. ปุ่ม Stop ยังคงใช้ได้ระหว่าง Start/Doctor; ระบบยกเลิก Doctor และรอให้ process จบก่อน controller ตรวจ owner และหยุด runtime. หากเปลี่ยน custom/bundled client ขณะ runtime ทำงาน ระบบจะหยุดและยืนยัน owner เดิมก่อน commit path ใหม่เพื่อไม่ให้มี runtime ซ้อน
 
@@ -462,9 +461,20 @@ With Full Bypass OFF, the **AI Destructive Actions** setting is deliberately nar
 - No inbound firewall rule or public lnwjud MCP port is required for Secure MCP
   Tunnel.
 
-## Build the published 5.x reference
+## Native Windows build outputs
 
-The commands in this section apply to a separate checkout of the published v6.0.0 source.
+The canonical `scripts/package-windows.ps1` wrapper for the current native Windows source writes these files by default:
+
+```text
+apps/desktop/dist/installers/lnwjud-Setup-6.0.6.exe
+apps/desktop/dist/installers/lnwjud-Portable-6.0.6.exe
+```
+
+See [Windows packaging](docs/development/PACKAGING_WINDOWS.md) for prerequisites and the supported production and local-development commands.
+
+## Build the TypeScript/Electron compatibility reference
+
+The commands in this section exercise the retained TypeScript/Electron implementation from a separate source checkout. Native Tauri release packaging follows the [native Windows packaging guide](docs/development/PACKAGING_WINDOWS.md) and the target-native jobs in the [release process](docs/development/RELEASE_PROCESS.md).
 
 ### Clone and install dependencies
 
@@ -497,7 +507,7 @@ auto-starts on launch (no Start Connection click required). The dashboard owns
 the SQLite state, workspace registry, permission profile, work-log audit
 records, loopback MCP lifecycle, and Secure Tunnel controls.
 
-Optional environment:
+Optional environment for the TypeScript/Electron reference:
 
 ```powershell
 $env:LNWJUD_DATA_PATH = "$env:LOCALAPPDATA\lnwjud"
@@ -505,9 +515,7 @@ $env:LNWJUD_WORKSPACE = "D:\projects\my-app"
 corepack pnpm@10.15.0 desktop
 ```
 
-Use the same `LNWJUD_DATA_PATH` for desktop UI and the packaged stdio launcher
-so ChatGPT tool activity appears in the Work Log. The launcher is the same
-direct MCP entrypoint used by the Codex/tunnel integration.
+For this TypeScript/Electron reference workflow, use the same `LNWJUD_DATA_PATH` for the desktop UI and its STDIO launcher so they open the same data directory. This example does not select the native Desktop's managed profile root.
 
 ### Build Windows installer + portable executable
 
@@ -516,11 +524,11 @@ Set-Location .\lnwjud
 corepack pnpm@10.15.0 package:windows
 ```
 
-The Windows 10/11 x64 artifacts are written to:
+For this source checkout, output filenames use the version in its `package.json`:
 
 ```text
-apps/desktop/dist/installers/lnwjud-Setup-6.0.6.exe
-apps/desktop/dist/installers/lnwjud-Portable-6.0.6.exe
+apps/desktop/dist/installers/lnwjud-Setup-<checkout-version>.exe
+apps/desktop/dist/installers/lnwjud-Portable-<checkout-version>.exe
 ```
 
 The installer is per-user by default. The portable executable needs no installation but uses the same per-user lnwjud data/settings location. A common installed executable path is:

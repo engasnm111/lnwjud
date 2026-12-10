@@ -160,7 +160,7 @@ expectedConciseReadme = replaceRequired(
 );
 expectedConciseReadme = replaceRequired(
   expectedConciseReadme,
-  /(The published 5.x TypeScript reference exposes \*\*)\d+( tool definitions\*\* through one local runtime and MCP gateway\. The default advertised set is )\d+(; all )\d+( are available when Codex delegation plus Agent Swarm is enabled\.)/,
+  /(The TypeScript compatibility source in this checkout contains \*\*)\d+( tool definitions\*\*\. Its default advertised set is )\d+(; all )\d+( are available when Codex delegation plus Agent Swarm is enabled\.)/,
   (_m, a, b, c, d) => a + tools.length + b + defaultAdvertisedCount + c + codexEnabledAdvertisedCount + d,
   'README capability summary',
 );

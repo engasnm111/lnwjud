@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Cross-platform local AI-agent runtime and MCP gateway</strong><br />
-  <em>v6.0.0: Rust runtime, Tauri desktop and 80 core MCP tools. Community build; native functional parity and installed acceptance are still being verified.</em>
+  <em>Rust runtime, Tauri desktop and 80 core MCP tools. Community builds for Windows, macOS and Linux, with target-specific release evidence published alongside the downloads.</em>
 </p>
 
 <p align="center">
@@ -22,27 +22,27 @@
 </p>
 
 <h2 align="center">Download lnwjud</h2>
-<p align="center">Choose your platform and download the current v6.0.5 release directly.</p>
+<p align="center">Choose your platform and download the current v6.0.6 release directly.</p>
 
 <table align="center">
   <tr>
     <td align="center" width="33%">
-      <a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-Setup-6.0.5.exe">
+      <a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-Setup-6.0.6.exe">
         <img src="assets/download/download-windows.svg" width="300" alt="Download lnwjud for Windows" />
       </a><br />
-      <sub><a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-Portable-6.0.5.exe">Portable x64</a></sub>
+      <sub><a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-Portable-6.0.6.exe">Portable x64</a></sub>
     </td>
     <td align="center" width="33%">
-      <a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-6.0.5-arm64.dmg">
+      <a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-6.0.6-arm64.dmg">
         <img src="assets/download/download-macos.svg" width="300" alt="Download lnwjud for macOS" />
       </a><br />
-      <sub><a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-6.0.5-x64.dmg">Intel x64 DMG</a> · <a href="docs/INSTALL_MACOS.md">Install guide</a></sub>
+      <sub><a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-6.0.6-x64.dmg">Intel x64 DMG</a> · <a href="docs/INSTALL_MACOS.md">Install guide</a></sub>
     </td>
     <td align="center" width="33%">
-      <a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-6.0.5-x64.deb">
+      <a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-6.0.6-x64.deb">
         <img src="assets/download/download-linux.svg" width="300" alt="Download lnwjud for Linux" />
       </a><br />
-      <sub><a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-6.0.5-x64.AppImage">x64 AppImage</a> · <a href="docs/INSTALL_LINUX.md">Other architectures</a></sub>
+      <sub><a href="https://github.com/engasnm111/lnwjud/releases/latest/download/lnwjud-6.0.6-x64.AppImage">x64 AppImage</a> · <a href="docs/INSTALL_LINUX.md">Other architectures</a></sub>
     </td>
   </tr>
 </table>
@@ -51,7 +51,7 @@
 
 ---
 
-## Current published version: v6.0.5
+## Current published version: v6.0.6
 
 ## Current source version: v6.0.6
 
@@ -100,7 +100,20 @@ See [Install lnwjud on Linux](docs/INSTALL_LINUX.md) for AppImage/DEB installati
 
 ### Local data vs workspace metadata
 
-The published release keeps per-user runtime data outside your source repository. Default locations are `%APPDATA%\lnwjud` on Windows, `~/Library/Application Support/lnwjud` on macOS, and `$XDG_DATA_HOME/lnwjud` or `~/.local/share/lnwjud` on Linux. An explicit `LNWJUD_DATA_PATH` selects a different path. A workspace may contain `.lnwjud/project-profile.json` for project-scoped Engineering Harness settings. This repository ignores `.lnwjud/` local metadata.
+The native Desktop keeps application profiles outside project source directories. Its default profile root is:
+
+| Platform | Default native profile root |
+| --- | --- |
+| Windows Setup | `%APPDATA%\lnwjud-native` — the operating system's Roaming AppData folder |
+| macOS | `~/Library/Application Support/lnwjud-native` |
+| Linux | `$XDG_DATA_HOME/lnwjud-native`, or `~/.local/share/lnwjud-native` when XDG data home is unset |
+| Windows Portable | `lnwjud-portable\profiles\` beside the portable executable |
+
+Within that root, `active-profile.json` selects a `profile-*` generation whose `data` directory contains the native database and application state. Older `lnwjud` or `@lnwjud` directories may still contain legacy profiles or migration sources; they are separate from the current native profile.
+
+Custom native Desktop launches accept an absolute `--data-root` for a managed profile root or `--data-path` for a data directory. `LNWJUD_DATA_PATH` is read by the standalone runtime and legacy-profile discovery; it does not replace the Desktop's `--data-root` option. See [startup and installation recovery](docs/troubleshooting/STARTUP_AND_INSTALLATION.md) before resetting application state.
+
+A workspace may contain `.lnwjud/project-profile.json` for project-scoped Engineering Harness settings. This repository ignores `.lnwjud/` local metadata.
 
 ### Engineering Harness (opt-in)
 
@@ -119,9 +132,9 @@ For the Thai setup and workflow guide, see [docs/USAGE_TH.md](docs/USAGE_TH.md#8
 
 ## What can lnwjud do?
 
-The table covers the published product. The count describes the TypeScript reference registry in this checkout. The Rust candidate tracks its runtime coverage against that reference.
+The table below describes the retained TypeScript compatibility reference. The published native runtime advertises **80 core MCP tools** and has separate target-native release checks.
 
-The published 5.x TypeScript reference exposes **289 tool definitions** through one local runtime and MCP gateway. The default advertised set is 277; all 289 are available when Codex delegation plus Agent Swarm is enabled.
+The TypeScript compatibility source in this checkout contains **289 tool definitions**. Its default advertised set is 277; all 289 are available when Codex delegation plus Agent Swarm is enabled. The published v5.9.7 Electron build advertised 299 definitions.
 
 | Area | Examples |
 | --- | --- |
