@@ -189,4 +189,62 @@ describe('Windows Setup uninstall', () => {
       '--uninstall-windows-containment',
     ]);
   });
+  it('elevates only machine scope and relays the child result before mutation', () => {
+    expect(setup).toContain('RequestExecutionLevel user');
+    expect(setup).not.toContain('RequestExecutionLevel highest');
+    const token = between(setup, '!macro ReadTokenElevation', '!macroend');
+    ordered(token, ['OpenProcessToken', 'GetTokenInformation(p r3, i 20', 'CloseHandle']);
+    const handoff = between(setup, '!macro ElevateSelectedScope', '!macroend');
+    ordered(handoff, [
+      '${If} $Scope == "all"', '!insertmacro ReadTokenElevation $0',
+      'CloseHandle(p $Mutex)', 'StdUtils::ExecShellWaitEx',
+      'StdUtils::WaitForProcEx', 'SetErrorLevel $2', 'Quit',
+    ]);
+    ordered(install, ['Call RequireSelectedScope', 'InitPluginsDir', '--check-windows-install-idle']);
+    const selection = between(setup, 'Function RequireSelectedScope', 'FunctionEnd');
+    ordered(selection, [
+      '/allusers /scope-elevated', '$ElevationArguments /S',
+      '$ElevationArguments /oneclick-update', '$ElevationArguments --updated --force-run',
+      '$ElevationArguments /D=$INSTDIR', '!insertmacro ElevateSelectedScope',
+    ]);
+    const uninit = between(setup, 'Function un.onInit', 'FunctionEnd');
+    ordered(uninit, ['!insertmacro ReadTokenElevation', 'ReadINIStr $Scope', '$ElevationArguments _?=$INSTDIR', '!insertmacro ElevateSelectedScope']);
+  });
+
+  it('pins a cross-account elevation to the chosen machine installation', () => {
+    const init = between(setup, 'Function .onInit', 'FunctionEnd');
+    const machine = between(init, 'A credential prompt can change HKCU.', '; When /D=');
+    // Another administrator's HKCU must not capture a machine upgrade.
+    expect(machine).not.toContain('DetectInstallation HKCU');
+    ordered(machine, [
+      'StrCpy $Scope "all"', '!insertmacro DetectInstallation HKLM all 64 "$INSTDIR"',
+      '!insertmacro DetectInstallation HKLM all 32 "$INSTDIR"',
+      '$LegacyPath != $INSTDIR', 'Abort',
+    ]);
+    ordered(init, ['/scope-elevated', '!insertmacro ReadTokenElevation', 'SetErrorLevel 5']);
+    const scope = between(setup, 'Function ScopePageLeave', 'FunctionEnd');
+    ordered(scope, ['${If} $LegacyPath != ""', 'Return', 'StrCpy $Scope "all"']);
+  });
+
+  it('commits shortcut intent transactionally and uninstalls new desktop links', () => {
+    const init = between(setup, 'Function .onInit', 'FunctionEnd');
+    expect(init).toContain('StrCpy $CreateDesktop "1"');
+    expect(init).toContain('StrCpy $CreateStartMenu "1"');
+    expect(init).toContain('ReadRegStr $0 SHCTX "${UNINSTALL_KEY}" "CreateDesktopShortcut"');
+    const stage = between(install, 'write uninstaller and pending shortcuts', '; Test-only barrier');
+    expect(stage).toContain('${If} $CreateDesktop == "1"');
+    expect(stage).not.toContain('${If} ${FileExists} "$PLUGINSDIR\\attempt\\desktop\\lnwjud.lnk"');
+    for (const value of ['CreateDesktopShortcut', 'CreateStartMenuShortcut']) {
+      expect(install).toContain('!insertmacro RecordValue "' + value + '" "$AttemptReceipt" setup_failed');
+      expect(install).toContain('WriteRegStr SHCTX "${UNINSTALL_KEY}" "' + value + '"');
+      expect(between(install, 'revert_activation:', 'setup_failed:')).toContain('!insertmacro RestoreValue "' + value + '" "$AttemptReceipt"');
+    }
+    const rollback = between(setup, '!macro Rollback', '!macroend');
+    ordered(rollback, [
+      'Delete "$DesktopFolder\\lnwjud.lnk"',
+      'ReadINIStr $0 "$Receipt" "Install" "DesktopShortcut"',
+      'CopyFiles /SILENT /FILESONLY "$INSTDIR\\native\\rollback\\desktop\\lnwjud.lnk"',
+    ]);
+  });
+
 });

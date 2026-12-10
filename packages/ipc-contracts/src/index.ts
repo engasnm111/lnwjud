@@ -2,7 +2,7 @@ import type { WorkflowPrepareRequest, WorkflowTemplate, WorkflowDraft, CallHisto
 export type * from './workflow-contracts.js';
 
 export const APP_NAME = 'lnwjud';
-export const APP_VERSION = '6.0.5';
+export const APP_VERSION = '6.0.6';
 
 export interface WorkflowChoicesRequest {
   readonly workspaceId: string;
@@ -938,6 +938,8 @@ export interface DashboardSnapshot {
   readonly stdioStrictRoots: boolean;
   readonly stdioAllowedRoots: readonly string[];
   readonly backups: readonly BackupSummary[];
+  /** Backup discovery failed; an empty list is not evidence that no backups exist. */
+  readonly backupListError?: string | null;
   /** Present after a cross-host restore until the user has reviewed/relinked host-bound state. */
   readonly restoreNotice?: BackupRestoreNotice | null;
   readonly recovery: RecoveryCenterSummary;

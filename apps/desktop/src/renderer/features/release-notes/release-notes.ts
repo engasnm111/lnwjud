@@ -5,6 +5,7 @@ import patch602Release from './v6.0.2.json' with { type: 'json' };
 import patch603Release from './v6.0.3.json' with { type: 'json' };
 import patch604Release from './v6.0.4.json' with { type: 'json' };
 import patch605Release from './v6.0.5.json' with { type: 'json' };
+import patch606Release from './v6.0.6.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
   readonly id: string;
@@ -103,6 +104,15 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 ];
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch606Release.version, categories: [
+    { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
+      { id: 'startup-backup-warning', titleKey: 'whatsNew.606.startup.title', descriptionKey: 'whatsNew.606.startup.description', badge: 'fixed' },
+      { id: 'windows-scope-shortcuts', titleKey: 'whatsNew.606.installer.title', descriptionKey: 'whatsNew.606.installer.description', badge: 'improved' },
+    ] },
+    { id: 'safety', titleKey: 'whatsNew.category.safety', items: [
+      { id: 'profile-pointer-recovery', titleKey: 'whatsNew.606.profiles.title', descriptionKey: 'whatsNew.606.profiles.description', badge: 'fixed' },
+    ] },
+  ] },
   { version: patch605Release.version, categories: [
     { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
       { id: 'git-status-junctions', titleKey: 'whatsNew.605.gitStatus.title', descriptionKey: 'whatsNew.605.gitStatus.description', badge: 'fixed' },

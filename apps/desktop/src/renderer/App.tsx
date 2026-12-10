@@ -32,7 +32,7 @@ import { markRendererActivated, nativeWindow } from './native-desktop-api.js';
 import { BootScreen, formatBootFailureMessages } from './features/shell/BootScreen.js';
 import { ErrorBanner } from './features/shell/ErrorBanner.js';
 import { updateHandoffActive, type ErrorBannerState } from './features/shell/error-banner.js';
-import { browserErrorJournalStorage, createErrorReporter } from './features/shell/error-journal.js';
+import { browserErrorJournalStorage, createErrorReporter, recordErrorJournal } from './features/shell/error-journal.js';
 import { WorkflowsPage } from './features/workflows/WorkflowsPage.js';
 import { GlobalInstallProgressModal } from './features/shell/GlobalInstallProgressModal.js';
 import { ControlCenterPage } from './features/home/ControlCenterPage.js';
@@ -77,6 +77,7 @@ export function App(): ReactElement {
   // that mutates or diagnoses the profile stays deferred.
   const [rendererActivated, setRendererActivated] = useState(() => nativeWindow() === undefined);
   const [dashboard, setDashboard] = useState<DashboardSnapshot | null>(null);
+  const lastBackupListError = useRef<string | null>(null);
   const [workspaces, setWorkspaces] = useState<readonly WorkspaceSummary[]>([]);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [toolCatalog, setToolCatalog] = useState<ToolCatalogSnapshot | null>(null);
@@ -353,6 +354,17 @@ export function App(): ReactElement {
     ]);
     const failures: string[] = [];
     if (dashboardResult.status === 'fulfilled') {
+      const backupError = dashboardResult.value.backupListError ?? null;
+      if (backupError !== null) {
+        failures.push(backupError);
+        if (lastBackupListError.current !== backupError) {
+          recordErrorJournal(browserErrorJournalStorage(), {
+            at: new Date().toISOString(), source: 'general', screen: screenRef.current,
+            message: backupError, site: 'startup:listBackups',
+          });
+        }
+      }
+      lastBackupListError.current = backupError;
       // A dashboard request can start before Stop/Restart and finish afterward.
       // Its MCP state must not replace the result of the user's action.
       if (mcpDashboardStateRef.current.isCurrent(mcpStatusRevision)) {

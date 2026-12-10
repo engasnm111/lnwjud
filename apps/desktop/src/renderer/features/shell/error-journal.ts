@@ -26,11 +26,11 @@ const DIAGNOSTIC_CODES = new Set([
   'CONFLICT', 'RESOURCE_LIMIT', 'NETWORK_ERROR', 'INTERNAL_ERROR',
   'UNCLASSIFIED',
 ]);
-const STARTUP_SITES = new Set(['startup:runDoctor', 'startup:getToolCatalog', 'startup:recheckToolCatalog']);
+const STARTUP_SITES = new Set(['startup:runDoctor', 'startup:getToolCatalog', 'startup:recheckToolCatalog', 'startup:listBackups']);
 const INTERNAL_FRAME = /error-journal|\breportError\b/;
 const SOURCE_SITE = /^(?:[a-zA-Z_$][\w.$<>]{0,95} )?[a-zA-Z0-9_.-]{1,96}\.(?:js|mjs|ts|tsx):\d{1,8}(?::\d{1,8})?$/;
 
-function diagnosticCode(message: string): string {
+export function diagnosticCode(message: string): string {
   const code = /^[A-Z_]{1,40}(?=:|$)/.exec(message)?.[0];
   return code !== undefined && DIAGNOSTIC_CODES.has(code) ? code : 'UNCLASSIFIED';
 }

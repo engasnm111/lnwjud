@@ -19,15 +19,15 @@ use crate::{
 
 #[cfg(any(windows, target_os = "linux", test))]
 mod update;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use update::pending_app_update_profile;
+#[cfg(any(windows, target_os = "linux"))]
+pub use update::{AppUpdateProfile, app_update_profile_is_active, resolve_app_update_profile};
 #[cfg(windows)]
 pub use update::{
     StagedPortableImport, dismiss_portable_migration_prompt, initialize_windows_portable,
     portable_migration_status, stage_portable_profile_import,
 };
-#[cfg(any(windows, target_os = "linux"))]
-pub(crate) use update::pending_app_update_profile;
-#[cfg(any(windows, target_os = "linux"))]
-pub use update::{AppUpdateProfile, app_update_profile_is_active, resolve_app_update_profile};
 
 const POINTER: &str = "active-profile.json";
 const POINTER_LIMIT: u64 = 32 * 1024;
@@ -215,6 +215,10 @@ fn initialize_profile(
         return Ok(active);
     }
 
+    if let Some(active) = recover_missing_pointer(&root, legacy_profile)? {
+        return Ok(active);
+    }
+
     let source = if discover_default || legacy_profile.is_some() {
         choose_source(&root, legacy_profile)?
     } else {
@@ -257,6 +261,123 @@ fn initialize_profile(
     validate_active(&root, &active)?;
     write_pointer(&root, &active, false)?;
     Ok(active)
+}
+
+/// A missing pointer is not proof of a new installation. Reuse only one
+/// completed, verified generation; ambiguity must never create an empty profile
+/// that makes existing settings appear lost. The preparation lock is held by
+/// the caller throughout discovery and publication.
+fn recover_missing_pointer(
+    root: &Path,
+    legacy_profile: Option<&Path>,
+) -> Result<Option<ActiveProfile>> {
+    let mut generation = None;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !is_generation_name(&entry.file_name()) {
+            continue;
+        }
+        if generation.replace(entry.path()).is_some() {
+            return Err(profile_recovery_error(
+                "more than one profile generation exists",
+            ));
+        }
+    }
+    let Some(generation) = generation else {
+        if profile_entry_exists(&root.join(DATABASE_NAME))?
+            || profile_entry_exists(&root.join("data"))?
+        {
+            return Err(profile_recovery_error("unselected application data exists"));
+        }
+        return Ok(None);
+    };
+    if !fs::symlink_metadata(&generation)?.is_dir()
+        || dunce::canonicalize(&generation)? != generation
+    {
+        return Err(profile_recovery_error(
+            "the profile directory could not be verified",
+        ));
+    }
+    // Without the commit pointer, a retained update preview cannot be
+    // distinguished from a promoted update. Never choose it automatically.
+    if profile_entry_exists(&generation.join("app-update-profile.json"))? {
+        return Err(profile_recovery_error(
+            "an app-update candidate needs explicit recovery",
+        ));
+    }
+    let data_path = generation.join("data");
+    let receipt = generation.join("prepared.json");
+    let has_receipt = profile_entry_exists(&receipt)?;
+    if !has_receipt && profile_entry_exists(&generation.join("legacy-backup"))? {
+        // Legacy staging writes the receipt only after copying the database,
+        // recovery files and secrets. A valid database alone is not a commit.
+        return Err(profile_recovery_error("the legacy migration is incomplete"));
+    }
+    let source = if has_receipt {
+        Some(
+            crate::profiles::prepared_source(&data_path)?
+                .ok_or_else(|| profile_recovery_error("the migration receipt is incomplete"))?,
+        )
+    } else {
+        None
+    };
+    let active = ActiveProfile {
+        data_path,
+        upgrade_receipt: source.as_ref().map(|_| receipt),
+        source,
+    };
+    if let Some(source) = legacy_profile
+        && Some(dunce::canonicalize(source)?) != active.source
+    {
+        return Err(RuntimeError::Conflict(
+            "This native profile already uses a different source".to_owned(),
+        ));
+    }
+    validate_active(root, &active)?;
+    // Do not race a running host or open a missing database with SQLite CREATE.
+    let _owner = lock_profile_host(&active.data_path)?;
+    let summary = crate::profiles::inspect_profile_summary(
+        &active.data_path,
+        crate::profiles::ProfileFlavor::NativeSetup,
+        true,
+    )?;
+    if !summary.is_some_and(|summary| {
+        summary.recognized && summary.flavor == crate::profiles::ProfileFlavor::NativeSetup
+    }) {
+        return Err(profile_recovery_error(
+            "the native database is not recognized",
+        ));
+    }
+    let database = crate::profiles::open_readonly_sqlite(&active.data_path.join(DATABASE_NAME))?;
+    let integrity: String = database.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if integrity != "ok" {
+        return Err(profile_recovery_error("the native database needs repair"));
+    }
+    drop(database);
+    write_pointer(root, &active, false)?;
+    Ok(Some(active))
+}
+
+fn profile_entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn profile_recovery_error(reason: &str) -> RuntimeError {
+    RuntimeError::Conflict(format!(
+        "active-profile.json is missing and {reason}. Existing data was preserved; restore the profile record from backup before retrying."
+    ))
+}
+
+fn active_profile_io(root: &Path, path: &Path, operation: &str, error: io::Error) -> RuntimeError {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    RuntimeError::Io(io::Error::new(
+        error.kind(),
+        format!("{operation} at {}: {error}", relative.display()),
+    ))
 }
 
 fn write_pointer(root: &Path, active: &ActiveProfile, replace: bool) -> Result<()> {
@@ -497,9 +618,25 @@ fn validate_active(root: &Path, active: &ActiveProfile) -> Result<()> {
     if !valid_generation
         || names.next() != Some(Component::Normal(std::ffi::OsStr::new("data")))
         || names.next().is_some()
-        || dunce::canonicalize(&active.data_path)? != active.data_path
-        || !is_regular(&fs::symlink_metadata(active.data_path.join(DATABASE_NAME))?)
     {
+        return Err(invalid_pointer());
+    }
+    let resolved = dunce::canonicalize(&active.data_path).map_err(|error| {
+        active_profile_io(
+            root,
+            &active.data_path,
+            "resolve active profile directory",
+            error,
+        )
+    })?;
+    if resolved != active.data_path {
+        return Err(invalid_pointer());
+    }
+    let database = active.data_path.join(DATABASE_NAME);
+    let metadata = fs::symlink_metadata(&database).map_err(|error| {
+        active_profile_io(root, &database, "inspect active profile database", error)
+    })?;
+    if !is_regular(&metadata) {
         return Err(invalid_pointer());
     }
     let parent = active.data_path.parent().ok_or_else(invalid_pointer)?;
@@ -508,8 +645,15 @@ fn validate_active(root: &Path, active: &ActiveProfile) -> Result<()> {
         (Some(source), Some(receipt))
             if source.is_absolute()
                 && !source.starts_with(root)
-                && *receipt == parent.join("prepared.json")
-                && is_regular(&fs::symlink_metadata(receipt)?) => {}
+                && *receipt == parent.join("prepared.json") =>
+        {
+            let metadata = fs::symlink_metadata(receipt).map_err(|error| {
+                active_profile_io(root, receipt, "inspect profile migration receipt", error)
+            })?;
+            if !is_regular(&metadata) {
+                return Err(invalid_pointer());
+            }
+        }
         _ => return Err(invalid_pointer()),
     }
     Ok(())
@@ -591,7 +735,11 @@ mod tests {
             panic!("expected MultipleLegacyProfiles error, got {err:?}");
         };
         assert_eq!(candidates.len(), 2);
-        assert!(candidates.iter().all(|c| c.recognized && c.settings_count == 1));
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c.recognized && c.settings_count == 1)
+        );
 
         let chosen = initialize_isolated(&native_root, Some(&second), None)?;
         assert_eq!(chosen.source, Some(second));
@@ -606,6 +754,171 @@ mod tests {
         let fresh = initialize_fresh(&fresh_root)?;
         assert_eq!(fresh.source, None);
         assert_eq!(Store::open(&fresh.data_path)?.list_workspaces()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_profile_pointer_recovers_the_only_completed_generation() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("native");
+        let active = initialize_isolated(&root, None, None)?;
+        let project = fixture.path().join("project");
+        fs::create_dir(&project)?;
+        let workspace = {
+            let store = Store::open(&active.data_path)?;
+            {
+                let connection = store.connection()?;
+                crate::store::write_setting(&connection, "ui_locale", "en")?;
+            }
+            store.register_workspace(&project)?
+        };
+        let original = fs::read(active.data_path.join(DATABASE_NAME))?;
+        fs::remove_file(root.join(POINTER))?;
+        let owner = lock_profile_host(&active.data_path)?;
+        assert!(matches!(
+            initialize_isolated(&root, None, None),
+            Err(RuntimeError::ProfileLocked)
+        ));
+        assert!(!root.join(POINTER).exists());
+        drop(owner);
+
+        let recovered = initialize_isolated(&root, None, None)?;
+        assert_eq!(recovered, active);
+        assert_eq!(fs::read(active.data_path.join(DATABASE_NAME))?, original);
+        let store = Store::open(&recovered.data_path)?;
+        assert_eq!(store.setting("ui_locale")?.as_deref(), Some("en"));
+        assert_eq!(store.list_workspaces()?, vec![workspace]);
+        drop(store);
+        assert_eq!(initialize_isolated(&root, None, None)?, active);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_profile_pointer_preserves_completed_legacy_migration() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("native");
+        let legacy = fixture.path().join("legacy");
+        write_legacy_db(&legacy, "en")?;
+        let active = initialize_isolated(&root, Some(&legacy), None)?;
+        let receipt = fs::read(active.upgrade_receipt.as_ref().unwrap())?;
+        fs::remove_dir_all(&legacy)?;
+        fs::remove_file(root.join(POINTER))?;
+
+        let recovered = initialize_isolated(&root, None, None)?;
+        assert_eq!(recovered, active);
+        assert_eq!(
+            fs::read(recovered.upgrade_receipt.as_ref().unwrap())?,
+            receipt
+        );
+        assert_eq!(
+            Store::open(&recovered.data_path)?
+                .setting("ui_locale")?
+                .as_deref(),
+            Some("en")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_profile_pointer_rejects_a_migration_without_its_commit_receipt() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("native");
+        let legacy = fixture.path().join("legacy");
+        write_legacy_db(&legacy, "en")?;
+        let active = initialize_isolated(&root, Some(&legacy), None)?;
+        let database = active.data_path.join(DATABASE_NAME);
+        let original = fs::read(&database)?;
+        fs::remove_file(active.upgrade_receipt.as_ref().unwrap())?;
+        fs::remove_file(root.join(POINTER))?;
+        let entries = fs::read_dir(&root)?.count();
+
+        let error = initialize_isolated(&root, None, None).unwrap_err();
+        assert_eq!(error.code(), "CONFLICT");
+        assert!(error.to_string().contains("legacy migration is incomplete"));
+        assert!(!root.join(POINTER).exists());
+        assert_eq!(fs::read_dir(&root)?.count(), entries);
+        assert_eq!(fs::read(database)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_profile_pointer_does_not_choose_ambiguous_or_unfinished_generations() -> Result<()> {
+        for unfinished_update in [false, true] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().join("native");
+            let active = initialize_isolated(&root, None, None)?;
+            if unfinished_update {
+                fs::write(
+                    active
+                        .data_path
+                        .parent()
+                        .unwrap()
+                        .join("app-update-profile.json"),
+                    serde_json::to_vec(&active).unwrap(),
+                )?;
+            } else {
+                fs::create_dir(root.join("profile-another-generation"))?;
+            }
+            fs::remove_file(root.join(POINTER))?;
+            let before = fs::read(active.data_path.join(DATABASE_NAME))?;
+            let entries = fs::read_dir(&root)?.count();
+
+            let error = initialize_isolated(&root, None, None).expect_err(
+                "ambiguous or unfinished data must not be replaced by an empty profile",
+            );
+            assert_eq!(error.code(), "CONFLICT");
+            assert!(!root.join(POINTER).exists());
+            assert_eq!(fs::read_dir(&root)?.count(), entries);
+            assert_eq!(fs::read(active.data_path.join(DATABASE_NAME))?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_profile_pointer_preserves_damaged_or_missing_database() -> Result<()> {
+        for missing in [true, false] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().join("native");
+            let active = initialize_isolated(&root, None, None)?;
+            let database = active.data_path.join(DATABASE_NAME);
+            if missing {
+                fs::remove_file(&database)?;
+            } else {
+                fs::write(&database, b"damaged-but-preserve-these-bytes")?;
+            }
+            fs::remove_file(root.join(POINTER))?;
+            let entries = fs::read_dir(&root)?.count();
+
+            assert!(initialize_isolated(&root, None, None).is_err());
+            assert!(!root.join(POINTER).exists());
+            assert_eq!(fs::read_dir(&root)?.count(), entries);
+            if missing {
+                assert!(!database.exists());
+            } else {
+                assert_eq!(fs::read(&database)?, b"damaged-but-preserve-these-bytes");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_profile_missing_database_reports_the_component_without_resetting_data() -> Result<()>
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("native");
+        let active = initialize_isolated(&root, None, None)?;
+        let pointer = fs::read(root.join(POINTER))?;
+        fs::remove_file(active.data_path.join(DATABASE_NAME))?;
+
+        let error = initialize_isolated(&root, None, None).unwrap_err();
+        assert_eq!(error.code(), "NOT_FOUND");
+        assert!(
+            error.to_string().contains("active profile database"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(DATABASE_NAME), "{error}");
+        assert_eq!(fs::read(root.join(POINTER))?, pointer);
+        assert!(!active.data_path.join(DATABASE_NAME).exists());
         Ok(())
     }
 

@@ -89,6 +89,9 @@ docs/
 docs/*
 !docs/CHATGPT_LONG_SESSION.md
 !docs/USAGE_TH.md
+!docs/troubleshooting/
+docs/troubleshooting/*
+!docs/troubleshooting/STARTUP_AND_INSTALLATION.md
 !docs/PONYTAIL.md
 !docs/mcp/
 docs/mcp/*

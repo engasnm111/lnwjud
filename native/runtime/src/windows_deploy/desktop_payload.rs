@@ -334,7 +334,9 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
     use super::*;
-    use crate::windows_deploy::{STDIO_LAUNCHER, activate_stdio, stdio_launcher};
+    use crate::windows_deploy::{
+        PROCESS_TABLE_TEST_LOCK, STDIO_LAUNCHER, activate_stdio, stdio_launcher,
+    };
 
     fn manifest_bytes(schema: u32, files: &[(&str, &[u8])]) -> Vec<u8> {
         let entries: Vec<_> = files
@@ -417,6 +419,7 @@ mod tests {
 
     #[test]
     fn verified_native_release_launches_rust_stdio_and_retries_owned_cleanup() -> Result<()> {
+        let _process_table = PROCESS_TABLE_TEST_LOCK.lock().unwrap();
         let fixture = tempfile::tempdir()?;
         let release = "6.0.0-native";
         let root = fixture.path().join("install");
@@ -459,6 +462,7 @@ mod tests {
 
     #[test]
     fn pruning_a_superseded_slot_deletes_only_what_its_manifest_lists() -> Result<()> {
+        let _process_table = PROCESS_TABLE_TEST_LOCK.lock().unwrap();
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().join("install");
         let release = "6.0.0-a1b2c3d4e5f6-0fedcba98765";

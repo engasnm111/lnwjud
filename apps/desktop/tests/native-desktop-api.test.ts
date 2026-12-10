@@ -345,6 +345,43 @@ describe('the original renderer on the Rust desktop host', () => {
     })]);
   });
 
+  it('keeps startup usable when backup listing fails and clears the warning after retry', async () => {
+    let failed = true;
+    const secret = 'do-not-export-this-secret';
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') return snapshot;
+      if (command === 'getActivitySummary') return { auditEventCount: 2, recentAuditEvents: [], workLog: [], inFlight: [] };
+      if (command === 'listBackups') {
+        if (failed) throw new Error('NOT_FOUND: File operation failed (os error 2): ' + secret);
+        return [];
+      }
+      throw new Error('Optional request unavailable');
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then(value => value as T));
+
+    const degraded = await api.getDashboard();
+    expect(degraded.selectedWorkspace).toEqual(workspace);
+    expect(degraded.auditEventCount).toBe(2);
+    expect(degraded.backups).toEqual([]);
+    expect(degraded.backupListError).toContain('NOT_FOUND');
+    expect(degraded.backupListError).not.toContain(secret);
+
+    failed = false;
+    const recovered = await api.getDashboard();
+    expect(recovered.backupListError).toBeNull();
+    expect(recovered.selectedWorkspace).toEqual(workspace);
+  });
+
+  it('does not mask core snapshot errors as an optional backup listing warning', async () => {
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'snapshot') throw new Error('NOT_FOUND: active profile database is missing');
+      return [];
+    });
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then(value => value as T));
+    await expect(api.getDashboard()).rejects.toThrow('active profile database is missing');
+    expect(invoke.mock.calls.map(([command]) => command)).not.toContain('listBackups');
+  });
+
   it('projects saved destructive preferences instead of resetting the settings controls', async () => {
     const initial = nativeDashboard(snapshot).destructiveDeletePolicy;
     const policy = { ...initial, approvals: { ...initial.approvals, delete_file: true, git_rm: true, shell_rmdir: true } };

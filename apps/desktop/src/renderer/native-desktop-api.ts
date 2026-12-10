@@ -17,6 +17,7 @@ import {
   type WorkspaceSummary,
 } from '@lnwjud/ipc-contracts';
 import { confirmAction } from './confirm-action.js';
+import { diagnosticCode } from './features/shell/error-journal.js';
 import { copyTextToClipboard } from './clipboard.js';
 import { createTranslator } from './i18n/index.js';
 import { nativeDashboard, nativeInstallActivity, nativeMcpStatus, nativeTunnelStatus, type NativeDesktopSnapshot } from './native-desktop-state.js';
@@ -148,9 +149,17 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
   async function dashboard() {
     const current = await snapshot();
     const projected = nativeDashboard(current);
-    const [activity, backups, recovery, remoteMcp, processes] = await Promise.all([
+    const [activity, backupListing, recovery, remoteMcp, processes] = await Promise.all([
       request<Pick<DashboardSnapshot, 'auditEventCount' | 'recentAuditEvents' | 'workLog' | 'inFlight' | 'workLogSessions'>>('getActivitySummary'),
-      request<readonly BackupSummary[]>('listBackups'),
+      // Backup discovery is optional startup data: a broken legacy receipt must
+      // not hide an otherwise healthy dashboard or its recovery controls.
+      request<readonly BackupSummary[]>('listBackups')
+        .then(backups => ({ backups, backupListError: null }))
+        .catch((cause: unknown) => {
+          let code = 'UNCLASSIFIED';
+          try { code = diagnosticCode(cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : ''); } catch { /* Ignore hostile error getters. */ }
+          return { backups: [], backupListError: code + ': ' + createTranslator(current.locale)('error.backupListing') };
+        }),
       current.selectedWorkspaceId === null
         ? Promise.resolve({ trashRoot: null, trashItems: [], checkpoints: [] })
         : request<DashboardSnapshot['recovery']>('getRecoverySummary', { workspaceId: current.selectedWorkspaceId }).catch(() => ({ trashRoot: null, trashItems: [], checkpoints: [] })),
@@ -160,7 +169,7 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     const status: DashboardSnapshot = {
       ...projected,
       ...activity,
-      backups,
+      ...backupListing,
       recovery,
       // The host answers with its live Remote MCP status, which has no
       // dependency-version projection. Replacing the projected status wholesale

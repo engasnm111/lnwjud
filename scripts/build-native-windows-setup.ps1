@@ -9,6 +9,7 @@ param(
     [string] $Makensis,
     [ValidatePattern('^lnwjud-native-fixture-[0-9a-f]{32}$')][string] $FixtureId,
     [string] $FixtureInstallFolder,
+    [ValidateSet('CurrentUser', 'AllUsers')][string] $FixtureScope = 'CurrentUser',
     [switch] $Trial,
     [switch] $LocalDevelopment,
     [switch] $PortableOnly
@@ -21,6 +22,9 @@ if ([bool]$FixtureId -ne [bool]$FixtureInstallFolder) {
 }
 if ($PSCmdlet.ParameterSetName -eq 'Preview' -and -not $FixtureId) {
     throw 'A standalone preview executable is only accepted for an isolated setup fixture.'
+}
+if ($FixtureScope -eq 'AllUsers' -and -not $FixtureId) {
+    throw 'FixtureScope only applies to an isolated setup fixture.'
 }
 if ($FixtureId -and ($Trial -or $LocalDevelopment)) {
     throw 'Choose an isolated fixture, a local trial, or a local development package.'
@@ -185,6 +189,7 @@ if ($containment) {
 }
 if ($FixtureId) {
     $arguments += @("/DPRODUCT_ID=$FixtureId", "/DFIXTURE_INSTALL_DIR=$install")
+    if ($FixtureScope -eq 'AllUsers') { $arguments += '/DFIXTURE_ALL_USERS=1' }
 }
 if ($Trial) {
     $arguments += @('/DTRIAL_BUILD=1')
