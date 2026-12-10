@@ -461,6 +461,17 @@ With Full Bypass OFF, the **AI Destructive Actions** setting is deliberately nar
 - No inbound firewall rule or public lnwjud MCP port is required for Secure MCP
   Tunnel.
 
+## Native Windows build outputs
+
+The canonical `scripts/package-windows.ps1` wrapper for the current native Windows source writes these files by default:
+
+```text
+apps/desktop/dist/installers/lnwjud-Setup-6.0.6.exe
+apps/desktop/dist/installers/lnwjud-Portable-6.0.6.exe
+```
+
+See [Windows packaging](docs/development/PACKAGING_WINDOWS.md) for prerequisites and the supported production and local-development commands.
+
 ## Build the TypeScript/Electron compatibility reference
 
 The commands in this section exercise the retained TypeScript/Electron implementation from a separate source checkout. Native Tauri release packaging follows the [native Windows packaging guide](docs/development/PACKAGING_WINDOWS.md) and the target-native jobs in the [release process](docs/development/RELEASE_PROCESS.md).
