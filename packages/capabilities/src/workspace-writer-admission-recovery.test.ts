@@ -184,6 +184,10 @@ async function fixture(): Promise<FixtureContext> {
   // admission must select the Windows proof path even on a macOS CI host.
   const admission = new SharedManagedWriterAdmission(taskDirectory, mock.authority, 'win32');
   const store = new DurableShellTaskStore(taskDirectory, { windowsNativeAuthority: mock.authority });
+  // Initialize the reservation index before creating task directories. Previously
+  // acquiring a workspace lease initialized it as an incidental side effect.
+  // A late initialization imports a fixture task as an unbound legacy marker.
+  await (store as unknown as { activeIndex: { initialize(): Promise<void> } }).activeIndex.initialize();
   const backend = new ShellCapabilityBackend({
     allowedRoots: [root],
     taskStateDirectory: taskDirectory,

@@ -109,6 +109,7 @@ const RELEASE_NOTES: readonly ReleaseNote[] = [
     { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
       { id: 'workspace-writer-removal', titleKey: 'whatsNew.607.writerRemoval.title', descriptionKey: 'whatsNew.607.writerRemoval.description', badge: 'improved' },
       { id: 'setup-finish-launch', titleKey: 'whatsNew.607.setupLaunch.title', descriptionKey: 'whatsNew.607.setupLaunch.description', badge: 'fixed' },
+      { id: 'remote-mcp-403', titleKey: 'whatsNew.607.remoteMcp403.title', descriptionKey: 'whatsNew.607.remoteMcp403.description', badge: 'fixed' },
     ] },
   ] },
   { version: patch606Release.version, categories: [

@@ -346,7 +346,7 @@ fn unauthorized(origin: Option<&String>) -> Response {
 }
 async fn authorize_mcp(
     State(state): State<Arc<GatewayState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if request.headers().contains_key(header::ORIGIN) {
@@ -361,6 +361,37 @@ async fn authorize_mcp(
         .map(|(_, value)| value);
     if let (Some(origin), Some(value)) = (state.active_origin(), value) {
         if state.store.valid_access(origin, value) {
+            // Tunnel providers may preserve the HTTPS public Host instead of
+            // rewriting it to loopback. Only normalize the exact verified
+            // gateway hostname after OAuth validation. All other hosts still
+            // pass through rmcp's default DNS-rebinding protection.
+            let public_host = origin.strip_prefix("https://").unwrap_or("");
+            let matches_public = |authority: &str| {
+                !public_host.is_empty()
+                    && (authority.eq_ignore_ascii_case(public_host)
+                        || authority
+                            .strip_suffix(":443")
+                            .is_some_and(|host| host.eq_ignore_ascii_case(public_host)))
+            };
+            let hosts = request.headers().get_all(header::HOST);
+            let mut values = hosts.iter();
+            let host = values.next();
+            if values.next().is_some() {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let uri_authority = request.uri().authority();
+            let public_request = match host {
+                Some(value) => value.to_str().is_ok_and(matches_public),
+                None => uri_authority.is_some_and(|authority| matches_public(authority.as_str())),
+            };
+            if public_request {
+                if uri_authority.is_some_and(|authority| !matches_public(authority.as_str())) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                request
+                    .headers_mut()
+                    .insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+            }
             return next.run(request).await;
         }
     }
@@ -524,7 +555,7 @@ async fn approve(State(state): State<Arc<GatewayState>>, request: Request) -> Re
             html_escape(origin),
             p.csrf
         );
-        return (StatusCode::OK,[(header::CONTENT_TYPE,"text/html; charset=utf-8"),(header::CACHE_CONTROL,"no-store"),(header::CONTENT_SECURITY_POLICY,"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),(header::REFERRER_POLICY,"no-referrer"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],html).into_response();
+        return (StatusCode::OK,[(header::CONTENT_TYPE,"text/html; charset=utf-8"),(header::CACHE_CONTROL,"no-store"),(header::CONTENT_SECURITY_POLICY,"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),(header::REFERRER_POLICY,"same-origin"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],html).into_response();
     }
     if request.method() != Method::POST
         || request
@@ -579,6 +610,20 @@ mod tests {
     use crate::{files::WorkspaceFiles, store::Store};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use sha2::{Digest, Sha256};
+    // Streamable HTTP may return JSON or an SSE event stream for session calls.
+    async fn rpc_response(response: reqwest::Response, id: u64) -> Value {
+        let body = response.text().await.unwrap();
+        if let Ok(message) = serde_json::from_str::<Value>(&body) {
+            assert_eq!(message["id"], id, "{message}");
+            return message;
+        }
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+            .find(|message| message["id"] == id)
+            .unwrap_or_else(|| panic!("Missing JSON-RPC response {id}: {body}"))
+    }
+
     #[tokio::test]
     async fn gateway_enforces_local_consent_pkce_and_revocation() -> Result<()> {
         let profile = tempfile::tempdir()?;
@@ -652,14 +697,15 @@ mod tests {
                 .as_u16(),
             403
         );
-        let html = client
-            .get(&approval)
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+        let approval_page = client.get(&approval).send().await.unwrap();
+        assert_eq!(approval_page.status().as_u16(), 200);
+        // Chromium's form POST retains its same-origin Origin header with
+        // this policy; no-referrer would instead serialize Origin as null.
+        assert_eq!(
+            approval_page.headers()[header::REFERRER_POLICY],
+            "same-origin"
+        );
+        let html = approval_page.text().await.unwrap();
         let csrf = html
             .split("name=\"csrf\" value=\"")
             .nth(1)
@@ -667,6 +713,34 @@ mod tests {
             .split('"')
             .next()
             .unwrap();
+        for rejected_origin in ["null", "https://evil.invalid"] {
+            assert_eq!(
+                client
+                    .post(&approval)
+                    .header("origin", rejected_origin)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(format!("csrf={csrf}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+        }
+        assert_eq!(
+            client
+                .post(&approval)
+                .header("origin", &gateway.state.local)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body("csrf=wrong")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            403
+        );
         let response = client
             .post(&approval)
             .header("origin", &gateway.state.local)
@@ -701,8 +775,119 @@ mod tests {
         assert_eq!(token_response.status().as_u16(), 200);
         let tokens: Value = serde_json::from_slice(&token_response.bytes().await.unwrap()).unwrap();
         let access = tokens["access_token"].as_str().unwrap();
-        let response=client.post(&mcp).bearer_auth(access).header("content-type","application/json").header("accept","application/json, text/event-stream").body(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}).to_string()).send().await.unwrap();
+        let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}).to_string();
+        let public_host = origin.strip_prefix("https://").unwrap();
+        let request = |host: &str| {
+            client
+                .post(&mcp)
+                .header("host", host)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(initialize.clone())
+        };
+        assert_eq!(
+            request(public_host).send().await.unwrap().status().as_u16(),
+            401
+        );
+        for rejected_host in [
+            "evil.invalid".to_owned(),
+            format!("{public_host}.evil.invalid"),
+            format!("{public_host}:8443"),
+        ] {
+            assert_eq!(
+                request(&rejected_host)
+                    .bearer_auth(access)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+        }
+        assert_eq!(
+            request(public_host)
+                .header("origin", "https://evil.invalid")
+                .bearer_auth(access)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            403
+        );
+        let response = request(public_host)
+            .bearer_auth(access)
+            .header("x-forwarded-host", public_host)
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status().as_u16(), 200);
+        let session = response.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let notification = client
+            .post(&mcp)
+            .bearer_auth(access)
+            .header("host", public_host)
+            .header("mcp-session-id", &session)
+            .header("mcp-protocol-version", "2025-11-25")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notification.status().as_u16(), 202);
+        let listing = client
+            .post(&mcp)
+            .bearer_auth(access)
+            .header("host", public_host)
+            .header("mcp-session-id", &session)
+            .header("mcp-protocol-version", "2025-11-25")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listing.status().as_u16(), 200);
+        let listing = rpc_response(listing, 2).await;
+        assert!(
+            listing["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+        let called = client
+            .post(&mcp)
+            .bearer_auth(access)
+            .header("host", public_host)
+            .header("mcp-session-id", &session)
+            .header("mcp-protocol-version", "2025-11-25")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(called.status().as_u16(), 200);
+        let called = rpc_response(called, 3).await;
+        assert!(called.get("error").is_none(), "{called}");
+        assert!(called["result"].is_object(), "{called}");
+        assert_ne!(called["result"]["isError"], true, "{called}");
+        let loopback = gateway.local_url.strip_prefix("http://").unwrap();
+        assert_eq!(
+            request(loopback)
+                .bearer_auth(access)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
         gateway.reset()?;
         assert_eq!(
             client

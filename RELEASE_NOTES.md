@@ -6,6 +6,7 @@ Release history is maintained here for release authoring; the [README](README.md
 
 - **Remove Workspace Writer Lease.** Remove the four lease MCP tools and writer proof input, eliminate persistent lease admission and stale migrated writer records from the native runtime, and stop the TypeScript compatibility gateway from requiring workspace lease ownership. File permission, workspace boundaries, and checks for actual active operations remain independent.
 - **Launch lnwjud after interactive Windows Setup.** The Finish page selects Run lnwjud by default, including machine-wide installs; silent updates retain their own relaunch path.
+- **Fix Remote MCP OAuth approval and authenticated tunnel HTTP 403 ([#295](https://github.com/engasnm111/lnwjud/issues/295)).** Use a same-origin referrer policy on the local approval form and normalize only the verified active public Host after OAuth authentication; preserve CSRF, Origin and DNS-rebinding checks.
 - **ไทย** เพิ่มการเปิด lnwjud อัตโนมัติเมื่อกด Finish หลังติดตั้ง Windows และนำระบบ Workspace Writer Lease ออก ไม่ต้องขอหรือต่ออายุ lease และไม่ต้องส่ง writer proof เมื่อใช้ MCP; ข้อมูล lease ที่ค้างจากรุ่นเก่าไม่ขัดขวางการทำงานของ native runtime อีกต่อไป
 
 ### What's new in v6.0.6

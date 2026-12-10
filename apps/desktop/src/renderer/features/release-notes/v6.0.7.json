@@ -20,6 +20,16 @@
         "title": "Launch lnwjud from Windows Setup",
         "description": "The Finish page opens lnwjud by default using the interactive user context; silent updates retain their existing relaunch flow."
       }
+    },
+    "remoteMcp403": {
+      "th": {
+        "title": "แก้ Remote MCP ผ่าน ngrok ที่ตอบ HTTP 403",
+        "description": "แก้การอนุมัติ OAuth ใน Chrome/Edge และการเรียก MCP ผ่านโดเมน tunnel ที่กำลังใช้งาน โดยยังตรวจ Bearer token, CSRF, Origin และป้องกัน DNS rebinding"
+      },
+      "en": {
+        "title": "Fix Remote MCP HTTP 403 through ngrok",
+        "description": "Restore OAuth approval in Chrome/Edge and authenticated MCP calls through the active tunnel hostname while preserving Bearer token, CSRF, Origin, and DNS-rebinding checks (issue #295)."
+      }
     }
   }
 }
