@@ -16,7 +16,7 @@ Choosing **Set up later / ไว้ทีหลัง** only dismisses the autom
 2. เปิดหน้า API Keys สร้าง Runtime API key ที่มีสิทธิ์ Tunnels Read + Use แล้ววางใน lnwjud. คีย์เต็มจะแสดงจาก OpenAI เพียงครั้งเดียว.
 3. กด **ตั้งค่าและตรวจสอบ** ให้ lnwjud ใช้ `tunnel-client` ที่มากับโปรแกรมเพื่อสร้าง local profile และตรวจสอบการเชื่อมต่อ. สำหรับการตั้งค่าครั้งแรก ขั้นตอนนี้จะเตรียม Persistent Tunnel Runtime ไว้แต่ยังไม่สั่งเริ่มทำงาน จึงไม่ชนกับปุ่ม **Start Tunnel** ในขั้นตอนถัดไป.
 4. กด **Start Tunnel**. lnwjud จะถือว่าขั้นตอนฝั่งเครื่องเสร็จเมื่อสถานะจริงกลับมาเป็น Running เท่านั้น และจะ reconnect Tunnel ID เดิมอัตโนมัติเมื่อจำเป็น.
-5. เปิด ChatGPT Plugins. หากยังไม่เปิด Developer mode ให้ไปที่ **Settings > Security and login > Developer mode**, เพิ่ม connection, เลือก **Tunnel**, แล้วเลือกหรือวาง Tunnel ID.
+5. เปิด ChatGPT บนเว็บ → **Plugins → + → Add custom MCP server** เลือก **Tunnel** แล้วเลือกหรือวาง Tunnel ID เลือก **No authentication** สำหรับ Runtime API key ยืนยันคำเตือน กด **Create as a plugin** และ **Install**; หาก workspace ยังใช้ Apps เดิม ให้ทำตามขั้นตอน Developer mode เมื่อจำเป็น
 
 ### English
 
@@ -24,7 +24,7 @@ Choosing **Set up later / ไว้ทีหลัง** only dismisses the autom
 2. Open API Keys, create a Runtime API key with Tunnels Read + Use, and paste it into lnwjud. OpenAI displays the full secret only once.
 3. Select **Configure and check**. lnwjud uses the bundled `tunnel-client` to create the local profile and validate the connection. On first-time setup this arms the Persistent Tunnel Runtime but leaves it stopped, so it cannot race or conflict with the explicit **Start Tunnel** action in the next step.
 4. Select **Start Tunnel**. Local setup is considered complete only after the real status returns Running. lnwjud reconnects the same Tunnel ID automatically when required.
-5. Open ChatGPT Plugins. If Developer mode is off, go to **Settings > Security and login > Developer mode**, add a connection, choose **Tunnel**, then select or paste the Tunnel ID.
+5. Open ChatGPT web → **Plugins → + → Add custom MCP server**, choose **Tunnel**, select or paste the Tunnel ID, choose **No authentication** for the Runtime API key setup, confirm the warning, select **Create as a plugin**, and **Install**. For legacy Apps workspaces, follow their Developer mode setup when required.
 
 ## Official pages opened by the guide
 

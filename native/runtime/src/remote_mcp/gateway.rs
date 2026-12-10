@@ -516,6 +516,58 @@ fn html_escape(value: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
+// Only the already validated ChatGPT callback origin is allowed for the
+// browser's post-approval redirect. Chromium also enforces form-action on
+// redirected form submissions. The CSS nonce is independent of the CSRF token.
+fn approval_page(status: StatusCode, title: &str, body: &str, allow_form: bool) -> Response {
+    let Ok(nonce) = token() else {
+        return unavailable();
+    };
+    let form_action = if allow_form {
+        "'self' https://chatgpt.com"
+    } else {
+        "'none'"
+    };
+    let policy = format!(
+        "default-src 'none'; style-src 'nonce-{nonce}'; form-action {form_action}; base-uri 'none'; frame-ancestors 'none'"
+    );
+    let html = format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{} · lnwjud</title><style nonce="{}">{}</style></head><body><main><div class="brand"><div class="mark" aria-hidden="true">L</div><div><strong>lnwjud</strong><span class="eyebrow">Secure local authorization</span></div></div><h1>{}</h1>{body}</main></body></html>"#,
+        html_escape(title),
+        nonce,
+        include_str!("approval.css"),
+        html_escape(title),
+    );
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, policy.as_str()),
+            (header::REFERRER_POLICY, "same-origin"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        html,
+    )
+        .into_response()
+}
+fn approval_expired() -> Response {
+    approval_page(
+        StatusCode::GONE,
+        "Connection request expired",
+        "<p>This local approval request has expired or was already used.</p><p>Keep lnwjud and Remote MCP running on this computer, then return to ChatGPT and start a new connection.</p>",
+        false,
+    )
+}
+fn approval_denied() -> Response {
+    approval_page(
+        StatusCode::FORBIDDEN,
+        "Connection request blocked",
+        "<p>The request did not match this local approval session. No access was granted.</p><p>Open ChatGPT in a regular browser on the computer running lnwjud and start a new connection. Do not reuse an old approval link.</p>",
+        false,
+    )
+}
 async fn approve(State(state): State<Arc<GatewayState>>, request: Request) -> Response {
     // A public reverse proxy must never be able to route the approval endpoint.
     let authority = state.local.strip_prefix("http://").unwrap_or("");
@@ -527,7 +579,7 @@ async fn approve(State(state): State<Arc<GatewayState>>, request: Request) -> Re
         || request.headers().contains_key("forwarded")
         || request.headers().contains_key("x-forwarded-host")
     {
-        return StatusCode::FORBIDDEN.into_response();
+        return approval_denied();
     }
     let id = request
         .uri()
@@ -536,7 +588,12 @@ async fn approve(State(state): State<Arc<GatewayState>>, request: Request) -> Re
         .unwrap_or("")
         .to_owned();
     if id.len() != 43 {
-        return StatusCode::NOT_FOUND.into_response();
+        return approval_page(
+            StatusCode::NOT_FOUND,
+            "Connection request not found",
+            "<p>Return to ChatGPT and start a new connection on this computer.</p>",
+            false,
+        );
     }
     if request.method() == Method::GET {
         let Some(origin) = state.active_origin() else {
@@ -546,16 +603,16 @@ async fn approve(State(state): State<Arc<GatewayState>>, request: Request) -> Re
             return unavailable();
         };
         let Some(p) = pending.get(&id).filter(|p| p.expires > Instant::now()) else {
-            return StatusCode::GONE.into_response();
+            return approval_expired();
         };
-        let html = format!(
-            "<!doctype html><meta charset=\"utf-8\"><title>Approve lnwjud connection</title><h1>Approve ChatGPT connection?</h1><p>Only approve a connection you initiated.</p><p>Client: {}</p><p>Callback: {}</p><p>Remote MCP: {}</p><form method=\"post\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Approve connection</button></form><p>Close this tab to deny.</p>",
+        let body = format!(
+            r#"<p>Allow ChatGPT to connect to lnwjud on this computer.</p><div class="notice">Only approve a connection you initiated. This request is valid for 60 seconds.</div><dl><dt>Client</dt><dd>{}</dd><dt>Callback</dt><dd><code>{}</code></dd><dt>Remote MCP</dt><dd><code>{}</code></dd></dl><form method="post"><input type="hidden" name="csrf" value="{}"><button type="submit">Approve connection</button></form><p class="foot">Close this tab to deny the request. You will return to ChatGPT after approval.</p>"#,
             html_escape(p.auth.name.as_deref().unwrap_or("ChatGPT")),
             html_escape(&p.auth.redirect),
             html_escape(origin),
-            p.csrf
+            html_escape(&p.csrf)
         );
-        return (StatusCode::OK,[(header::CONTENT_TYPE,"text/html; charset=utf-8"),(header::CACHE_CONTROL,"no-store"),(header::CONTENT_SECURITY_POLICY,"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),(header::REFERRER_POLICY,"same-origin"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],html).into_response();
+        return approval_page(StatusCode::OK, "Approve ChatGPT connection?", &body, true);
     }
     if request.method() != Method::POST
         || request
@@ -564,11 +621,18 @@ async fn approve(State(state): State<Arc<GatewayState>>, request: Request) -> Re
             .and_then(|v| v.to_str().ok())
             != Some(state.local.as_str())
     {
-        return StatusCode::FORBIDDEN.into_response();
+        return approval_denied();
     }
     let params = match request_params(request, false).await {
         Ok(v) => v,
-        Err(e) => return oauth_error(e),
+        Err(e) => {
+            return approval_page(
+                oauth_error(e).status(),
+                "Invalid approval request",
+                "<p>Return to ChatGPT and start a new connection.</p>",
+                false,
+            );
+        }
     };
     let Some(origin) = state.active_origin() else {
         return unavailable();
@@ -577,17 +641,22 @@ async fn approve(State(state): State<Arc<GatewayState>>, request: Request) -> Re
         return unavailable();
     };
     let Some(p) = pending.get(&id).filter(|p| p.expires > Instant::now()) else {
-        return StatusCode::GONE.into_response();
+        return approval_expired();
     };
     if !bool::from(p.csrf.as_bytes().ct_eq(param(&params, "csrf").as_bytes())) {
-        return StatusCode::FORBIDDEN.into_response();
+        return approval_denied();
     }
     let Some(p) = pending.remove(&id) else {
-        return StatusCode::GONE.into_response();
+        return approval_expired();
     };
     match state.store.code(origin, &p.auth, true) {
         Ok(v) => redirect(&v),
-        Err(e) => oauth_error(e),
+        Err(e) => approval_page(
+            oauth_error(e).status(),
+            "Connection could not be approved",
+            "<p>Return to lnwjud to check Remote MCP status, then retry from ChatGPT.</p>",
+            false,
+        ),
     }
 }
 async fn exchange(State(state): State<Arc<GatewayState>>, request: Request) -> Response {
@@ -705,6 +774,16 @@ mod tests {
             approval_page.headers()[header::REFERRER_POLICY],
             "same-origin"
         );
+        // The browser must be able to follow the POST redirect to the exact
+        // supported ChatGPT origin, without permitting arbitrary form targets.
+        let csp = approval_page.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            csp.split("; ")
+                .find(|directive| directive.starts_with("form-action ")),
+            Some("form-action 'self' https://chatgpt.com")
+        );
         let html = approval_page.text().await.unwrap();
         let csrf = html
             .split("name=\"csrf\" value=\"")
@@ -741,17 +820,33 @@ mod tests {
                 .as_u16(),
             403
         );
-        let response = client
-            .post(&approval)
-            .header("origin", &gateway.state.local)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(format!("csrf={csrf}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status().as_u16(), 302);
-        let destination =
-            reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+        let destination = if std::env::var_os("LNWJUD_OAUTH_BROWSER_SMOKE").is_some() {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/test-native-oauth-browser.mjs");
+            let output = tokio::process::Command::new("node")
+                .arg(script)
+                .arg(&approval)
+                .arg(callback)
+                .output()
+                .await?;
+            assert!(
+                output.status.success(),
+                "Browser approval failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            reqwest::Url::parse(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap()
+        } else {
+            let response = client
+                .post(&approval)
+                .header("origin", &gateway.state.local)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(format!("csrf={csrf}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 302);
+            reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap()
+        };
         let code = destination
             .query_pairs()
             .find(|(k, _)| k == "code")

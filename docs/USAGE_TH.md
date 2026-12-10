@@ -96,8 +96,12 @@ Portable ของ lnwjud ตั้งแต่ **v6.0.2** หมายถึง
 2. ดูสถานะ ngrok ก่อน: ถ้าขึ้น **READY / ✓ ngrok พร้อมใช้งาน** แปลว่า lnwjud ตรวจ binary ด้วย `ngrok version` แล้ว ไม่ต้องติดตั้งซ้ำ. ถ้ายังเป็น **NOT READY** หน้า Settings จะแสดงวิธีติดตั้งที่รองรับตาม host เท่านั้น: Windows ใช้ช่องทาง Microsoft Store/WinGet, macOS สามารถใช้ Homebrew เมื่อ Homebrew พร้อม, ส่วน Linux หรือ host ที่ lnwjud ไม่มีวิธีติดตั้งอัตโนมัติที่พิสูจน์แล้วจะซ่อนปุ่ม auto-install และเปิดลิงก์ดาวน์โหลด ngrok ทางการแทน. lnwjud ไม่เอา binary ของ OS/architecture อื่นมาติดตั้งข้ามระบบและไม่แอบใช้ `sudo`/แก้ package repository ให้เอง
 3. เปิดหน้า ngrok Authtoken จากปุ่มใน lnwjud แล้ววาง token ครั้งเดียว; lnwjud เก็บ token ผ่าน secure storage ของ host (Windows DPAPI / macOS Keychain / system keyring ที่รองรับบน Linux) และส่งให้ process ผ่าน `NGROK_AUTHTOKEN` เท่านั้น ไม่ใส่ใน command line หรือ config plaintext. ถ้า secure storage ของ host ใช้งานไม่ได้ ระบบจะ fail closed แทนการลดระดับไปเก็บ plaintext
 4. กด **Start Remote MCP**
-5. เมื่อสถานะเป็น RUNNING ให้กด **Copy MCP URL**. ถ้าสร้างแอปส่วนตัวใน ChatGPT ให้เปิด **Plugins → + → URL ของเซิร์ฟเวอร์** แล้ววาง URL `https://...ngrok.app/mcp` (รวม `/mcp`) เลือก **OAuth**. ใน **การตั้งค่า OAuth ขั้นสูง** ให้เลือก **Dynamic Client Registration (DCR)** แทน **User-Defined OAuth Client**; lnwjud มีระบบออก Client ID ให้อัตโนมัติ จึงไม่ต้องกรอก OAuth client ID/secret หรือ URL ต่าง ๆ ด้วยมือ. สำหรับ ChatGPT Business ให้ Admin/Owner สร้างแอปใน Workspace Settings → Apps แล้ว Publish ให้สมาชิก
-6. เมื่อเชื่อมครั้งแรก ChatGPT จะพาเบราว์เซอร์ไปยังหน้ารับรองของ lnwjud บน `127.0.0.1`; ตรวจชื่อ ChatGPT และ callback แล้วกด **Approve connection** หนึ่งครั้ง จากนั้นระบบจะกลับไปยัง ChatGPT และใช้งานต่อได้. ต้องเปิด lnwjud บนเครื่องเดียวกับเบราว์เซอร์ที่รับรอง. หากหน้ารับรองไม่เปิด ให้ตรวจว่า Remote MCP ยัง RUNNING และลองเชื่อมใหม่. public ngrok endpoint ใช้ localhost ticket นี้แทนไม่ได้; OAuth client ที่ไม่ตรง callback ที่รองรับจะถูกปฏิเสธแบบ fail closed ด้วย `403 access_denied`
+5. เมื่อสถานะเป็น RUNNING ให้กด **Copy MCP URL**. เปิด **ChatGPT บนเว็บ → Plugins → + → Add custom MCP server** ตั้งชื่อปลั๊กอิน แล้ววาง Server URL แบบ HTTPS ที่ลงท้าย `/mcp`. เลือก **OAuth** และ **Dynamic Client Registration (DCR)** เมื่อมีตัวเลือกขั้นสูง (ไม่ต้องกรอก OAuth client ID/secret เองและไม่เลือก CIMD). ยืนยันคำเตือน กด **Create as a plugin** แล้ว **Install**. Workspace ที่ยังใช้ Apps แบบเดิมให้ผู้มีสิทธิ์ Create/Scan Tools/Publish และสมาชิกกด Connect ตามเมนูเดิม
+6. เมื่อ ChatGPT ขออนุมัติ OAuth ให้ใช้เบราว์เซอร์บนเครื่องเดียวกับ lnwjud ที่เปิด Remote MCP อยู่ ตรวจชื่อ client, callback และ Remote MCP บนหน้า `127.0.0.1` แล้วกด **Approve connection** ก่อนหมดอายุ ระบบจะ redirect กลับ ChatGPT ไม่ต้องกรอกรหัส. การขอ authorization code ใหม่ต้องยืนยัน แต่ refresh grant ที่ยังใช้ได้ต่ออายุโดยไม่ต้องกดอีก
+7. หากเจอ HTTP 403 หรือ request หมดอายุ ให้ตรวจ Remote MCP ยัง RUNNING แล้วเริ่มเชื่อมใหม่จาก ChatGPT บนเครื่องเดิม ไม่ต้องเปิด approval port ออก Internet หรือปิดการป้องกันของเบราว์เซอร์. หากยังไม่สำเร็จ ให้ดู Live Logs และแจ้ง error โดยปิดบังข้อมูลลับ
+8. เมื่อ Install และ Connect สำเร็จ เลือก `@lnwjud` ในแชทที่รองรับ แล้วลองเรียก `workspace_list` แบบอ่านอย่างเดียว; หลังอัปเดต tools ให้ Refresh connection จากหน้ารายละเอียด Plugins
+
+[คู่มือสร้าง custom MCP plugin ปัจจุบันของ OpenAI](https://developers.openai.com/api/docs/guides/custom-mcp-server) · [วิธีสร้าง Custom App สำหรับหน้าจอเดิม](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
 
 ตั้งแต่ v4.62.0 **ไม่ต้องซื้อหรือจดโดเมนเองเพื่อให้ Public MCP URL คงที่**: บัญชี ngrok มี development domain ที่ระบบกำหนดให้ และเมื่อ lnwjud เปิด Remote MCP สำเร็จครั้งแรก lnwjud จะจำ HTTPS origin นั้นไว้ใน encrypted Remote MCP state. ครั้งถัดไป/หลังอัปเดต lnwjud จะส่ง origin เดิมกลับให้ ngrok ผ่าน `--url` และจะหยุดพร้อมแจ้งเตือนแทนการเปลี่ยน URL ของ ChatGPT แบบเงียบ ๆ หาก ngrok ไม่สามารถใช้ URL เดิมได้. Custom domain ยังเป็นทางเลือกเสริม ไม่ใช่ข้อบังคับ. ถ้าตั้งใจเปลี่ยนบัญชี ngrok หรือโดเมน ให้บันทึก ngrok Authtoken ใหม่หนึ่งครั้งเพื่อ reset URL ที่จำไว้ แล้ว Start Remote MCP เพื่อเรียนรู้ URL ใหม่
 
@@ -193,13 +197,12 @@ Runtime key ถูกเก็บด้วย secure storage ของระบ�
 
 ## 5. เชื่อม lnwjud เข้ากับ ChatGPT
 
-1. เปิด Developer mode ของ ChatGPT ถ้า plan/workspace รองรับ
-2. เปิดหน้า Plugins/Connections
-3. เพิ่ม connection ใหม่
-4. เลือก Connection แบบ **Tunnel**
-5. เลือก Tunnel ที่สร้างไว้ หรือใส่ `tunnel_id`
-6. หากใช้ Runtime API key สำหรับ Tunnel ใน lnwjud ให้เลือก **ไม่มีการยืนยันตัวตน** ในฟอร์ม ChatGPT แล้วสร้างแอป MCP; Runtime API key ใช้ยืนยันตัวตนระหว่าง tunnel-client กับ OpenAI อยู่แล้ว ไม่ใช่ OAuth client ID ของแอป MCP
-7. ตรวจว่าเห็น tools ของ lnwjud หาก ChatGPT แจ้ง `Invalid MCP tool schema` ให้อัปเดต lnwjud เป็น v5.6.4 หรือใหม่กว่า
+1. เปิด **ChatGPT บนเว็บ → Plugins → + → Add custom MCP server**
+2. ตั้งชื่อปลั๊กอิน เช่น `lnwjud` และเลือก Connection แบบ **Tunnel**
+3. เลือก Tunnel ที่สร้างไว้ หรือใส่ `tunnel_id` ตามที่ฟอร์มรองรับ
+4. หากใช้ Runtime API key สำหรับ Tunnel ใน lnwjud ให้เลือก **No authentication** ในฟอร์ม ChatGPT; Runtime API key ใช้ยืนยันระหว่าง tunnel-client กับ OpenAI ไม่ใช่ OAuth client secret
+5. ยืนยันคำเตือน กด **Create as a plugin** แล้ว **Install**. ถ้า workspace ยังใช้เมนู Apps แบบเดิม ให้เปิด Developer mode เฉพาะเมื่อจำเป็นตามสิทธิ์ของ workspace และทำขั้นตอนสร้าง/เผยแพร่เดิม
+6. เปิดแชทที่รองรับ เลือก `@lnwjud` และเรียก `workspace_list` แบบอ่านอย่างเดียว. หลังอัปเดต tools ให้ Refresh connection ที่หน้ารายละเอียด Plugins
 
 หน้า admin ของ tunnel-client ใช้ `http://127.0.0.1:<พอร์ตปัจจุบัน>/ui` ซึ่งพอร์ตเปลี่ยนได้ทุกครั้งที่ runtime เริ่มใหม่ ดู URL ของ runtime ที่กำลังรันจาก **Settings → Persistent Tunnel Runtime → Tunnel admin UI** หรือบรรทัด `WEB UI` ล่าสุดใน Tunnel Live Logs; อย่าใช้ `/ui` บนพอร์ต Local MCP (`/mcp`) หรือ URL จาก log รอบเก่า
 

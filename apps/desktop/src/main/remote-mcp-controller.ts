@@ -5,6 +5,7 @@ import { copyFile, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import type { InstallOperationPhase, RemoteMcpStatus, RemoteMcpTransport } from '@lnwjud/ipc-contracts';
 import type { SecretProtector } from '@lnwjud/shared';
+import { sendBrowserPage } from './browser-page.js';
 
 export type TokenEndpointAuthMethod = 'none' | 'client_secret_post';
 
@@ -612,7 +613,7 @@ export class RemoteMcpController {
       return;
     }
     if (request.method === 'GET' && url.pathname === '/') {
-      html(response, 200, '<h1>lnwjud Remote MCP</h1><p>OAuth-protected MCP endpoint is online.</p>');
+      sendBrowserPage(response, 200, 'lnwjud Remote MCP', '<p>OAuth-protected MCP endpoint is online.</p><p>Use the MCP URL shown in lnwjud Settings to connect from ChatGPT.</p>');
       return;
     }
     response.statusCode = 404;
@@ -706,31 +707,28 @@ export class RemoteMcpController {
       void (async (): Promise<void> => {
         const url = new URL(request.url ?? '/', 'http://127.0.0.1');
         if (url.pathname !== approvalPath || (request.method !== 'GET' && request.method !== 'POST')) {
-          response.statusCode = 404;
-          response.end('Not found');
+          sendBrowserPage(response, 404, 'Connection request not found', '<p>Return to ChatGPT and start a new connection on this computer.</p>');
           return;
         }
         if (consumed || generation !== this.authorizationGeneration) {
-          response.statusCode = 410;
-          response.end('Approval expired');
+          sendBrowserPage(response, 410, 'Approval expired', '<p>This request has expired or has already been used. Return to ChatGPT and start a new connection.</p>');
           return;
         }
         const client = this.clients.get(input.clientId);
         if (client === undefined || !isRecognizedChatGptClient(client) || !client.redirectUris.includes(input.redirectUri)) {
-          response.statusCode = 410;
-          response.end('Approval expired');
+          sendBrowserPage(response, 410, 'Approval expired', '<p>This request has expired or has already been used. Return to ChatGPT and start a new connection.</p>');
           return;
         }
         if (request.method === 'GET') {
           const displayName = escapeHtml(client.clientName ?? 'ChatGPT');
           const callback = escapeHtml(input.redirectUri);
-          html(response, 200, `<!doctype html><meta charset="utf-8"><title>Approve lnwjud connection</title><style>body{font-family:system-ui,sans-serif;max-width:680px;margin:48px auto;padding:0 20px;line-height:1.5}code{overflow-wrap:anywhere}button{font:inherit;padding:10px 18px}</style><main><h1>Approve ChatGPT connection?</h1><p>lnwjud received a first-use OAuth request.</p><p><strong>Client:</strong> ${displayName}</p><p><strong>Callback:</strong> <code>${callback}</code></p><form method="post"><button type="submit">Approve connection</button></form><p>Close this window to deny the request.</p></main>`);
+          sendBrowserPage(response, 200, 'Approve ChatGPT connection?', `<p>Allow ChatGPT to connect to lnwjud on this computer.</p><div class="notice">Only approve a connection you initiated.</div><dl><dt>Client</dt><dd>${displayName}</dd><dt>Callback</dt><dd><code>${callback}</code></dd><dt>Remote MCP</dt><dd><code>${escapeHtml(this.publicOrigin ?? 'Not available')}</code></dd></dl><form method="post"><button type="submit">Approve connection</button></form><p class="foot">Close this tab to deny the request. You will return to ChatGPT after approval.</p>`, input.redirectUri);
           return;
         }
         this.pruneOAuthState();
         const trustedCount = [...this.clients.values()].filter((candidate) => candidate.trusted).length;
         if (trustedCount >= MAX_TRUSTED_CLIENTS) {
-          html(response, 429, '<h1>OAuth trust limit reached</h1><p>Reset Remote MCP OAuth trust before approving another client.</p>');
+          sendBrowserPage(response, 429, 'OAuth trust limit reached', '<p>Reset Remote MCP OAuth trust before approving another client.</p>');
           return;
         }
         consumed = true;
@@ -1466,17 +1464,6 @@ function json(response: ServerResponse, status: number, value: unknown): void {
 }
 function escapeHtml(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
-}
-
-function html(response: ServerResponse, status: number, body: string, formActionOrigins: readonly string[] = []): void {
-  const formActions = ["'self'", ...formActionOrigins.map((origin) => new URL(origin).origin)].join(' ');
-  response.statusCode = status;
-  response.setHeader('Content-Type', 'text/html; charset=utf-8');
-  response.setHeader('Cache-Control', 'no-store');
-  response.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; form-action ${formActions}; base-uri 'none'; frame-ancestors 'none'`);
-  response.setHeader('Referrer-Policy', 'no-referrer');
-  response.setHeader('X-Content-Type-Options', 'nosniff');
-  response.end(body);
 }
 
 function token(bytes: number): string { return randomBytes(bytes).toString('base64url'); }

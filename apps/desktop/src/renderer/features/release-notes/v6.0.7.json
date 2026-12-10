@@ -24,11 +24,11 @@
     "remoteMcp403": {
       "th": {
         "title": "แก้ Remote MCP ผ่าน ngrok ที่ตอบ HTTP 403",
-        "description": "แก้การอนุมัติ OAuth ใน Chrome/Edge และการเรียก MCP ผ่านโดเมน tunnel ที่กำลังใช้งาน โดยยังตรวจ Bearer token, CSRF, Origin และป้องกัน DNS rebinding"
+        "description": "แก้การอนุมัติ OAuth และ redirect กลับ ChatGPT ใน Chrome/Edge รวมถึงการเรียก MCP ผ่านโดเมน tunnel ที่ตรวจยืนยันแล้ว โดยคงการตรวจ Bearer token, CSRF, Origin และ DNS rebinding พร้อมปรับหน้าอนุมัติ/ข้อผิดพลาด/Watcher ให้รองรับมือถือและอัปเดตคู่มือ Plugins ปัจจุบัน"
       },
       "en": {
         "title": "Fix Remote MCP HTTP 403 through ngrok",
-        "description": "Restore OAuth approval in Chrome/Edge and authenticated MCP calls through the active tunnel hostname while preserving Bearer token, CSRF, Origin, and DNS-rebinding checks (issue #295)."
+        "description": "Fix Chrome/Edge OAuth approval and callback navigation plus authenticated MCP calls through the verified tunnel hostname, preserving Bearer token, CSRF, Origin, and DNS-rebinding checks. Refresh approval/error/Watcher pages and the current Plugins setup guide (issue #295)."
       }
     }
   }
