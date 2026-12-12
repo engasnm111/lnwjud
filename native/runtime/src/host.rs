@@ -2393,7 +2393,13 @@ impl ProfileHost {
                 )),
             ),
             DesktopRequest::ListProcesses { request_id } => {
-                (request_id, payload(Ok(host.processes.list().await)))
+                let mut rows = host.processes.list().await;
+                rows.extend(host.state.shell_jobs.list());
+                let result = host.state.mcp_processes.desktop_list().map(|managed| {
+                    rows.extend(managed);
+                    rows
+                });
+                (request_id, payload(result))
             }
             DesktopRequest::StartProcess {
                 request_id,
@@ -2413,7 +2419,19 @@ impl ProfileHost {
             DesktopRequest::StopProcess {
                 request_id,
                 process_id,
-            } => (request_id, payload(host.processes.stop(&process_id).await)),
+            } => {
+                let result = match host.state.mcp_processes.desktop_stop(&process_id) {
+                    Ok(Some(stopped)) => Ok(stopped),
+                    Ok(None) => match host.processes.stop(&process_id).await {
+                        Ok(stopped) if stopped["stopped"] == false => {
+                            host.state.shell_jobs.stop(&process_id).await
+                        }
+                        other => other,
+                    },
+                    Err(err) => Err(err),
+                };
+                (request_id, payload(result))
+            }
             DesktopRequest::BeginTunnelOAuthLogin { request_id } => {
                 (request_id, payload(Ok(tunnel_oauth_status("idle"))))
             }

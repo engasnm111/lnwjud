@@ -689,7 +689,7 @@ impl McpHost {
                 let request: ShellRequest = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 self.verify_development_mutation()?;
-                output(shell::invoke(&self.files, request)?)
+                output(shell::invoke(&self.files, request, self.store.shell_jobs.start(&self.files.workspace().id, self.session_id(), "shell"))?)
             }
             "write_file" => {
                 let request: WriteFile = decode_tool(name, arguments)?;

@@ -7,6 +7,7 @@ import { tunnelAuthPresentation } from '../../tunnel-auth-presentation.js';
 import { LogStreamPanel, type LogScopeSelection } from './LogStreamPanel.js';
 
 interface LiveLogsPageProps {
+  readonly epoch?: number;
   readonly locale: UiLocale;
   readonly lines: readonly LogLine[];
   readonly tunnelLogPath: string | null;
@@ -70,7 +71,7 @@ export function LiveLogsPage(props: LiveLogsPageProps): ReactElement {
       {sources.map((source) => (
         tab === source ? (
           <LogStreamPanel
-            key={source}
+            key={`${source}-${props.epoch ?? 0}`}
             locale={props.locale}
             title={source === 'tunnel' ? t(tunnelPresentation.logTabKey) : source === 'mcp' ? t('live.tabMcp') : t('live.tabProcess')}
             source={source}

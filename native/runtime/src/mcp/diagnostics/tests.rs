@@ -126,6 +126,37 @@ fn nested_diagnostics_stay_in_the_selected_active_project() -> Result<()> {
 }
 
 #[test]
+fn containment_does_not_infer_readiness_from_registration_or_service_state() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let root = tempfile::tempdir()?;
+    let host = fixture(profile.path(), root.path())?;
+    let result = call(
+        &host,
+        "service_context",
+        json!({"service":"LnwjudContainment"}),
+    )?;
+    #[cfg(windows)]
+    {
+        assert_eq!(result.get("endpointReady"), Some(&Value::Null));
+        assert_eq!(
+            result["imageVerified"],
+            result["status"] == "image_verified"
+        );
+        let expected = match result["serviceState"].as_str().unwrap() {
+            "running" => json!(true),
+            "stopped" | "paused" | "not_installed" => json!(false),
+            "unknown" => Value::Null,
+            state if state.ends_with("_pending") => Value::Null,
+            state => panic!("Unexpected service state {state}"),
+        };
+        assert_eq!(result.get("running"), Some(&expected));
+    }
+    #[cfg(not(windows))]
+    assert_eq!(result["status"], "unsupported_platform");
+    Ok(())
+}
+
+#[test]
 fn host_diagnostics_restrict_target_and_process_disclosure() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;

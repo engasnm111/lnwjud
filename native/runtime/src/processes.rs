@@ -29,11 +29,13 @@ struct Managed {
     executable: String,
     args: Vec<String>,
     cwd: String,
+    activity: Arc<crate::process_activity::Activity>,
     child: Child,
     #[cfg(windows)]
     tree: crate::windows_process_tree::ProcessTree,
     logs: Arc<Mutex<LogRing>>,
     started: Instant,
+    exit_code: Option<i32>,
     state: &'static str,
     mutation: Option<crate::mutation_gate::MutationPermit>,
 }
@@ -41,6 +43,7 @@ struct Managed {
 #[derive(Default)]
 pub(crate) struct ManagedProcesses {
     entries: Mutex<BTreeMap<String, Managed>>,
+    pub(crate) events: crate::process_activity::Events,
 }
 
 impl ManagedProcesses {
@@ -152,14 +155,20 @@ impl ManagedProcesses {
         let mut child = command.spawn().map_err(|error| {
             RuntimeError::Input(format!("Process could not be started: {error}"))
         })?;
+        let id = Uuid::new_v4().to_string();
+        let label = Path::new(executable)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("process");
+        let label: String = label.chars().filter(|c| !c.is_control()).take(96).collect();
+        let activity = self.events.start(&id, workspace_id, None, &label);
         let logs = Arc::new(Mutex::new(LogRing::default()));
         if let Some(stdout) = child.stdout.take() {
-            capture(stdout, Arc::clone(&logs));
+            capture(stdout, Arc::clone(&logs), activity.clone());
         }
         if let Some(stderr) = child.stderr.take() {
-            capture(stderr, Arc::clone(&logs));
+            capture(stderr, Arc::clone(&logs), activity.clone());
         }
-        let id = Uuid::new_v4().to_string();
         let summary = json!({
             "id": id,
             "processId": id,
@@ -178,11 +187,13 @@ impl ManagedProcesses {
                 executable: executable.to_owned(),
                 args: args.to_vec(),
                 cwd: cwd.to_string_lossy().into_owned(),
+                activity,
                 child,
                 #[cfg(windows)]
                 tree,
                 logs,
                 started: Instant::now(),
+                exit_code: None,
                 state: "running",
                 mutation: Some(mutation),
             },
@@ -234,6 +245,7 @@ impl ManagedProcesses {
                 "args": entry.args,
                 "cwd": entry.cwd,
                 "state": entry.state,
+                "exitCode":entry.exit_code,
                 "logSummary": log_summary,
             }));
         }
@@ -246,9 +258,15 @@ impl ManagedProcesses {
             return Ok(json!({ "stopped": false }));
         };
         refresh(entry);
-        if !terminal(entry.state) {
+        if terminal(entry.state) {
+            return Ok(json!({"stopped":false}));
+        }
+        {
             #[cfg(windows)]
             if let Err(error) = entry.tree.terminate() {
+                if entry.state != "termination_unverified" {
+                    entry.activity.record("termination_unverified", None);
+                }
                 entry.state = "termination_unverified";
                 return Err(error.into());
             }
@@ -262,13 +280,20 @@ impl ManagedProcesses {
             {
                 Ok(Ok(_)) => {
                     entry.state = "stopped";
+                    entry.activity.record("stopped", None);
                     entry.mutation.take();
                 }
                 Ok(Err(error)) => {
+                    if entry.state != "termination_unverified" {
+                        entry.activity.record("termination_unverified", None);
+                    }
                     entry.state = "termination_unverified";
                     return Err(error.into());
                 }
                 Err(_) => {
+                    if entry.state != "termination_unverified" {
+                        entry.activity.record("termination_unverified", None);
+                    }
                     entry.state = "termination_unverified";
                     return Err(RuntimeError::Conflict(
                         "Process termination could not be verified".to_owned(),
@@ -316,11 +341,16 @@ fn refresh(entry: &mut Managed) {
                     return;
                 }
                 Err(_) => {
+                    if entry.state != "termination_unverified" {
+                        entry.activity.record("termination_unverified", None);
+                    }
                     entry.state = "termination_unverified";
                     return;
                 }
             }
             entry.state = if status.success() { "exited" } else { "failed" };
+            entry.exit_code = status.code();
+            entry.activity.record(entry.state, status.code());
             entry.mutation.take();
         }
         Ok(None) => entry.state = "running",
@@ -328,8 +358,11 @@ fn refresh(entry: &mut Managed) {
     }
 }
 
-fn capture<R>(mut reader: R, logs: Arc<Mutex<LogRing>>)
-where
+fn capture<R>(
+    mut reader: R,
+    logs: Arc<Mutex<LogRing>>,
+    activity: Arc<crate::process_activity::Activity>,
+) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -339,6 +372,7 @@ where
             match reader.read(&mut buffer).await {
                 Ok(0) => break,
                 Ok(count) => {
+                    activity.output();
                     let mut logs = logs.lock().await;
                     lines.push(&buffer[..count], |line| logs.push(line));
                 }

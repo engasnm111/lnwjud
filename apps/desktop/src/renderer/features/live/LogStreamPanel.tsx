@@ -10,6 +10,7 @@ import { SearchableSelect } from '../../components/ui/SearchableSelect.js';
 import { ExpandableTargetDetail } from '../logs/ExpandableTargetDetail.js';
 import { activeDetailMatchIds, activeLogFeed, createDetailSearchState, normalizeDetailSearchQuery, reduceDetailSearchState, transitionLogFeedFreeze } from '../logs/detail-search-state.js';
 import { detailRefForLine, selectLogExportReferences } from './log-export-selection.js';
+import { LiveProcessControls, useProcessInventory } from './LiveProcessControls.js';
 import { collectSessionFilterOptions, collectWorkspaceFilterOptions } from '../../scope-filter-options.js';
 
 export type LogTab = LogSource;
@@ -78,11 +79,18 @@ export function LogStreamPanel(props: LogStreamPanelProps): ReactElement {
   const [feedFreeze, setFeedFreeze] = useState<typeof currentFeed | null>(null);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const feed = activeLogFeed(feedFreeze, currentFeed);
-  const feedLines = feed.lines;
+  const feedLines = useMemo(() => {
+    if (feedFreeze === null) return feed.lines;
+    // A paused view must not retain or export entries cleared from this window.
+    const retained = new Set(props.lines.map((line) => line.id));
+    return feed.lines.filter((line) => retained.has(line.id));
+  }, [feed, feedFreeze, props.lines]);
+  const { inventory, refresh } = useProcessInventory(props.source === 'process');
   const sessionSamples = useMemo(() => [
     ...feedLines,
+    ...(inventory.status === 'ready' ? inventory.rows.map(({ workspaceId, sessionId }) => ({ workspaceId, sessionId, timestamp: '' })) : []),
     ...(props.sessions ?? []).map((session) => ({ workspaceId: session.workspaceId, sessionId: session.sessionId, timestamp: session.startedAt })),
-  ], [feedLines, props.sessions]);
+  ], [feedLines, props.sessions, inventory]);
   const workspaceOptions = useMemo(() => collectWorkspaceFilterOptions(sessionSamples, feed.workspaces), [sessionSamples, feed.workspaces]);
   const sessionOptions = useMemo(
     () => collectSessionFilterOptions(sessionSamples, workspaceId, feed.workspaces, props.locale ?? 'th', props.sessionLabel ?? 'Session'),
@@ -95,7 +103,7 @@ export function LogStreamPanel(props: LogStreamPanelProps): ReactElement {
     }
   }, [props.onSessionChange, sessionId, sessionOptions, workspaceId]);
   const scope = useMemo<LogScopeSelection>(() => ({ workspaceId, sessionId }), [workspaceId, sessionId]);
-  const searchCandidates = useMemo(() => visibleLogLines(feedLines, scope, '', feed.workspaces), [feed, scope]);
+  const searchCandidates = useMemo(() => visibleLogLines(feedLines, scope, '', feed.workspaces), [feedLines, feed.workspaces, scope]);
   useEffect(() => {
     const query = normalizeDetailSearchQuery(deferredFilter);
     const generation = ++detailSearchGeneration.current;
@@ -123,7 +131,7 @@ export function LogStreamPanel(props: LogStreamPanelProps): ReactElement {
     return (): void => window.clearTimeout(timeout);
   }, [deferredFilter, props.onSearchTargetDetails, searchCandidates]);
   const hiddenMatches = activeDetailMatchIds(detailSearchState, deferredFilter);
-  const matchingLines = useMemo(() => visibleLogLines(feedLines, scope, deferredFilter, feed.workspaces, hiddenMatches), [feed, scope, deferredFilter, hiddenMatches]);
+  const matchingLines = useMemo(() => visibleLogLines(feedLines, scope, deferredFilter, feed.workspaces, hiddenMatches), [feedLines, feed.workspaces, scope, deferredFilter, hiddenMatches]);
   useEffect(() => setVisibleCount(PROGRESSIVE_PAGE_SIZE), [props.source, filter, workspaceId, sessionId]);
   const visible = useMemo(() => matchingLines.slice(0, visibleCount), [matchingLines, visibleCount]);
   const newestLineId = matchingLines[0]?.id ?? null;
@@ -199,6 +207,9 @@ export function LogStreamPanel(props: LogStreamPanelProps): ReactElement {
             }} />
         </label>
       </div>}
+      {props.source !== 'process' ? null : (
+        <LiveProcessControls inventory={inventory} refresh={refresh} scope={scope} workspaces={props.workspaces ?? []} locale={props.locale ?? 'th'} />
+      )}
       <FormInput
         type="text"
         className="log-filter"

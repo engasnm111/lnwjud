@@ -19,6 +19,7 @@ export function StandaloneLogViewer(): ReactElement {
   const [tunnelLogExists, setTunnelLogExists] = useState(false);
   const [tunnelAuth, setTunnelAuth] = useState<TunnelAuthStatus | undefined>(undefined);
   const [tab, setTab] = useState<LogSource>('tunnel');
+  const [epoch, setEpoch] = useState(0);
   const [workspaces, setWorkspaces] = useState<readonly WorkspaceSummary[]>([]);
   const logIds = useRef<Set<number>>(new Set());
   const pendingLogLines = useRef<LogLine[]>([]);
@@ -48,8 +49,11 @@ export function StandaloneLogViewer(): ReactElement {
 
   useEffect(() => {
     let disposed = false;
-    void window.lnwjud.getLogSnapshot().then((snapshot) => {
-      if (disposed) return;
+    let generation = 0;
+    const loadSnapshot = async (): Promise<void> => {
+      const current = ++generation;
+      const snapshot = await window.lnwjud.getLogSnapshot();
+      if (disposed || generation !== current) return;
       setLines((previous) => {
         const merged = applyLogSnapshot(previous, logIds.current, snapshot.lines, MAX_CLIENT_LOG_LINES);
         logIds.current = merged.ids;
@@ -58,7 +62,17 @@ export function StandaloneLogViewer(): ReactElement {
       setTunnelLogPath(snapshot.tunnelLogPath);
       setTunnelLogExists(hasTunnelLogLines(snapshot.lines, snapshot.tunnelLogExists));
       setTunnelAuth(snapshot.tunnelAuth);
-    }).catch(() => undefined);
+    };
+    void loadSnapshot().catch(() => undefined);
+    const unsubscribeReset = window.lnwjud.onLogReset?.(() => {
+      if (logFlushTimer.current !== null) window.clearTimeout(logFlushTimer.current);
+      logFlushTimer.current = null;
+      pendingLogLines.current = [];
+      logIds.current = new Set();
+      setLines([]);
+      setEpoch((value) => value + 1);
+      void loadSnapshot().catch(() => undefined);
+    });
     void window.lnwjud.listWorkspaces().then((nextWorkspaces) => {
       if (!disposed) setWorkspaces(nextWorkspaces);
     }).catch(() => undefined);
@@ -74,6 +88,7 @@ export function StandaloneLogViewer(): ReactElement {
     return (): void => {
       disposed = true;
       unsubscribe();
+      unsubscribeReset?.();
       if (logFlushTimer.current !== null) {
         window.clearTimeout(logFlushTimer.current);
         logFlushTimer.current = null;
@@ -150,6 +165,7 @@ export function StandaloneLogViewer(): ReactElement {
           <ActionButton type="button" className="clear-all-logs-button" onClick={() => { void clearAll(); }}>{t('live.clearAll')}</ActionButton>
         </div>
         <LogStreamPanel
+          key={`${tab}-${epoch}`}
           locale={locale}
           title={tab === 'tunnel' ? t(tunnelPresentation.logTabKey) : tab === 'mcp' ? t('live.tabMcp') : t('live.tabProcess')}
           source={tab}

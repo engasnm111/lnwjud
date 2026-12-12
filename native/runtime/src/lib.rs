@@ -21,6 +21,7 @@ pub mod migration;
 mod mutation_gate;
 mod optional_tools;
 mod pdf;
+mod process_activity;
 mod process_logs;
 mod processes;
 pub mod profile_ipc;

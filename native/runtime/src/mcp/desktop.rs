@@ -147,7 +147,7 @@ request!(VisionRequest, action: Vision, session_id: Option<String>, region: Opti
     min_confidence: Option<f64>, language: Option<String>, previousHash: Option<String>);
 request!(CaptureRequest, capture: Option<Capture>, region: Option<Object>, app: Option<Object>,
     window_index: Option<u32>, display_id: Option<String>, max_depth: Option<u8>,
-    max_marks: Option<usize>, ttl_seconds: Option<u64>);
+    max_items: Option<usize>, max_marks: Option<usize>, ttl_seconds: Option<u64>);
 request!(TargetRequest, observationId: String, markId: String, observationHash: Option<String>,
     action: Option<Target>, value: Option<String>);
 request!(ComputerRequest, action: Computer, app: Option<Object>, window_index: Option<u32>,
@@ -156,12 +156,13 @@ request!(ComputerRequest, action: Computer, app: Option<Object>, window_index: O
     from: Option<Object>, to: Option<Object>, max_depth: Option<u8>, max_items: Option<usize>,
     max_marks: Option<usize>, ttl_seconds: Option<u64>, expected_window_id: Option<String>);
 
-request!(ScreenshotRequest, window_id: String, previousHash: Option<String>);
+request!(ScreenshotRequest, window_id: String, previousHash: Option<String>, referenceOnly: Option<bool>);
 request!(RecordingRequest, window_id: String, output_path: String, frames: u8, interval_ms: u16);
 request!(UiRequest, window_id: String, previousHash: Option<String>,
     max_depth: Option<u8>, max_items: Option<u16>);
 request!(CompareRequest, baseline_base64: Option<String>, actual_base64: Option<String>,
-    left_base64: Option<String>, right_base64: Option<String>, tolerance: Option<u8>);
+    left_base64: Option<String>, right_base64: Option<String>, tolerance: Option<u8>,
+    baselineId: Option<String>, actualId: Option<String>);
 request!(NotificationRequest, action: Option<Notification>, title: String, message: String, dry_run: Option<bool>);
 request!(ClipboardRequest, action: Clipboard, text: Option<String>, dry_run: Option<bool>);
 request!(DialogRequest, action: Dialog, initial_directory: Option<String>, file_name: Option<String>,
@@ -192,7 +193,7 @@ pub(super) fn tools() -> [ToolContract; 19] {
         ),
         schema_tool::<CaptureRequest>(
             "vision_annotated_capture",
-            "Capture the visible UI and label semantic targets with short-lived, session-bound numbered marks.",
+            "Capture the visible UI and label semantic targets with short-lived, session-bound numbered marks. Use capture=window and app.window_id from window.get_active to pin the active window.",
         ),
         schema_tool::<TargetRequest>(
             "ui_target_action",
@@ -200,7 +201,7 @@ pub(super) fn tools() -> [ToolContract; 19] {
         ),
         schema_tool::<ScreenshotRequest>(
             "capture_screenshot",
-            "Capture one visible desktop window by decimal window_id from window.get_active. Requires screenshot approval. Pass previousHash to suppress an unchanged PNG.",
+            "Capture one visible window by decimal window_id from window.get_active. Requires screenshot approval. Set referenceOnly=true for a one-use screenshotId instead of PNG data. Compare within 120 seconds in this session and workspace. Only the last four references are kept in memory. Pass previousHash to suppress unchanged results.",
         ),
         schema_tool::<RecordingRequest>(
             "screen_record",
@@ -208,7 +209,7 @@ pub(super) fn tools() -> [ToolContract; 19] {
         ),
         schema_tool::<CompareRequest>(
             "compare_screenshot",
-            "Compare baseline_base64 and actual_base64 PNGs locally. Returns exact file hashes, pixel difference count and bounding box. Optional tolerance is 0–255 per RGBA channel. Also accepts left_base64 and right_base64.",
+            "Compare two PNGs locally. For large images use baselineId and actualId from separate capture_screenshot calls with referenceOnly=true. Consumes both references. Small images can use baseline_base64/actual_base64 or left_base64/right_base64. Returns hashes, pixel difference count and bounds. Optional tolerance is 0–255 per RGBA channel.",
         ),
         schema_tool::<UiRequest>(
             "capture_ui_state",
@@ -585,6 +586,14 @@ struct Interaction<'a> {
 }
 
 impl Interaction<'_> {
+    fn owner(&self) -> Result<String> {
+        digest(&(
+            self.host.actor,
+            self.host.session_id(),
+            &self.host.files.workspace().id,
+        ))
+    }
+
     fn check(&self, name: &str, req: &Value) -> Result<()> {
         let db = self.host.store.connection()?;
         availability::require_available(&db, name)?;
@@ -841,7 +850,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, args: Object, policy: &Policy) 
         } else {
             digest(&(host.session_id(), name, &request))?
         };
-        file_edit::authorize_action(
+        file_edit::authorize_action_when(
             &host.store,
             &host.files.workspace().id,
             host.actor,
@@ -849,6 +858,22 @@ pub(super) fn invoke(host: &McpHost, name: &str, args: Object, policy: &Policy) 
             &target,
             &binding,
             approval.as_ref().and_then(Value::as_str),
+            || {
+                // Accepting the prompt can move focus to Desktop. Keep the approval
+                // usable until focus returns. The provider checks again before input.
+                #[cfg(windows)]
+                if matches!(name, "input_event" | "computer_use")
+                    && let Some(expected) = request["expected_window_id"].as_str()
+                    && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                        as usize
+                        != expected.parse::<usize>().unwrap_or(0)
+                {
+                    return Err(RuntimeError::Conflict(
+                        "Focus changed. No input sent. Refocus the approved window and retry the same request with this approvalId before it expires.".into(),
+                    ));
+                }
+                Ok(())
+            },
         )?;
     }
     if local::handles(name) {
@@ -859,7 +884,12 @@ pub(super) fn invoke(host: &McpHost, name: &str, args: Object, policy: &Policy) 
     }
     let (primitive, step) = match (name, operation) {
         ("compare_screenshot", _) => {
-            return raster::compare(&request, || interaction.ensure_live());
+            return raster::compare_request(&interaction, &request);
+        }
+        ("capture_screenshot", _) if request["referenceOnly"] == true => {
+            let capture = insights::run(&interaction, name, &request)?;
+            interaction.ensure_live()?;
+            return raster::reference(interaction.owner()?, capture);
         }
         _ if insights::children(name).is_some() => {
             return insights::run(&interaction, name, &request);

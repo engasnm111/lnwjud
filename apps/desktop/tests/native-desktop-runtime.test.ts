@@ -96,6 +96,45 @@ async function connectMcp(endpoint: { url: string; accessToken: string }): Promi
 }
 
 describe.skipIf(!executable)('renderer contract through the real native desktop runtime', () => {
+  it('lists and stops owned MCP jobs independently of retained log lines', async () => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'lnwjud-live-process-'));
+    const host = await startFixture(resolve(executable!), join(root, 'profile'));
+    const { api } = host;
+    try {
+      const path = join(root, 'project');
+      await mkdir(path);
+      const { id: workspaceId } = await host.request<{ id: string }>('addProject', { path });
+      const endpoint = await host.request<{ url: string; accessToken: string }>('startMcp', { workspaceId });
+      const call = await connectMcp(endpoint);
+      const foreign = await connectMcp(endpoint);
+      const { processId } = await call<{ processId: string }>('process_start', {
+        workspaceId, executable: process.execPath, args: ['-e', 'console.log("private-marker");setTimeout(()=>{},30000)'],
+      });
+      try {
+        expect(await foreign('process_status', { workspaceId, processId })).toMatchObject({ state: 'missing' });
+        const row = (await api.listProcesses()).find(item => item.id === processId);
+        expect(row).toMatchObject({ workspaceId, sessionId: expect.any(String), state: 'running', args: [], logSummary: '' });
+        const scope = { source: 'process' as const, workspaceId, sessionId: row!.sessionId };
+        const snapshot = await api.getLogSnapshot();
+        const lines = snapshot.lines.filter(line => line.source === 'process' && line.sessionId === row!.sessionId);
+        expect(lines.some(line => line.text.includes(processId) && line.text.includes('running'))).toBe(true);
+        expect(JSON.stringify(lines)).not.toContain('private-marker');
+        expect(await api.clearLogBuffer(scope)).toEqual({ cleared: true });
+        expect((await api.getLogSnapshot()).lines.some(line => line.text.includes(processId))).toBe(false);
+        expect((await api.listProcesses()).find(item => item.id === processId)?.state).toBe('running');
+      } finally {
+        expect(await api.stopProcess({ processId })).toEqual({ stopped: true });
+      }
+      expect(await api.stopProcess({ processId })).toEqual({ stopped: false });
+      expect(await call('process_status', { workspaceId, processId })).toMatchObject({ state: 'stopped', exitCode: null });
+      expect((await api.getLogSnapshot()).lines.some(line =>
+        line.source === 'process' && line.text.includes(processId) && line.text.includes('stopped'))).toBe(true);
+    } finally {
+      await host.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 4 });
+    }
+  }, 30000);
+
   it('activates optional tool groups and preserves a disabled tool after restart', async () => {
     const profile = await mkdtemp(join(await realpath(tmpdir()), 'lnwjud-renderer-groups-'));
     let host = await startFixture(resolve(executable!), profile);
@@ -280,6 +319,9 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
       }
       if (!completed) await api.stopProcess({ processId: dev.id });
       expect(completed).toBe(true);
+      expect(await api.stopProcess({ processId: dev.id })).toEqual({ stopped: false });
+      expect((await api.getLogSnapshot()).lines.some(line =>
+        line.source === 'process' && line.text.includes(dev.id) && line.text.includes('exited exitCode=0'))).toBe(true);
       expect(await api.getCallHistory({ workspaceId: project.id, limit: 5 })).toMatchObject({ items: expect.any(Array) });
       expect(await api.getDoctorGoals({ workspaceId: project.id })).toEqual(expect.arrayContaining([expect.objectContaining({ goalId: goal.goalId, status: 'completed' })]));
       expect(await api.getResourceSnapshot({ workspaceId: project.id })).toMatchObject({ workspaceId: project.id });

@@ -480,6 +480,29 @@ pub(crate) fn authorize_action(
     digest: &str,
     approval: Option<&str>,
 ) -> Result<()> {
+    authorize_action_when(
+        store,
+        workspace,
+        actor,
+        action,
+        target,
+        digest,
+        approval,
+        || Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_action_when(
+    store: &Store,
+    workspace: &str,
+    actor: &str,
+    action: &str,
+    target: &str,
+    digest: &str,
+    approval: Option<&str>,
+    ready: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let approval = approval
         .map(Uuid::parse_str)
         .transpose()
@@ -500,6 +523,11 @@ pub(crate) fn authorize_action(
         digest,
         approval,
     )?;
+    // Roll back consumption if a precondition failed before dispatch. The callback
+    // runs inside the write transaction and must not block or issue another query.
+    if pending.is_none() {
+        ready()?;
+    }
     transaction.commit()?;
     match pending {
         Some(id) => Err(RuntimeError::ApprovalRequired(id)),
@@ -536,9 +564,19 @@ fn check_approval(
             _ => Ok(Some(nonce)),
         };
     }
-    if approval.is_some() {
+    if let Some(nonce) = approval {
+        let known: bool = database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_approvals WHERE id=?1 AND workspace_id=?2 AND actor=?3 AND action=?4)",
+            (nonce.to_string(), id, actor, action),
+            |row| row.get(0),
+        )?;
         return Err(RuntimeError::Denied(
-            "The approval does not match this request".to_owned(),
+            if known {
+                "The approval does not match this request. Keep the original arguments and session."
+            } else {
+                "Approval expired, already used or unavailable. Request fresh approval."
+            }
+            .to_owned(),
         ));
     }
     let total: i64 = database.query_row("SELECT count(*) FROM native_approvals", [], |row| {
@@ -634,6 +672,58 @@ impl Drop for Temporary<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_is_preserved_only_before_dispatch_and_never_reused() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let workspace = store.register_workspace(project.path())?;
+        let call = |digest: &str, approval: Option<&str>, ready: bool| {
+            authorize_action_when(
+                &store,
+                &workspace.id,
+                "owner",
+                "input_event",
+                "window 42",
+                digest,
+                approval,
+                || {
+                    if ready {
+                        Ok(())
+                    } else {
+                        Err(RuntimeError::Conflict("Focus changed".into()))
+                    }
+                },
+            )
+        };
+        let Err(RuntimeError::ApprovalRequired(id)) = call("approved", None, false) else {
+            panic!("expected a pending approval");
+        };
+        decide(&store, Uuid::parse_str(&id).unwrap(), true)?;
+        assert!(
+            matches!(call("changed", Some(&id), false), Err(RuntimeError::Denied(msg)) if msg.contains("does not match"))
+        );
+        assert!(matches!(
+            call("approved", Some(&id), false),
+            Err(RuntimeError::Conflict(_))
+        ));
+        call("approved", Some(&id), true)?;
+        assert!(
+            matches!(call("approved", Some(&id), true), Err(RuntimeError::Denied(msg)) if msg.contains("already used"))
+        );
+        let Err(RuntimeError::ApprovalRequired(next)) = call("approved", None, true) else {
+            panic!("expected a new approval");
+        };
+        decide(&store, Uuid::parse_str(&next).unwrap(), true)?;
+        store
+            .connection()?
+            .execute("UPDATE native_approvals SET expires=0 WHERE id=?1", [&next])?;
+        assert!(
+            matches!(call("approved", Some(&next), true), Err(RuntimeError::Denied(msg)) if msg.contains("expired"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn the_approval_only_applies_to_the_authorized_input_and_prior_file_state() -> Result<()> {

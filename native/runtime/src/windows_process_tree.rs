@@ -98,6 +98,16 @@ impl ProcessTree {
         started: Instant,
         timeout: Duration,
     ) -> io::Result<(Option<std::process::ExitStatus>, bool)> {
+        self.wait_cancellable(child, started, timeout, || false)
+    }
+
+    pub(crate) fn wait_cancellable(
+        &self,
+        child: &mut std::process::Child,
+        started: Instant,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<(Option<std::process::ExitStatus>, bool)> {
         loop {
             let status = child.try_wait()?;
             // A successful parent exit is not proof that its descendants exited.
@@ -106,10 +116,11 @@ impl ProcessTree {
             {
                 return Ok((Some(status), false));
             }
-            if started.elapsed() >= timeout {
+            let expired = started.elapsed() >= timeout;
+            if expired || cancelled() {
                 self.terminate()?;
                 child.wait()?;
-                return Ok((None, true));
+                return Ok((None, expired));
             }
             std::thread::sleep(Duration::from_millis(20));
         }

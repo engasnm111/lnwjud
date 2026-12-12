@@ -1143,6 +1143,54 @@ button.titlebar-whats-new {
   flex-shrink: 0;
 }
 
+.live-processes {
+  flex: 0 1 auto;
+  min-height: 2.5rem;
+  max-height: 23vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+
+.live-process-row,
+.live-process-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.live-process-row {
+  padding: 7px 10px;
+  justify-content: space-between;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.live-process-state {
+  color: var(--gold-bright);
+  margin-inline-start: 10px;
+  font-size: 12px;
+}
+
+.live-process-scope {
+  display: block;
+  font: 12px/1.5 var(--font-mono);
+  color: var(--muted);
+}
+
+.live-process-actions {
+  flex-shrink: 0;
+}
+
+.live-processes [role="alert"] {
+  color: var(--danger);
+}
+
+.live-process-ok {
+  color: var(--gold-bright);
+}
+
 .log-tabs {
   display: flex;
   gap: 8px;

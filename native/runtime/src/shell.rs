@@ -62,7 +62,11 @@ pub(crate) struct ShellRequest {
     pub max_output_bytes: Option<usize>,
 }
 
-pub(crate) fn invoke(files: &WorkspaceFiles, request: ShellRequest) -> Result<Value> {
+pub(crate) fn invoke(
+    files: &WorkspaceFiles,
+    request: ShellRequest,
+    job: crate::process_activity::ShellJob<'_>,
+) -> Result<Value> {
     if request.command.trim().is_empty() || request.command.len() > MAX_COMMAND_BYTES {
         return Err(RuntimeError::Input(
             "Enter a shell command within the size limit".to_owned(),
@@ -107,14 +111,26 @@ pub(crate) fn invoke(files: &WorkspaceFiles, request: ShellRequest) -> Result<Va
         .stderr(Stdio::piped());
     let started = Instant::now();
     #[cfg(unix)]
-    let output = unix::run(&mut command, started + timeout, limit)?;
+    let output = unix::run(&mut command, started + timeout, limit, &job)?;
     #[cfg(windows)]
-    let output = run_windows(&mut command, started, timeout, limit)?;
+    let output = run_windows(&mut command, started, timeout, limit, || job.cancelled())?;
+    let state = match output.status {
+        Some(status) if status.success() => "exited",
+        Some(_) => "failed",
+        None if output.timed_out => "timed_out",
+        None => "stopped",
+    };
+    job.finish(
+        state,
+        output.status.and_then(|s| s.code()),
+        !output.stdout.bytes.is_empty() || !output.stderr.bytes.is_empty(),
+    );
     Ok(json!({
         "command": request.command,
         "cwd": cwd.to_string_lossy(),
         "exitCode": output.status.and_then(|status| status.code()),
         "timedOut": output.timed_out,
+        "stopped": state == "stopped",
         "durationMs": started.elapsed().as_millis().min(i64::MAX as u128) as i64,
         "stdout": String::from_utf8_lossy(&output.stdout.bytes),
         "stderr": String::from_utf8_lossy(&output.stderr.bytes),
@@ -129,6 +145,7 @@ fn run_windows(
     started: Instant,
     timeout: Duration,
     limit: usize,
+    cancelled: impl Fn() -> bool,
 ) -> Result<ShellOutput> {
     let (mut child, tree) = crate::windows_process_tree::spawn(command).map_err(|error| {
         RuntimeError::Input(format!(
@@ -139,7 +156,7 @@ fn run_windows(
     let stderr = child.stderr.take().ok_or(RuntimeError::Unavailable)?;
     let out_reader = thread::spawn(move || read_bounded(stdout, limit));
     let err_reader = thread::spawn(move || read_bounded(stderr, limit));
-    let (status, timed_out) = tree.wait(&mut child, started, timeout)?;
+    let (status, timed_out) = tree.wait_cancellable(&mut child, started, timeout, cancelled)?;
     Ok(ShellOutput {
         status,
         timed_out,
@@ -167,6 +184,7 @@ pub(crate) fn scheduled_task_listing() -> Result<Vec<u8>> {
         Instant::now(),
         Duration::from_secs(8),
         MAX_OUTPUT_BYTES,
+        || false,
     )?;
     if out.timed_out || out.stdout.truncated || !out.status.is_some_and(|s| s.success()) {
         return Err(RuntimeError::Unavailable);
@@ -260,6 +278,7 @@ mod tests {
                 timeout_ms: Some(timeout_ms),
                 max_output_bytes: Some(1024),
             },
+            crate::process_activity::ShellJobs::default().start("workspace", "test", "shell"),
         )
     }
 

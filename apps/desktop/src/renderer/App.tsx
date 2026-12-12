@@ -107,6 +107,7 @@ export function App(): ReactElement {
   const localeRef = useRef(locale);
   localeRef.current = locale;
   const [logLines, setLogLines] = useState<readonly LogLine[]>([]);
+  const [logEpoch, setLogEpoch] = useState(0);
   const [logSessions, setLogSessions] = useState<readonly LogSessionSummary[]>([]);
   const [tunnelLogPath, setTunnelLogPath] = useState<string | null>(null);
   const [tunnelLogExists, setTunnelLogExists] = useState(false);
@@ -217,9 +218,11 @@ export function App(): ReactElement {
   useEffect(() => {
     if (!hasDashboard || !rendererActivated) return;
     let disposed = false;
+    let generation = 0;
     const loadLogSnapshot = (): void => {
+      const current = ++generation;
       void window.lnwjud.getLogSnapshot().then((snapshot) => {
-        if (disposed) return;
+        if (disposed || generation !== current) return;
         setLogLines((previous) => {
           const merged = applyLogSnapshot(previous, logIds.current, snapshot.lines, MAX_CLIENT_LOG_LINES);
           logIds.current = merged.ids;
@@ -247,6 +250,8 @@ export function App(): ReactElement {
       pendingLogLines.current = [];
       logIds.current = new Set();
       setLogLines([]);
+      setLogSessions([]);
+      setLogEpoch((value) => value + 1);
       loadLogSnapshot();
     });
     return (): void => {
@@ -1324,6 +1329,7 @@ export function App(): ReactElement {
       ) : null}
       {screen === 'live' ? (
         <LiveLogsPage
+          epoch={logEpoch}
           locale={locale}
           lines={logLines}
           tunnelLogPath={tunnelLogPath}

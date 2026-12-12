@@ -10,7 +10,12 @@ use std::{
 use super::{CapturedOutput, ShellOutput};
 use crate::{Result, RuntimeError};
 
-pub(super) fn run(command: &mut Command, deadline: Instant, limit: usize) -> Result<ShellOutput> {
+pub(super) fn run(
+    command: &mut Command,
+    deadline: Instant,
+    limit: usize,
+    job: &crate::process_activity::ShellJob<'_>,
+) -> Result<ShellOutput> {
     // SAFETY: only async-signal-safe operations run between fork and exec.
     // A private session prevents unrelated processes from joining the shell group.
     unsafe {
@@ -28,14 +33,25 @@ pub(super) fn run(command: &mut Command, deadline: Instant, limit: usize) -> Res
     let mut stderr = CapturedOutput::default();
     // Reaping a shell before its inherited pipes close would release its PID
     // for reuse while we might still need to signal its process group.
-    let result =
-        drain(&mut child, [&mut stdout, &mut stderr], deadline, limit).and_then(|complete| {
-            if complete {
-                wait_until(&mut child, deadline)
-            } else {
-                Ok(None)
-            }
-        });
+    let mut stopped = false;
+    let mut cancelled = || {
+        stopped = Instant::now() < deadline && job.cancelled();
+        stopped
+    };
+    let result = drain(
+        &mut child,
+        [&mut stdout, &mut stderr],
+        deadline,
+        limit,
+        &mut cancelled,
+    )
+    .and_then(|complete| {
+        if complete {
+            wait_until(&mut child, deadline, &mut cancelled)
+        } else {
+            Ok(None)
+        }
+    });
     if !matches!(result, Ok(Some(_))) {
         stop_group(&mut child).map_err(|error| {
             RuntimeError::Input(format!("Shell process group cleanup unverified: {error}"))
@@ -44,7 +60,7 @@ pub(super) fn run(command: &mut Command, deadline: Instant, limit: usize) -> Res
     let status = result?;
     Ok(ShellOutput {
         status,
-        timed_out: status.is_none(),
+        timed_out: status.is_none() && !stopped,
         stdout,
         stderr,
     })
@@ -69,6 +85,7 @@ fn drain(
     outputs: [&mut CapturedOutput; 2],
     deadline: Instant,
     limit: usize,
+    cancelled: &mut impl FnMut() -> bool,
 ) -> io::Result<bool> {
     let mut stdout = child
         .stdout
@@ -83,7 +100,7 @@ fn drain(
     let mut buffer = [0; 64 * 1024];
     while fds.iter().any(|p| p.fd >= 0) {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || cancelled() {
             // A descendant may have started a new session. Close our ends
             // here even if a writer outside the group keeps the pipes open.
             for (output, pipe) in outputs.into_iter().zip(fds) {
@@ -91,7 +108,7 @@ fn drain(
             }
             return Ok(false);
         }
-        let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let millis = remaining.as_millis().clamp(1, 50) as i32;
         // SAFETY: poll receives exactly the two live entries in the array.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, millis) } == -1 {
             let error = io::Error::last_os_error();
@@ -121,13 +138,17 @@ fn drain(
     Ok(true)
 }
 
-fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+fn wait_until(
+    child: &mut Child,
+    deadline: Instant,
+    cancelled: &mut impl FnMut() -> bool,
+) -> io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || cancelled() {
             return Ok(None);
         }
         thread::sleep(remaining.min(Duration::from_millis(5)));
@@ -170,7 +191,13 @@ fn stop_group(child: &mut Child) -> io::Result<()> {
     if unsafe { libc::killpg(pid, libc::SIGKILL) } == -1 {
         check_signal_error(child, io::Error::last_os_error())?;
     }
-    if wait_until(child, Instant::now() + Duration::from_millis(500))?.is_none() {
+    if wait_until(
+        child,
+        Instant::now() + Duration::from_millis(500),
+        &mut || false,
+    )?
+    .is_none()
+    {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "Shell exit unconfirmed",
