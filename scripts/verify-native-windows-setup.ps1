@@ -217,7 +217,6 @@ function Verify-InstalledPayload($Package, [string] $Release) {
 }
 
 function New-SupersededReleaseFixture([string] $Release, [string] $ReleaseId) {
-    # A previous upgrade removed the old runtime but left its desktop payload behind.
     $slot = Join-Path (Split-Path -Parent $Release) $ReleaseId
     New-Item -ItemType Directory -Path $slot | Out-Null
     Copy-Item -LiteralPath (Join-Path $Release 'desktop-manifest.json') -Destination $slot
@@ -430,6 +429,7 @@ process.stdout.write(result.stdout);
             try {
                 Run-Uninstaller -ExpectedExitCode 5
                 Verify-InstalledPayload $package $release
+                Require (Test-Path -LiteralPath (Join-Path $uninstallSlot 'desktop-manifest.json') -PathType Leaf) 'Blocked uninstall lost the inventory required for retry.'
                 Require (Test-Path -LiteralPath $stdioLauncher) 'Blocked uninstall removed the active MCP launcher.'
                 $registered = $registry.OpenSubKey($uninstallKey)
                 Require ($null -ne $registered) 'Blocked uninstall removed the Windows registration.'

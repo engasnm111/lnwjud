@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
         "initialize_desktop_profile",
         "install_windows_payload",
         "remove_windows_desktop_payload",
+        "prune_windows_release",
         "activate_windows_stdio",
         "restore_windows_stdio",
         "check_windows_install_idle",
