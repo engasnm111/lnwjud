@@ -190,7 +190,15 @@ mod tests {
         let manifest = resources.join(format!("{NAME}.sha256"));
         fs::write(&runtime, "runtime")?;
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))?;
-        fs::copy("/bin/cat", &helper)?;
+        // A concurrent fork can inherit the test runner's writable descriptor
+        // until exec and make Linux refuse this executable with ETXTBSY.
+        assert!(
+            Command::new("/bin/cp")
+                .arg("/bin/cat")
+                .arg(&helper)
+                .status()?
+                .success()
+        );
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
         let sha = hex::encode(Sha256::digest(fs::read(&helper)?));
         fs::write(&manifest, format!("{sha}\n"))?;
@@ -198,18 +206,34 @@ mod tests {
         let provider = Provider::from_runtime(&runtime)?;
         let request = b"{\"id\":\"fixture\"}\n";
         // Some distributions install cat as a multicall binary.
-        let response = super::super::exchange(
-            provider.command()?.arg0("cat"),
-            request.to_vec(),
-            &AtomicBool::new(false),
-            Duration::from_secs(5),
-        )?;
-        assert_eq!(response, request);
+        let echo = || {
+            super::super::exchange(
+                provider.command()?.arg0("cat"),
+                request.to_vec(),
+                &AtomicBool::new(false),
+                Duration::from_secs(5),
+            )
+        };
+        assert_eq!(echo()?, request);
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o775))?;
         assert!(Provider::from_runtime(&runtime).is_err());
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
-        fs::write(&helper, "tampered")?;
-        assert!(Provider::from_runtime(&runtime).is_err());
+        let replacement = bin.join("replacement");
+        fs::write(&replacement, "tampered")?;
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700))?;
+        fs::rename(&replacement, &helper)?;
+        assert!(matches!(
+            Provider::from_runtime(&runtime),
+            Err(RuntimeError::Denied(message)) if message == "Desktop provider integrity check failed"
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            assert_ne!(
+                provider.executable.metadata()?.ino(),
+                fs::metadata(&helper)?.ino()
+            );
+            assert_eq!(echo()?, request);
+        }
         fs::remove_file(&helper)?;
         symlink("/bin/cat", &helper)?;
         assert!(Provider::from_runtime(&runtime).is_err());

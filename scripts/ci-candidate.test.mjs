@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { URL } from 'node:url';
-import { assertContext, changedPaths, reconcile, resolveSelection, select, verifyStaging } from './ci-candidate.mjs';
+import { assertContext, changedPaths, listedItems, reconcile, resolveSelection, select, verifyStaging } from './ci-candidate.mjs';
 
 const sha = 'a'.repeat(40);
 const newer = 'b'.repeat(40);
@@ -188,6 +188,49 @@ test('reconciliation cancels only an older active unselected main push after an 
   f.source.status = 'completed';
   assert.deepEqual(reconcile(f.api, push, code, history), []);
   assert.equal(f.writes.length, 1);
+});
+
+test('a run can leave the queued search before appearing in the in-progress search', () => {
+  const f = fixture();
+  f.main.commit.sha = newer;
+  f.statuses.length = 0;
+  f.source.status = 'in_progress';
+  f.source.conclusion = null;
+  const list = f.api.list;
+  f.api.list = (path, field) => {
+    if (path.endsWith('status=queued')) return listedItems([{ total_count: 1, workflow_runs: [] }], field);
+    if (path.endsWith('status=in_progress')) return listedItems([{ total_count: 1, workflow_runs: [f.source] }], field);
+    return list(path, field);
+  };
+  assert.deepEqual(reconcile(f.api, push, code, history), [101]);
+  assert.deepEqual(f.writes, ['actions/runs/101/cancel']);
+});
+
+test('candidate evidence still requires complete job, artifact and valid status pages', () => {
+  for (const field of ['jobs', 'artifacts']) {
+    assert.throws(() => listedItems([{ total_count: 1, [field]: [] }], field), /Incomplete GitHub listing/);
+    assert.deepEqual(listedItems([{ total_count: 2, [field]: [1] }, { total_count: 2, [field]: [2] }], field), [1, 2]);
+  }
+  assert.throws(() => listedItems([{ total_count: 1 }], 'workflow_runs'), /Invalid GitHub page/);
+  assert.throws(() => listedItems([{}]), /Invalid GitHub page/);
+  assert.throws(() => listedItems([]), /Missing GitHub pages/);
+});
+
+test('a run finishing between inspection and cancellation requires a terminal receipt', () => {
+  const f = fixture();
+  f.main.commit.sha = newer;
+  f.source.status = 'in_progress';
+  f.source.conclusion = null;
+  f.statuses.length = 0;
+  f.running.push(f.source);
+  f.api.post = () => { throw Error('API rejected'); };
+  assert.throws(() => reconcile(f.api, push, code, history), /API rejected/);
+  f.api.post = () => {
+    f.source.status = 'completed';
+    f.source.conclusion = 'success';
+    throw Error('No longer cancellable');
+  };
+  assert.deepEqual(reconcile(f.api, push, code, history), []);
 });
 
 test('failure to read selection state prevents cancellation', () => {
