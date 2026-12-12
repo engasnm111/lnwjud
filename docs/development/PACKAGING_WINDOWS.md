@@ -18,7 +18,9 @@ Interactive **Current User** Setup offers `LnwjudContainment` by default. Approv
 
 **All Users** Setup under Program Files updates the shared service if present. Otherwise the app owns its own protected service. Uninstalling the app can remove only a service it owns. To retire a separately installed shared service, first check that other users no longer rely on it. Close managed jobs and run the matching verified Setup from an administrator console with `/S /remove-shared-containment`.
 
-On the hosted Windows runner, `scripts/verify-native-windows-setup-service.ps1` checks the actual Setup, all three installed file pins, automatic startup, repeat installation and removal. The service-only operation must leave both desktop registration scopes untouched.
+If the removal command returns 145, the service is gone but the directory still contains files or remains in use. Setup keeps the machine ownership record so that you can reinstall without deleting those files.
+
+On the hosted Windows runner, `scripts/verify-native-windows-setup-service.ps1` checks the actual Setup, all three installed file pins, automatic startup, repeat installation, retained files and removal. The service-only operation must leave both desktop registration scopes untouched.
  Service history retains the evidence for released attempts and the original legacy ledger. Setup's 5.x cache cleanup verifies name, size, and SHA-256 against the official asset catalog before removing an eligible download. The installer retains user profiles, workspaces, manual paths, legacy rollback files, and unmatched downloads. The Rust runtime provisions tunnel dependencies in Auto mode when needed and stages verified updates independently of the app.
 
 ### Build the production installer

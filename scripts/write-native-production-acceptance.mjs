@@ -138,7 +138,7 @@ export async function buildNativeProductionAcceptance(options) {
     assert.equal(shared.setupSha256, setupStats.sha256);
     assert.match(shared.serviceSha256, /^[a-f0-9]{64}$/);
     assert.equal(shared.serviceSha256, setupReceipt.protectedContainment.sha256);
-    assert.deepEqual(shared.verified, ['install', 'running', 'pinned', 'idempotent', 'removed', 'no-desktop-registration']);
+    assert.deepEqual(shared.verified, ['install', 'running', 'pinned', 'idempotent', 'retained-files', 'removed', 'no-desktop-registration']);
     assert.equal(stagedProfile.passed, true);
 
     const publisherConfigured = Boolean(options.publisherConfigured);

@@ -52,11 +52,13 @@ function Assert-NoDesktopRegistration {
     }
 }
 
-function Invoke-ServiceSetup([string]$Action) {
+function Invoke-ServiceSetup([string]$Action, [int]$ExpectedExit = 0) {
     $child = Start-Process -FilePath $setup.FullName -ArgumentList @('/S', $Action) -WindowStyle Hidden -PassThru
     try {
         if (!$child.WaitForExit(180000)) { throw "Timed out waiting for Setup $Action." }
-        if ($child.ExitCode -ne 0) { throw "Setup $Action failed with exit code $($child.ExitCode)." }
+        if ($child.ExitCode -ne $ExpectedExit) {
+            throw "Setup $Action returned $($child.ExitCode), expected $ExpectedExit."
+        }
     } finally {
         $child.Dispose()
     }
@@ -93,6 +95,18 @@ try {
     $initialProcess = Assert-VerifiedService
     Invoke-ServiceSetup '/install-shared-containment'
     if ((Assert-VerifiedService) -ne $initialProcess) { throw 'Reinstall restarted an already verified service.' }
+
+    $marker = Join-Path $root "resources\previous-$([guid]::NewGuid()).txt"
+    $markerValue = [guid]::NewGuid().ToString()
+    New-Item -ItemType File -Path $marker -Value $markerValue | Out-Null
+    Invoke-ServiceSetup '/remove-shared-containment' -ExpectedExit 145
+    if ((Get-ContainmentRegistration) -or (Get-ItemPropertyValue -LiteralPath $key -Name InstallRoot) -ne $root) {
+        throw 'Partial cleanup must leave ownership available for a subsequent installation.'
+    }
+    Invoke-ServiceSetup '/install-shared-containment'
+    $null = Assert-VerifiedService
+    if ((Get-Content -Raw -LiteralPath $marker) -cne $markerValue) { throw 'Setup changed an unrelated file.' }
+    Remove-Item -LiteralPath $marker
 } finally {
     $installed = Get-ContainmentRegistration
     if ($installed -and $installed.PathName -eq $command -and
@@ -108,6 +122,6 @@ Assert-NoDesktopRegistration
     passed = $true
     setupSha256 = $receipt.setupSha256
     serviceSha256 = $pin.sha256
-    verified = @('install', 'running', 'pinned', 'idempotent', 'removed', 'no-desktop-registration')
+    verified = @('install', 'running', 'pinned', 'idempotent', 'retained-files', 'removed', 'no-desktop-registration')
 } | ConvertTo-Json | Set-Content -LiteralPath $ReceiptFile -Encoding utf8
 Write-Host 'Verified shared service install, same-image reinstall and removal using the production Setup.'

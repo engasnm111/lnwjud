@@ -422,7 +422,7 @@ describe('native release asset collector contract', () => {
         }),
         setupServiceVerified: await writeWinJson('setup-service', {
           passed: true, serviceSha256: 'c'.repeat(64), setupSha256: hash(setupBytes),
-          verified: ['install', 'running', 'pinned', 'idempotent', 'removed', 'no-desktop-registration'],
+          verified: ['install', 'running', 'pinned', 'idempotent', 'retained-files', 'removed', 'no-desktop-registration'],
         }),
         serviceVerified: await writeWinJson('service', { passed: true }),
         stagedProfileVerified: await writeWinJson('staged', { passed: true }),

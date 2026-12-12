@@ -57,6 +57,19 @@ describe('Windows Setup uninstall', () => {
     expect(uninstall).not.toMatch(/ConfigureSharedService|remove-shared-containment/);
   });
 
+  it('keeps the protected ownership record when other service versions prevent directory removal', () => {
+    const removal = between(shared, '--uninstall-windows-containment', '  cleanup:');
+    ordered(removal, [
+      'RemoveSharedSlot "${CONTAINMENT_REPAIR_SLOT}"',
+      'ClearErrors',
+      'RMDir "$SharedRoot"',
+      'IfErrors',
+      'StrCpy $ServiceResult "145"',
+      'Goto cleanup',
+      'DeleteRegValue HKLM "${SHARED_SERVICE_KEY}" "InstallRoot"',
+    ]);
+  });
+
   it('keeps the registration and Autostart value until every refusing step has passed', () => {
     // A live writer (idle check, STDIO restore) or a locked payload file used to
     // abort the uninstall after the Run value and the Apps & Features entry were

@@ -137,6 +137,14 @@ Function ConfigureSharedService
       ${VersionCompare} "$0" "${WIN_VERSION}" $1
       StrCmp $1 "1" done
     ${EndIf}
+    ${If} $ServiceAction == "install"
+      System::Call 'kernel32::CreateDirectoryW(w "$SharedRoot", p 0) i .r0 ?e'
+      Pop $1
+      ${If} $0 == 0
+      ${AndIf} $1 != 183
+        Goto done
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
   System::Call 'kernel32::GetFileAttributesW(w "$SharedRoot") i .r0'
   IntOp $0 $0 & 0x410
@@ -175,7 +183,12 @@ Function ConfigureSharedService
     !insertmacro RemoveSharedSlot "${CONTAINMENT_SLOT}"
     !insertmacro RemoveSharedSlot "${CONTAINMENT_REPAIR_SLOT}"
     RMDir "$SharedRoot\resources"
+    ClearErrors
     RMDir "$SharedRoot"
+    IfErrors 0 removed
+      StrCpy $ServiceResult "145"
+      Goto cleanup
+    removed:
     DeleteRegValue HKLM "${SHARED_SERVICE_KEY}" "Version"
     DeleteRegValue HKLM "${SHARED_SERVICE_KEY}" "InstallRoot"
     DeleteRegKey /ifempty HKLM "${SHARED_SERVICE_KEY}"
