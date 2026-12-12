@@ -154,6 +154,10 @@ LangString TasksDescription ${LANG_THAI} "โปรแกรมติดตั�
   LangString ServiceExplanation ${LANG_THAI} "แอปนี้ยังติดตั้งสำหรับคุณเท่านั้น คำสั่งที่ต้องควบคุมโปรเซสใช้บริการส่วนกลางใน Program Files หากปฏิเสธสิทธิ์ผู้ดูแลระบบก็ยังติดตั้งแอปได้"
   LangString MachineService ${LANG_ENGLISH} "Setup installs or repairs LnwjudContainment for managed commands when you install lnwjud under Program Files."
   LangString MachineService ${LANG_THAI} "เมื่อติดตั้ง lnwjud ใน Program Files โปรแกรมติดตั้งจะติดตั้งหรือซ่อมแซมบริการ LnwjudContainment สำหรับคำสั่งที่ต้องควบคุมโปรเซส"
+  LangString ServiceAppOnly ${LANG_ENGLISH} "lnwjud is installed for you. Managed commands still require LnwjudContainment."
+  LangString ServiceAppOnly ${LANG_THAI} "ติดตั้ง lnwjud สำหรับคุณแล้ว คำสั่งที่ต้องควบคุมโปรเซสยังต้องใช้ LnwjudContainment"
+  LangString ServiceStoreUnsafe ${LANG_ENGLISH} "Setup could not verify the permissions on %ProgramData%\lnwjud-containment. Service setup stopped and the folder was left unchanged. Ask an administrator to check the folder and its permissions before running Setup again."
+  LangString ServiceStoreUnsafe ${LANG_THAI} "ตัวติดตั้งตรวจสอบสิทธิ์ของ %ProgramData%\lnwjud-containment ไม่ผ่าน จึงหยุดติดตั้งบริการและเก็บข้อมูลในโฟลเดอร์ไว้ตามเดิม ให้ผู้ดูแลระบบตรวจสอบโฟลเดอร์และสิทธิ์ก่อนติดตั้งอีกครั้ง"
   LangString ServiceNotConfirmed ${LANG_ENGLISH} "lnwjud is installed for you. Setup could not confirm administrator approval or complete service setup. Managed commands require LnwjudContainment. To retry, run Setup again and approve the service installation."
   LangString ServiceNotConfirmed ${LANG_THAI} "ติดตั้ง lnwjud สำหรับคุณแล้ว แต่ไม่ได้รับการยืนยันสิทธิ์ผู้ดูแลระบบหรือติดตั้งบริการไม่สำเร็จ คำสั่งที่ต้องควบคุมโปรเซสต้องใช้ LnwjudContainment หากต้องการลองอีกครั้ง ให้เปิดตัวติดตั้งและอนุมัติการติดตั้งบริการ"
 !endif
@@ -1026,6 +1030,7 @@ Section "Install lnwjud"
           Pop $1
           StrCmp $0 "0" containment_installed
           !insertmacro SetupTrace "install-windows-containment exit code $0: $1"
+          Call ClassifyServiceFailure
           Goto revert_activation
           containment_installed:
           ClearErrors
@@ -1044,7 +1049,11 @@ Section "Install lnwjud"
           ${Else}
             WriteINIStr "$Receipt" "Install" "Containment" "not-confirmed"
             !insertmacro SetupTrace "Shared Windows containment service was not confirmed (result $ServiceResult)"
-            MessageBox MB_ICONEXCLAMATION|MB_OK "$(ServiceNotConfirmed)"
+            ${If} $ServiceResult == "${SERVICE_STORE_UNSAFE}"
+              MessageBox MB_ICONEXCLAMATION|MB_OK "$(ServiceAppOnly)$\r$\n$\r$\n$(ServiceStoreUnsafe)"
+            ${Else}
+              MessageBox MB_ICONEXCLAMATION|MB_OK "$(ServiceNotConfirmed)"
+            ${EndIf}
           ${EndIf}
         ${ElseIf} $Scope == "all"
           !insertmacro SetupTrace "Windows containment service skipped: $INSTDIR is outside $PROGRAMFILES64"
@@ -1112,8 +1121,15 @@ Section "Install lnwjud"
   setup_failed:
     !insertmacro DiscardAttemptReceipt
     !insertmacro SetupTrace "Setup failed: $FailureStep"
+    StrCpy $0 "$(SetupFailed)"
+    !ifndef FIXTURE_INSTALL_DIR
+      ${If} $ServiceResult == "${SERVICE_STORE_UNSAFE}"
+        !insertmacro SetupTrace "SERVICE_INSTALL_STORE_UNSAFE"
+        StrCpy $0 "$(ServiceStoreUnsafe)"
+      ${EndIf}
+    !endif
     IfSilent +2
-    MessageBox MB_ICONSTOP|MB_OK "$(SetupFailed)$\r$\n$FailureStep$\r$\n$SetupLog"
+    MessageBox MB_ICONSTOP|MB_OK "$0$\r$\n$FailureStep$\r$\n$SetupLog"
     SetErrorLevel 5
     Abort
   setup_done:

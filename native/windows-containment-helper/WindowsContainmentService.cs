@@ -451,11 +451,33 @@ internal static class WindowsContainmentService
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static string EnsureStoreDirectory()
+    private static string StorePath(string commonApplicationDataRoot)
     {
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "lnwjud-containment");
+        var root = Path.Combine(commonApplicationDataRoot, "lnwjud-containment");
         if (String.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root))
             throw new IOException("SERVICE_STORE_PATH_INVALID");
+        return root;
+    }
+
+    internal static void PreflightStore(string commonApplicationDataRoot)
+    {
+        try
+        {
+            var root = StorePath(commonApplicationDataRoot);
+            using var parent = ServiceEndpointIdentity.PinKnownFolder(commonApplicationDataRoot);
+            using var store = ServiceEndpointIdentity.TryOpenProtectedIfExists(root, directory: true);
+            if (store is null) return;
+            EnsureStoreAcl(new DirectoryInfo(root).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access));
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            throw new IOException("SERVICE_INSTALL_STORE_UNSAFE");
+        }
+    }
+
+    private static string EnsureStoreDirectory()
+    {
+        var root = StorePath(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
         var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
         var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         var secured = new DirectorySecurity();
@@ -479,7 +501,7 @@ internal static class WindowsContainmentService
         return root;
     }
 
-    private static void EnsureStoreAcl(DirectorySecurity currentSecurity)
+    internal static void EnsureStoreAcl(DirectorySecurity currentSecurity)
     {
         var owner = currentSecurity.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
         var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);

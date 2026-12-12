@@ -50,6 +50,23 @@ describe('Windows Setup uninstall', () => {
     ordered(setup, ['Function .onInit', 'Call HandleSharedServiceCommand', '!insertmacro OwnSetup']);
   });
 
+  it('explains a refused service store after rollback or a per-user install without the service', () => {
+    const classify = between(shared, 'Function ClassifyServiceFailure', 'FunctionEnd');
+    ordered(classify, ['(SERVICE_INSTALL_STORE_UNSAFE)', 'StrCpy $ServiceResult "${SERVICE_STORE_UNSAFE}"']);
+    const sharedInstall = between(shared, '--install-windows-containment "$SharedRoot"', '--uninstall-windows-containment');
+    ordered(sharedInstall, ['Call ClassifyServiceFailure', 'Goto cleanup']);
+    const owned = between(install, '--install-windows-containment "$INSTDIR"', 'containment_installed:');
+    ordered(owned, ['Call ClassifyServiceFailure', 'Goto revert_activation']);
+    const requested = between(install, 'Call RequestSharedService', 'service_skipped:');
+    ordered(requested, ['"not-confirmed"', '$ServiceResult == "${SERVICE_STORE_UNSAFE}"', '$(ServiceAppOnly)', '$(ServiceStoreUnsafe)', '$(ServiceNotConfirmed)']);
+    const failed = between(install, '  setup_failed:', '  setup_done:');
+    ordered(failed, ['$ServiceResult == "${SERVICE_STORE_UNSAFE}"', '$(ServiceStoreUnsafe)', 'IfSilent', 'MessageBox', 'SetErrorLevel 5']);
+    for (const lang of ['THAI', 'ENGLISH']) {
+      const message = setup.split('\n').find(line => line.includes('LangString ServiceStoreUnsafe ${LANG_' + lang + '}'));
+      expect(message).toContain('lnwjud-containment');
+    }
+  });
+
   it('keeps shared service ownership separate from either application uninstall', () => {
     ordered(install, ['Call SelectContainmentMode', 'Call RequestSharedService', 'SetupTrace "Shared Windows containment service installed or verified"', '"Containment" "not-confirmed"']);
     const removal = between(uninstall, 'ReadINIStr $3 "$Receipt" "Install" "Containment"', '--uninstall-windows-containment');
