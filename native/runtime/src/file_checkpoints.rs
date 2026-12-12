@@ -145,6 +145,24 @@ pub(crate) fn stage(
 }
 
 pub(crate) fn list(store: &Store, workspace: &str, limit: Option<usize>) -> Result<Listing> {
+    listing(store, workspace, limit, false)
+}
+
+pub(crate) const REMOVED: &str = "deleted";
+
+pub(crate) fn recovery_items(
+    store: &Store,
+    workspace: &str,
+    limit: Option<usize>,
+) -> Result<serde_json::Value> {
+    let listing = listing(store, workspace, limit, true)?;
+    let items: Vec<_> = listing.checkpoints.into_iter().map(|item| serde_json::json!({
+        "recoveryId":item.checkpoint_id, "path":item.path, "sha256":item.previous_sha256, "createdAt":item.created_at
+    })).collect();
+    Ok(serde_json::json!({"items":items, "truncated":listing.truncated}))
+}
+
+fn listing(store: &Store, workspace: &str, limit: Option<usize>, deleted: bool) -> Result<Listing> {
     let limit = limit.unwrap_or(40);
     if !(1..=100).contains(&limit) {
         return Err(RuntimeError::Input(
@@ -180,6 +198,7 @@ pub(crate) fn list(store: &Store, workspace: &str, limit: Option<usize>) -> Resu
         };
         if path.extension().and_then(|extension| extension.to_str()) == Some("bin")
             && let Ok((header, _, _)) = read_header(&path, workspace, id)
+            && (header.replacement_sha256 == REMOVED) == deleted
         {
             candidates.push(header);
         }
@@ -281,7 +300,16 @@ fn read_header(path: &Path, workspace: &str, id: Uuid) -> Result<(Checkpoint, Ve
 }
 
 fn open_key(profile: &Path) -> Result<LessSafeKey> {
-    let path = profile.join(KEY_NAME);
+    open_profile_key(profile, KEY_NAME)
+}
+
+pub(crate) fn open_profile_key(profile: &Path, key_name: &str) -> Result<LessSafeKey> {
+    if Path::new(key_name).file_name() != Some(std::ffi::OsStr::new(key_name))
+        || !key_name.ends_with(".key")
+    {
+        return Err(invalid_checkpoint());
+    }
+    let path = profile.join(key_name);
     let mut existing = match fs::symlink_metadata(&path) {
         Ok(metadata) if is_regular(&metadata) && metadata.len() <= 2048 => File::open(&path)?,
         Ok(_) => return Err(invalid_checkpoint()),
@@ -302,7 +330,7 @@ fn open_key(profile: &Path) -> Result<LessSafeKey> {
             match staged.persist_noclobber(&path) {
                 Ok(_) => (),
                 Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                    return open_key(profile);
+                    return open_profile_key(profile, key_name);
                 }
                 Err(error) => return Err(error.error.into()),
             }

@@ -1,6 +1,6 @@
 [package]
 name = "lnwjud-desktop-preview"
-version = "6.0.7"
+version = "6.0.8"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -21,7 +21,7 @@ web-ui = ["dep:tauri", "dep:tauri-build"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 slint = { version = "=1.19.1", default-features = false, features = ["accessibility", "backend-winit", "compat-1-2", "renderer-femtovg", "renderer-software"], optional = true }
 tauri = { version = "=2.13.0", default-features = false, features = ["compression", "wry"], optional = true }
 

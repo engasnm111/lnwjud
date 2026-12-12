@@ -7,6 +7,7 @@ import patch604Release from './v6.0.4.json' with { type: 'json' };
 import patch605Release from './v6.0.5.json' with { type: 'json' };
 import patch606Release from './v6.0.6.json' with { type: 'json' };
 import patch607Release from './v6.0.7.json' with { type: 'json' };
+import patch608Release from './v6.0.8.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
   readonly id: string;
@@ -105,6 +106,16 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 ];
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch608Release.version, categories: [
+    { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
+      { id: 'native-desktop-tools', titleKey: 'whatsNew.608.desktopTools.title', descriptionKey: 'whatsNew.608.desktopTools.description', badge: 'improved' },
+      { id: 'native-tool-preview', titleKey: 'whatsNew.608.preview.title', descriptionKey: 'whatsNew.608.preview.description', badge: 'new' },
+    ] },
+    { id: 'safety', titleKey: 'whatsNew.category.safety', items: [
+      { id: 'native-dependency-security', titleKey: 'whatsNew.608.dependencySecurity.title', descriptionKey: 'whatsNew.608.dependencySecurity.description', badge: 'fixed' },
+      { id: 'native-mcp-contract', titleKey: 'whatsNew.608.mcpContract.title', descriptionKey: 'whatsNew.608.mcpContract.description', badge: 'fixed' },
+    ] },
+  ] },
   { version: patch607Release.version, categories: [
     { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
       { id: 'workspace-writer-removal', titleKey: 'whatsNew.607.writerRemoval.title', descriptionKey: 'whatsNew.607.writerRemoval.description', badge: 'improved' },

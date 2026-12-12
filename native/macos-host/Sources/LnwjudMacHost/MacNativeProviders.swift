@@ -508,8 +508,20 @@ enum MacNativeProviders {
         // either `window_id` (native spelling) or `hwnd` (shared spelling).
         if value(selectorInput, "window_id") != nil || value(selectorInput, "hwnd") != nil {
             let key = value(selectorInput, "window_id") != nil ? "window_id" : "hwnd"
-            guard let id = boundedInteger(selectorInput, key, maximum: Double(CGWindowID.max)) else { return nil }
-            return windows.first { $0.id == id }
+            // Native MCP returns window IDs as decimal strings to avoid loss of precision.
+            let id: Int
+            if let raw = value(selectorInput, key) as? String {
+                guard let number = UInt32(raw), String(number) == raw else { return nil }
+                id = Int(number)
+            } else {
+                guard let number = boundedInteger(selectorInput, key, maximum: Double(CGWindowID.max)) else { return nil }
+                id = number
+            }
+            guard id > 0, let window = windows.first(where: { $0.id == id }) else { return nil }
+            for field in ["pid", "process_id"] where value(selectorInput, field) != nil {
+                guard let pid = boundedInteger(selectorInput, field, maximum: Double(Int32.max)), window.pid == pid else { return nil }
+            }
+            return window
         }
         let expectedPid: Int?
         if value(selectorInput, "pid") != nil {
@@ -572,6 +584,17 @@ enum MacNativeProviders {
         if let app = NSWorkspace.shared.frontmostApplication {
             value["pid"] = AnyEncodable(Int(app.processIdentifier))
             value["app"] = AnyEncodable(app.localizedName ?? "")
+            // A PID alone cannot distinguish two windows of the same application.
+            // Only publish a handle if the focused AX window maps to one CG record.
+            if let focused = MacAccessibilityProvider.focusedTarget(for: app.processIdentifier),
+               let records = windowInfo() {
+                let candidates: [(Int, MacWindowTarget)] = records.compactMap { record in
+                    guard record.pid == Int(app.processIdentifier), let b = record.bounds else { return nil }
+                    return (record.id, MacWindowTarget(
+                        bounds: CGRect(x: b.x, y: b.y, width: b.width, height: b.height), title: record.title))
+                }
+                if let id = focused.focusedID(in: candidates) { value["id"] = AnyEncodable(id) }
+            }
         }
         return value
     }

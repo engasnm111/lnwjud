@@ -3,12 +3,29 @@ packages:
   - packages/*
 
 overrides:
+  # Upgrade the archive reader and its ESM consumer together. Universal 2 imports a removed default export.
+  "@electron/asar": 4.3.4
+  "app-builder-lib>@electron/universal": 3.0.6
   "@electron/osx-sign>isbinaryfile": 5.0.7
+  # node-gyp 12 uses the stream API removed by tar 8. Native rebuilds on 13.2 target Node 24.15+.
+  "@electron/rebuild>node-gyp": 13.2.0
+  # Configured targets only extract tar files. Recheck Windows Node 24.0 before adding a tar.* target.
+  "app-builder-lib>tar": 8.1.7
+  "archiver-utils>glob": 14.0.9
+  "rimraf@2.6.3>glob": 14.0.9
   "brace-expansion@1": 1.1.21
   "brace-expansion@2": 2.1.7
-  "cross-spawn@7": 7.1.0
+  "cross-spawn@7": 7.1.2
+  "exceljs>unzipper": 0.12.5
   "exceljs>uuid": 11.1.1
   js-yaml: 4.3.2
+  "minimatch@9": 11.0.12
+  "minimatch@10": 11.0.12
+
+# electron-winstaller uses temp, which still calls the rimraf 2 callback API.
+# Adapt just the asynchronous glob call to the Promise API in glob 14.
+patchedDependencies:
+  "rimraf@2.6.3": patches/rimraf@2.6.3.patch
 
 onlyBuiltDependencies:
   - electron

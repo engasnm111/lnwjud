@@ -620,7 +620,8 @@ assert.deepEqual(value.dependencySettings.tunnel_client, {
   mode: 'manual', path: join(process.env.LNWJUD_SETUP_TEST_ROOT, 'Manual legacy tools', 'tunnel-client.exe'), present: false,
 });
 assert.ok(tools.rows.some((row) => row.title === 'read_files'));
-assert.ok(!tools.rows.some((row) => row.title === 'read_many_files'));
+assert.ok(tools.rows.some((row) => row.title === 'read_many_files'));
+assert.ok(!tools.rows.some((row) => row.title.startsWith('workspace_writer_lease_')));
 assert.ok(doctor.rows.some((row) => row.title === 'SQLite' && row.status === 'passed'));
 '@ | node --input-type=module
     Require ($LASTEXITCODE -eq 0) 'The installed MCP host lost the legacy workspace or Manual path.'

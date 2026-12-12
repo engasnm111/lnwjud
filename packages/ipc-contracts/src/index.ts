@@ -2,7 +2,7 @@ import type { WorkflowPrepareRequest, WorkflowTemplate, WorkflowDraft, CallHisto
 export type * from './workflow-contracts.js';
 
 export const APP_NAME = 'lnwjud';
-export const APP_VERSION = '6.0.7';
+export const APP_VERSION = '6.0.8';
 
 export interface WorkflowChoicesRequest {
   readonly workspaceId: string;

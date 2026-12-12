@@ -44,6 +44,7 @@ mod backup_restore;
 mod logs;
 mod projects;
 mod settings;
+pub(crate) use settings::extensions as extension_settings;
 
 pub(crate) const ACTIVE_WORKSPACES: &str = "active_workspace_ids";
 pub(crate) const SELECTED_WORKSPACE: &str = "selected_workspace_id";

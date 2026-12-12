@@ -4,11 +4,12 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,12 +17,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::{
     Result, RuntimeError,
     files::WorkspaceFiles,
-    mcp::schema_tool,
+    mcp::{ToolContract, decode_tool, schema_tool},
     store::{Store, parse_flag, setting_from, write_setting},
 };
 
 const SETTING_PREFIX: &str = "native_provider_enabled_";
 const OUTPUT_LIMIT: u64 = 64 * 1024;
+
+mod delegation;
+pub(crate) mod browser_inspect;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,8 +125,8 @@ pub(crate) fn set_enabled_from(
     }
 }
 
-pub(crate) fn tools() -> [rmcp::model::Tool; 5] {
-    [
+pub(crate) fn tools() -> Vec<ToolContract> {
+    let mut tools = vec![
         schema_tool::<BrowserRequest>(
             "browser_open_url",
             "Open an HTTP or HTTPS address in the user's default browser.",
@@ -143,20 +147,50 @@ pub(crate) fn tools() -> [rmcp::model::Tool; 5] {
             "codex_run",
             "Delegate a read-only task to the installed Codex CLI after Desktop approval.",
         ),
-    ]
+    ];
+    tools.extend(delegation::tools());
+    tools.extend(browser_inspect::tools());
+    tools
 }
 
 pub(crate) fn provider(name: &str) -> Option<Provider> {
     match name {
         "browser_open_url" => Some(Provider::Browser),
+        _ if browser_inspect::handles(name) => Some(Provider::Browser),
         "office_list_worksheets"
+        | "docx_merge"
+        | "office_status"
+        | "office"
+        | "office_excel"
+        | "office_word"
+        | "office_ppt"
+        | "office_powerpoint"
+        | "office_batch"
+        | "office_convert"
+        | "office_visio"
+        | "office_contacts"
+        | "office_calendar"
+        | "office_tasks"
+        | "office_project"
+        | "office_access"
+        | "office_outlook"
+        | "office_publisher"
         | "inspect_workbook"
         | "render_excel_preview"
         | "compare_workbook_layout" => Some(Provider::Office),
-        "wsl_status" => Some(Provider::Wsl),
+        "wsl_status" | "wsl_exec" | "wsl_fs" => Some(Provider::Wsl),
         "codex_status" | "codex_run" => Some(Provider::Codex),
+        _ if delegation::handles(name) => Some(Provider::Codex),
         _ => None,
     }
+}
+
+pub(crate) fn async_provider(name: &str) -> Option<Provider> {
+    provider(name).filter(|provider| match provider {
+        Provider::Office => name == "office_list_worksheets",
+        Provider::Wsl => name == "wsl_status",
+        _ => true,
+    })
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -192,23 +226,27 @@ struct CodexRequest {
 }
 
 pub(crate) async fn invoke(
-    store: &Store,
+    store: &Arc<Store>,
     files: &WorkspaceFiles,
     actor: &str,
     route: Provider,
     name: &str,
     arguments: Map<String, Value>,
+    session: &Arc<str>,
 ) -> Result<Value> {
     crate::mcp::tool_allowed(store, name)?;
     let workspace = &files.workspace().id;
     match route {
         Provider::Office => {
-            let request: OfficeRequest = decode(arguments)?;
+            let request: OfficeRequest = decode_tool(name, arguments)?;
             require_workspace(workspace, request.workspace_id.as_deref())?;
             office(files, request.path)
         }
+        Provider::Browser if browser_inspect::handles(name) => {
+            browser_inspect::invoke(store, workspace, actor, name, arguments).await
+        }
         Provider::Browser => {
-            let request: BrowserRequest = decode(arguments)?;
+            let request: BrowserRequest = decode_tool(name, arguments)?;
             require_workspace(workspace, request.workspace_id.as_deref())?;
             let url = browser_url(&request.url)?;
             tokio::task::spawn_blocking(move || {
@@ -219,12 +257,15 @@ pub(crate) async fn invoke(
             .map_err(|_| RuntimeError::Unavailable)?
         }
         Provider::Codex if name == "codex_run" => {
-            let request: CodexRequest = decode(arguments)?;
+            let request: CodexRequest = decode_tool(name, arguments)?;
             require_workspace(workspace, request.workspace_id.as_deref())?;
             run_codex(store, files, actor, request).await
         }
+        Provider::Codex if delegation::handles(name) => {
+            delegation::invoke(store, files, actor, session, name, arguments).await
+        }
         Provider::Codex | Provider::Wsl => {
-            let request: WorkspaceRequest = decode(arguments)?;
+            let request: WorkspaceRequest = decode_tool(name, arguments)?;
             require_workspace(workspace, request.workspace_id.as_deref())?;
             let (name, arguments) = match route {
                 Provider::Wsl => ("wsl", &["--list", "--quiet"][..]),
@@ -251,16 +292,19 @@ pub(crate) async fn invoke(
     }
 }
 
-async fn run_codex(
-    store: &Store,
-    files: &WorkspaceFiles,
-    actor: &str,
-    request: CodexRequest,
-) -> Result<Value> {
-    if request.instruction.trim().is_empty()
-        || request.instruction.len() > 1024
-        || request
-            .instruction
+const CODEX_EXEC_ARGS: &[&str] = &[
+    "exec",
+    "--sandbox",
+    "read-only",
+    "--ignore-user-config",
+    "--ephemeral",
+    "-",
+];
+
+fn checked_instruction(instruction: &str) -> Result<&str> {
+    if instruction.trim().is_empty()
+        || instruction.len() > 1024
+        || instruction
             .chars()
             .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
     {
@@ -268,11 +312,20 @@ async fn run_codex(
             "Choose a short, readable Codex instruction".to_owned(),
         ));
     }
+    Ok(instruction.trim())
+}
+
+async fn run_codex(
+    store: &Store,
+    files: &WorkspaceFiles,
+    actor: &str,
+    request: CodexRequest,
+) -> Result<Value> {
+    let instruction = checked_instruction(&request.instruction)?;
     let executable = discover("codex").ok_or_else(|| {
         RuntimeError::NotFound("The Codex executable could not be found".to_owned())
     })?;
     let cwd = &files.workspace().real_root_path;
-    let instruction = request.instruction.trim();
     let target = format!("{}\n{instruction}", cwd.display());
     let digest = Sha256::digest(format!(
         "codex_read_only:{}\0{target}",
@@ -289,25 +342,13 @@ async fn run_codex(
     )?;
     let result = run_command(
         &executable,
-        &[
-            "exec",
-            "--sandbox",
-            "read-only",
-            "--ignore-user-config",
-            "--ephemeral",
-            "-",
-        ],
+        CODEX_EXEC_ARGS,
         Some(cwd),
         Some(instruction),
         Duration::from_secs(40),
     )
     .await?;
     Ok(json!({ "state": "completed", "sandboxMode": "read-only", "output": result.trim() }))
-}
-
-fn decode<T: DeserializeOwned>(arguments: Map<String, Value>) -> Result<T> {
-    serde_json::from_value(Value::Object(arguments))
-        .map_err(|_| RuntimeError::Input("Invalid optional provider request".to_owned()))
 }
 
 fn require_workspace(workspace: &str, requested: Option<&str>) -> Result<()> {
@@ -408,7 +449,7 @@ fn office(files: &WorkspaceFiles, input: PathBuf) -> Result<Value> {
     )
 }
 
-fn discover(name: &str) -> Option<PathBuf> {
+pub(crate) fn discover(name: &str) -> Option<PathBuf> {
     let filename = if cfg!(windows) {
         format!("{name}.exe")
     } else {

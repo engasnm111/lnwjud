@@ -1,15 +1,16 @@
+use crate::mcp::ToolContract;
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rmcp::model::{Tool, ToolAnnotations};
+use rmcp::model::ToolAnnotations;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{decode, output, schema_tool};
+use super::{Empty, decode, decode_tool, output, schema_tool};
 use crate::{
     Result, RuntimeError,
     files::{
@@ -22,7 +23,8 @@ use crate::{
 };
 
 mod context;
-mod index;
+mod graph;
+pub(super) mod index;
 mod navigation;
 mod pages;
 mod project;
@@ -31,10 +33,6 @@ mod tests;
 mod workbooks;
 
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Empty {}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -76,6 +74,15 @@ struct ReadBatch {
     files: Vec<FilePart>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PartialBatch {
+    #[schemars(length(min = 1, max = 128))]
+    workspace_id: Option<String>,
+    #[schemars(length(min = 1, max = 500))]
+    files: Vec<FilePart>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FileData {
@@ -89,7 +96,7 @@ struct FileData {
     byte_length: Option<usize>,
 }
 
-pub(super) fn tools() -> Vec<Tool> {
+pub(super) fn tools() -> Vec<ToolContract> {
     let mut catalog = vec![
         read_tool::<Empty>(
             "workspace_list",
@@ -102,6 +109,10 @@ pub(super) fn tools() -> Vec<Tool> {
             "Read a bounded text, image or binary file inside the workspace.",
         ),
         read_tool::<ReadBatch>("read_files", "Read up to twenty guarded workspace files."),
+        read_tool::<PartialBatch>(
+            "read_many_files",
+            "Read up to 500 paths within the shared byte budget, preserving partial results and per-file errors.",
+        ),
         read_tool::<FileSearch>("search_files", "Search workspace file paths."),
         read_tool::<TextSearch>(
             "search_text",
@@ -111,15 +122,19 @@ pub(super) fn tools() -> Vec<Tool> {
     catalog.extend(pages::tools());
     catalog.extend(index::tools());
     catalog.extend(navigation::tools());
+    catalog.extend(graph::tools());
     catalog.extend(context::tools());
     catalog
 }
 
-pub(super) fn office_tools() -> Vec<Tool> {
+pub(super) fn office_tools() -> Vec<ToolContract> {
     workbooks::tools().into()
 }
 
-pub(super) fn read_tool<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
+pub(super) fn read_tool<T: JsonSchema + serde::de::DeserializeOwned + 'static>(
+    name: &'static str,
+    description: &'static str,
+) -> ToolContract {
     schema_tool::<T>(name, description)
         .with_annotations(ToolAnnotations::new().read_only(true).destructive(false))
 }
@@ -132,18 +147,18 @@ pub(super) fn invoke(
     session_id: &str,
 ) -> Option<Result<Value>> {
     let result = match name {
-        "workspace_list" => apply::<Empty>(arguments, |_| {
+        "workspace_list" => apply::<Empty>(name, arguments, |_| {
             Ok(json!([workspace_info(files.workspace())?]))
         }),
-        "workspace_info" => apply::<WorkspaceRequest>(arguments, |request| {
+        "workspace_info" => apply::<WorkspaceRequest>(name, arguments, |request| {
             checked_workspace(files, Some(&request.workspace_id))?;
             workspace_info(files.workspace())
         }),
-        "workspace_tree" => apply::<TreeRequest>(arguments, |request| {
+        "workspace_tree" => apply::<TreeRequest>(name, arguments, |request| {
             checked_workspace(files, request.workspace_id.as_deref())?;
             output(tree(files, request)?)
         }),
-        "read_file" => apply::<ReadRequest>(arguments, |request| {
+        "read_file" => apply::<ReadRequest>(name, arguments, |request| {
             checked_workspace(files, request.workspace_id.as_deref())?;
             output(read_file(
                 files,
@@ -152,15 +167,19 @@ pub(super) fn invoke(
                 request.end_line,
             )?)
         }),
-        "read_files" | "read_many_files" => apply::<ReadBatch>(arguments, |request| {
+        "read_files" => apply::<ReadBatch>(name, arguments, |request| {
             checked_workspace(files, request.workspace_id.as_deref())?;
-            read_files(files, request.files, name == "read_many_files")
+            read_files(files, request.files, false)
         }),
-        "search_files" => apply::<FileSearch>(arguments, |request| {
+        "read_many_files" => apply::<PartialBatch>(name, arguments, |request| {
+            checked_workspace(files, request.workspace_id.as_deref())?;
+            read_files(files, request.files, true)
+        }),
+        "search_files" => apply::<FileSearch>(name, arguments, |request| {
             checked_workspace(files, request.workspace_id.as_deref())?;
             output(search_files(files, request)?)
         }),
-        "search_text" => apply::<TextSearch>(arguments, |request| {
+        "search_text" => apply::<TextSearch>(name, arguments, |request| {
             checked_workspace(files, request.workspace_id.as_deref())?;
             output(search_text(files, request)?)
         }),
@@ -180,21 +199,20 @@ pub(super) fn invoke(
         | "workspace_snapshot" => {
             return context::invoke(name, arguments, files, store, session_id);
         }
-        _ => return navigation::invoke(name, arguments, files, store),
+        _ => {
+            return navigation::invoke(name, arguments, files, store)
+                .or_else(|| graph::invoke(name, arguments, files, store));
+        }
     };
     Some(result)
 }
 
-fn apply<T: serde::de::DeserializeOwned>(
+fn apply<T: serde::de::DeserializeOwned + 'static>(
+    name: &str,
     arguments: &Map<String, Value>,
     run: impl FnOnce(T) -> Result<Value>,
 ) -> Result<Value> {
-    if arguments.values().any(Value::is_null) {
-        return Err(RuntimeError::Input(
-            "Workspace arguments cannot be null".to_owned(),
-        ));
-    }
-    let input = decode(arguments.clone())?;
+    let input = decode_tool(name, arguments.clone())?;
     run(input)
 }
 

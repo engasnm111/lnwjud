@@ -1,5 +1,6 @@
 //! Process, Git, and project-runner MCP tools.
 
+use crate::mcp::ToolContract;
 use std::{
     collections::BTreeMap,
     io::Read,
@@ -10,13 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rmcp::model::Tool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{McpHost, decode, schema_tool, workspace_files::read_tool};
+use super::{McpHost, decode_tool, schema_tool, workspace_files::read_tool};
 use crate::{
     Result, RuntimeError,
     process_logs::{LineBuffer, LogRing, MAX_ACTIVE, MAX_TERMINAL},
@@ -87,6 +87,16 @@ struct ProjectTask {
     max_output_bytes: Option<usize>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Benchmark {
+    workspace_id: Option<String>,
+    #[schemars(range(min = 1, max = 5))]
+    iterations: Option<u8>,
+    #[schemars(range(min = 1, max = 300000))]
+    timeout_ms: Option<u64>,
+}
+
 struct Managed {
     workspace_id: String,
     session_id: String,
@@ -107,7 +117,7 @@ pub(crate) struct Processes {
     entries: Mutex<BTreeMap<String, Managed>>,
 }
 
-pub(super) fn tools() -> Vec<Tool> {
+pub(super) fn tools() -> Vec<ToolContract> {
     vec![
         schema_tool::<ProcessStart>(
             "process_start",
@@ -149,6 +159,22 @@ pub(super) fn tools() -> Vec<Tool> {
             "project_typecheck",
             "Run the workspace typecheck script behind its real package or Cargo project.",
         ),
+        schema_tool::<ProcessList>(
+            "project_dev",
+            "Start the package dev script or locked Cargo project as a managed process. Use process_logs and process_stop with its handle.",
+        ),
+        schema_tool::<Benchmark>(
+            "benchmark_run",
+            "Measure the project's benchmark script or locked Cargo bench, with bounded repetitions and median wall time.",
+        ),
+        schema_tool::<ProjectTask>(
+            "run_affected_tests",
+            "Find tests linked to Git changes, run supported Node tests directly and use the full suite when coverage is uncertain.",
+        ),
+        schema_tool::<ProjectTask>(
+            "verify_incremental",
+            "Inspect Git changes, then check types and run tests when the worktree changed. Stop on a failed stage.",
+        ),
     ]
 }
 
@@ -165,13 +191,17 @@ pub(super) fn handles(name: &str) -> bool {
             | "project_build"
             | "project_lint"
             | "project_typecheck"
+            | "project_dev"
+            | "benchmark_run"
+            | "run_affected_tests"
+            | "verify_incremental"
     )
 }
 
 pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) -> Result<Value> {
     match name {
         "process_start" => {
-            let input: ProcessStart = decode(arguments)?;
+            let input: ProcessStart = decode_tool(name, arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
             host.verify_idle_workspace()?;
             let mutation = host.store.enter_mutation(&host.files.workspace().id)?;
@@ -188,7 +218,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             )
         }
         "process_list" => {
-            let input: ProcessList = decode(arguments)?;
+            let input: ProcessList = decode_tool(name, arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
             Ok(json!(
                 host.processes
@@ -196,7 +226,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             ))
         }
         "process_status" => {
-            let input: ProcessId = decode(arguments)?;
+            let input: ProcessId = decode_tool(name, arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
             Ok(host.processes.status(
                 &host.files.workspace().id,
@@ -205,7 +235,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             ))
         }
         "process_logs" => {
-            let input: ProcessId = decode(arguments)?;
+            let input: ProcessId = decode_tool(name, arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
             Ok(host.processes.logs(
                 &host.files.workspace().id,
@@ -215,7 +245,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             ))
         }
         "process_stop" => {
-            let input: ProcessId = decode(arguments)?;
+            let input: ProcessId = decode_tool(name, arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
             // Stopping an owned native process must remain possible while a
             // legacy writer is being reconciled; it does not start new work.
@@ -225,9 +255,14 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
                 &input.process_id,
             )
         }
-        "git" => git(host, decode(arguments)?),
+        "git" => git(host, decode_tool(name, arguments)?),
+        "project_dev" => start_dev(host, decode_tool(name, arguments)?),
+        "benchmark_run" => benchmark(host, decode_tool(name, arguments)?),
+        "run_affected_tests" | "verify_incremental" => {
+            check_changes(host, name, decode_tool(name, arguments)?)
+        }
         "project_test" | "project_build" | "project_lint" | "project_typecheck" => {
-            project_task(host, name, decode(arguments)?)
+            project_task(host, name, decode_tool(name, arguments)?)
         }
         _ => Err(RuntimeError::NotFound("Tool is not available".to_owned())),
     }
@@ -563,6 +598,180 @@ fn checked_branch(value: Option<&str>) -> Result<String> {
     Ok(branch.to_owned())
 }
 
+fn start_dev(host: &McpHost, input: ProcessList) -> Result<Value> {
+    host.check_workspace(input.workspace_id.as_deref())?;
+    let script = project_command(&host.files.workspace().real_root_path, "project_dev")?;
+    // All tokens are fixed runner names or literal arguments from project_command.
+    let mut parts = script.split_ascii_whitespace();
+    let runner = parts.next().ok_or(RuntimeError::Unavailable)?;
+    let executable = if cfg!(windows) && matches!(runner, "npm" | "corepack" | "yarn") {
+        format!("{runner}.cmd")
+    } else {
+        runner.to_owned()
+    };
+    let args = json!({"workspaceId":host.files.workspace().id,"executable":executable,"args":parts.collect::<Vec<_>>()});
+    let arguments = args.as_object().cloned().ok_or(RuntimeError::Unavailable)?;
+    let (scoped, policy) = host.admit("process_start", &arguments)?;
+    if scoped.files.workspace() != host.files.workspace() {
+        return Err(RuntimeError::Denied("Project changed".into()));
+    }
+    let mut result = scoped.call("process_start", arguments, &policy)?;
+    result["projectCommand"] = json!(script);
+    Ok(result)
+}
+
+fn benchmark(host: &McpHost, input: Benchmark) -> Result<Value> {
+    host.check_workspace(input.workspace_id.as_deref())?;
+    let iterations = input.iterations.unwrap_or(3);
+    let timeout = input.timeout_ms.unwrap_or(60_000);
+    if !(1..=5).contains(&iterations) || !(1..=300_000).contains(&timeout) {
+        return Err(RuntimeError::Input(
+            "Choose 1–5 iterations and 1–300000 ms per run".into(),
+        ));
+    }
+    let mut samples = Vec::new();
+    let mut last = Value::Null;
+    for _ in 0..iterations {
+        if host.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Unavailable);
+        }
+        let start = Instant::now();
+        last = project_task(
+            host,
+            "benchmark_run",
+            ProjectTask {
+                workspace_id: input.workspace_id.clone(),
+                timeout_ms: Some(timeout),
+                max_output_bytes: Some(65536),
+            },
+        )?;
+        if last["exitCode"] != 0 || last["timedOut"] == true {
+            break;
+        }
+        samples.push(start.elapsed().as_millis() as u64);
+    }
+    let mut sorted = samples.clone();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let median = (n != 0).then(|| (sorted[(n - 1) / 2] + sorted[n / 2]) as f64 / 2.0);
+    Ok(
+        json!({"samplesMs":samples,"medianMs":median,"completed":n,"passed":n==iterations as usize,"last":last}),
+    )
+}
+
+fn check_changes(host: &McpHost, name: &str, request: ProjectTask) -> Result<Value> {
+    host.check_workspace(request.workspace_id.as_deref())?;
+    let id = &host.files.workspace().id;
+    let status = host.read_child("git_status", json!({"workspaceId":id}))?;
+    let changed = status["entries"]
+        .as_array()
+        .ok_or(RuntimeError::Unavailable)?;
+    if changed.is_empty() && status["truncated"] != true {
+        return Ok(json!({"executed":false,"reason":"clean_worktree","checks":[]}));
+    }
+    let root = &host.files.workspace().real_root_path;
+    let mut steps = Vec::new();
+    if name == "verify_incremental" && project_command(root, "project_typecheck").is_ok() {
+        steps.push("project_typecheck");
+    }
+    steps.push("project_test");
+    let mut checks = Vec::new();
+    let mut passed = true;
+    for step in steps {
+        let args = json!({"workspaceId":id,"timeoutMs":request.timeout_ms,"maxOutputBytes":request.max_output_bytes});
+        let arguments = args.as_object().cloned().ok_or(RuntimeError::Unavailable)?;
+        let (scoped, policy) = host.admit(step, &arguments)?;
+        if scoped.files.workspace() != host.files.workspace() {
+            return Err(RuntimeError::Denied("Project changed".into()));
+        }
+        if host.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Unavailable);
+        }
+        let mut targets = std::collections::BTreeSet::new();
+        let targeted = step == "project_test"
+            && name == "run_affected_tests"
+            && status["truncated"] != true
+            && changed.len() <= 12
+            && node_test_runner(host)?
+            && host.read_child("workspace_index_status", json!({"workspaceId":id}))?["indexed"]
+                == true;
+        if targeted {
+            for entry in changed {
+                let path = entry["path"].as_str().ok_or(RuntimeError::Unavailable)?;
+                if entry["oldPath"].is_string() || !path.ends_with(".js") {
+                    targets.clear();
+                    break;
+                }
+                let related = host.read_child(
+                    "test_context",
+                    json!({"workspaceId":id,"path":path,"depth":8,"limit":50}),
+                )?;
+                let tests = related["tests"]
+                    .as_array()
+                    .ok_or(RuntimeError::Unavailable)?;
+                if tests.is_empty() || related["truncated"] == true || related["hasMore"] == true {
+                    targets.clear();
+                    break;
+                }
+                for test in tests {
+                    let p = test["path"].as_str().unwrap_or("");
+                    if !p.ends_with(".js")
+                        || p.starts_with('-')
+                        || !p
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
+                    {
+                        return Err(RuntimeError::Input(
+                            "Run the full project tests for nonstandard test paths".into(),
+                        ));
+                    }
+                    let relative = host.files.scoped_path(Path::new(p))?;
+                    host.files.canonical_read_path(relative)?;
+                    targets.insert(p.to_owned());
+                }
+            }
+        }
+        let result = if !targets.is_empty() && targets.len() <= 50 {
+            let command = format!(
+                "node --test {}",
+                targets.iter().cloned().collect::<Vec<_>>().join(" ")
+            );
+            host.verify_development_mutation()?;
+            let mut result = shell::invoke(
+                &host.files,
+                ShellRequest {
+                    workspace_id: Some(id.clone()),
+                    command,
+                    cwd: None,
+                    timeout_ms: request.timeout_ms,
+                    max_output_bytes: request.max_output_bytes,
+                },
+            )?;
+            result["selectedTests"] = json!(targets);
+            result
+        } else {
+            scoped.call(step, arguments, &policy)?
+        };
+        passed = result["exitCode"] == 0 && result["timedOut"] != true;
+        checks.push(json!({"tool":step,"result":result}));
+        if !passed {
+            break;
+        }
+    }
+    Ok(json!({"executed":true,"changedFiles":changed.len(),"checks":checks,"passed":passed}))
+}
+
+fn node_test_runner(host: &McpHost) -> Result<bool> {
+    let mut bytes = Vec::new();
+    let file = match host.files.open_guarded_read(Path::new("package.json")) {
+        Ok(file) => file,
+        Err(_) => return Ok(false),
+    };
+    file.take(1_048_576).read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice::<Value>(&bytes)
+        .is_ok_and(|pkg| pkg["scripts"]["test"] == "node --test"))
+}
+
 fn project_task(host: &McpHost, name: &str, request: ProjectTask) -> Result<Value> {
     host.check_workspace(request.workspace_id.as_deref())?;
     let root = &host.files.workspace().real_root_path;
@@ -589,6 +798,8 @@ fn project_command(root: &Path, name: &str) -> Result<String> {
         "project_build" => "build",
         "project_lint" => "lint",
         "project_typecheck" => "typecheck",
+        "project_dev" => "dev",
+        "benchmark_run" => "benchmark",
         _ => {
             return Err(RuntimeError::NotFound(
                 "Project task is not available".to_owned(),
@@ -614,6 +825,8 @@ fn project_command(root: &Path, name: &str) -> Result<String> {
             "build" => "cargo build --locked".to_owned(),
             "lint" => "cargo clippy --locked --all-targets -- -D warnings".to_owned(),
             "typecheck" => "cargo check --locked".to_owned(),
+            "dev" => "cargo run --locked".to_owned(),
+            "benchmark" => "cargo bench --locked".to_owned(),
             _ => unreachable!(),
         });
     }

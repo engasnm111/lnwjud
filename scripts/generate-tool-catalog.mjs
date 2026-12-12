@@ -139,7 +139,7 @@ expectedReleaseChecklist = replaceRequired(
   'Release checklist runtime counts',
 );
 const nativeCatalog = JSON.parse(await readFile(path.join(repositoryRoot, 'config', 'native-tool-catalog.json'), 'utf8'));
-const nativeCount = nativeCatalog.tools.filter((tool) => tool.scope === 'default').length;
+const nativeCount = nativeCatalog.tools.filter((tool) => tool.scope === 'default' && !tool.platforms).length;
 let expectedConciseReadme = replaceRequired(
   currentConciseReadme,
   /(Rust runtime, Tauri desktop and )\d+( core MCP tools)/,

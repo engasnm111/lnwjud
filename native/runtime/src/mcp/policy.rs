@@ -191,7 +191,23 @@ impl Policy {
             .is_some_and(crate::file_edit::protected_path);
         let decision = self.decision(permission);
         let approval = !self.bypass
-            && (matches!(name, "restore_checkpoint" | "codex_run")
+            && (matches!(
+                name,
+                "restore_checkpoint"
+                    | "codex_run"
+                    | "delegate"
+                    | "parallel_delegate"
+                    | "agent_swarm_run"
+                    | "workspace_register"
+                    | "web_fetch"
+                    | "wsl_exec"
+                    | "docx_merge"
+                    | "self_heal_apply"
+            ) || super::hub::starts_server(name)
+                || super::repositories::approved_action(name)
+                || crate::optional_tools::browser_inspect::handles(name)
+                || crate::file_edit::operations::modifies(name)
+                || super::desktop::requires_approval(name, arguments)
                 || (write && (self.file_write_approval || protected))
                 || decision == Decision::Ask);
         let (outcome, reason) = match decision {
@@ -214,34 +230,73 @@ impl Policy {
 }
 
 pub(super) fn starts_workspace_mutation(name: &str, arguments: &Map<String, Value>) -> bool {
-    matches!(
-        name,
-        "write_file"
-            | "edit_file"
-            | "restore_checkpoint"
-            | "shell"
-            | "project_test"
-            | "project_build"
-            | "project_lint"
-            | "project_typecheck"
-            | "engineering_start_task"
-            | "engineering_inspect_diff"
-    ) || (name == "git"
-        && !arguments
-            .get("operation")
-            .and_then(Value::as_str)
-            .is_some_and(|operation| operation.trim().eq_ignore_ascii_case("status")))
+    super::hub::starts_server(name)
+        || (name == "docx_merge" && arguments.get("dryRun") == Some(&Value::Bool(false)))
+        || name == "screen_record"
+        || crate::file_edit::operations::modifies(name)
+        || matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "restore_checkpoint"
+                | "shell"
+                | "run_affected_tests"
+                | "verify_incremental"
+                | "benchmark_run"
+                | "project_test"
+                | "project_build"
+                | "project_lint"
+                | "project_typecheck"
+                | "engineering_start_task"
+                | "engineering_inspect_diff"
+        )
+        || (name == "git"
+            && !arguments
+                .get("operation")
+                .and_then(Value::as_str)
+                .is_some_and(|operation| operation.trim().eq_ignore_ascii_case("status")))
 }
 
 fn has_native_approval(name: &str) -> bool {
-    matches!(
-        name,
-        "write_file" | "edit_file" | "restore_checkpoint" | "codex_run"
-    )
+    super::desktop::handles(name)
+        || super::repositories::approved_action(name)
+        || crate::optional_tools::browser_inspect::handles(name)
+        || super::hub::starts_server(name)
+        || crate::file_edit::operations::modifies(name)
+        || matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "restore_checkpoint"
+                | "codex_run"
+                | "delegate"
+                | "parallel_delegate"
+                | "agent_swarm_run"
+                | "workspace_register"
+                | "web_fetch"
+                | "wsl_exec"
+                | "docx_merge"
+                | "self_heal_apply"
+        )
 }
 
 pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Option<Permission> {
     use Permission::*;
+    if let Some((permission, _)) = super::family(name) {
+        return Some(permission);
+    }
+    if super::desktop::handles(name) {
+        return Some(super::desktop::permission(name, arguments));
+    }
+    if crate::file_edit::operations::handles(name) {
+        return Some(if name == "delete_file" {
+            Dangerous
+        } else if crate::file_edit::operations::modifies(name) {
+            Write
+        } else {
+            Read
+        });
+    }
     if name == "shell" {
         return Some(
             if crate::shell::dangerous(
@@ -263,6 +318,10 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
         name,
         "process_start"
             | "process_stop"
+            | "project_dev"
+            | "benchmark_run"
+            | "run_affected_tests"
+            | "verify_incremental"
             | "git"
             | "project_test"
             | "project_build"
@@ -272,6 +331,7 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
         return Some(Execute);
     }
     if super::discovery::handles(name)
+        || crate::optional_tools::browser_inspect::handles(name)
         || super::git_tools::handles(name)
         || super::logs::handles(name)
     {
@@ -300,6 +360,11 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
         | "office_list_worksheets"
         | "wsl_status"
         | "codex_status"
+        | "codex_task_list"
+        | "codex_task_status"
+        | "codex_task_logs"
+        | "delegate_status"
+        | "delegate_result"
         | "workspace_index_status"
         | "inspect_workbook"
         | "render_excel_preview"
@@ -313,13 +378,22 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
         | "repo_map"
         | "context_expand"
         | "dependency_context"
+        | "import_graph"
+        | "dependency_graph"
+        | "module_graph"
+        | "trace_symbol"
+        | "discover_tests"
+        | "test_context"
+        | "symbol_context"
+        | "context_ranking"
         | "workspace_context"
         | "workspace_context_continue"
         | "workspace_full_scan"
         | "workspace_full_scan_continue"
         | "workspace_snapshot"
         | "permission_profile"
-        | "permission_check" => Read,
+        | "permission_check"
+        | "dry_run" => Read,
         "write_file"
         | "edit_file"
         | "restore_checkpoint"
@@ -335,7 +409,8 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
         | "revise_goal_intent"
         | "finish_goal"
         | "workspace_index" => Write,
-        "codex_run" | "browser_open_url" => Execute,
+        "codex_run" | "browser_open_url" | "delegate" | "parallel_delegate" | "agent_swarm_run"
+        | "delegate_cancel" | "codex_stop" => Execute,
         _ => return None,
     })
 }

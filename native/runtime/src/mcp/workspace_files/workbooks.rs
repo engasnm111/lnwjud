@@ -1,9 +1,9 @@
+use crate::mcp::ToolContract;
 use std::{
     io::{Read, Seek},
     path::{Component, Path, PathBuf},
 };
 
-use rmcp::model::Tool;
 use roxmltree::{Document, Node};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -57,7 +57,7 @@ struct Workbook {
     sample: Option<Vec<Vec<Value>>>,
 }
 
-pub(super) fn tools() -> [Tool; 3] {
+pub(super) fn tools() -> [ToolContract; 3] {
     [
         read_tool::<DocumentRequest>(
             "inspect_workbook",
@@ -81,7 +81,7 @@ pub(super) fn invoke(
 ) -> Option<Result<Value>> {
     match name {
         "inspect_workbook" | "render_excel_preview" => {
-            Some(apply::<DocumentRequest>(arguments, |request| {
+            Some(apply::<DocumentRequest>(name, arguments, |request| {
                 checked_workspace(files, Some(&request.workspace_id))?;
                 let path = request
                     .file_path
@@ -116,7 +116,7 @@ pub(super) fn invoke(
                 }
             }))
         }
-        "compare_workbook_layout" => Some(apply::<CompareRequest>(arguments, |request| {
+        "compare_workbook_layout" => Some(apply::<CompareRequest>(name, arguments, |request| {
             checked_workspace(files, Some(&request.workspace_id))?;
             let baseline = request
                 .baseline_path

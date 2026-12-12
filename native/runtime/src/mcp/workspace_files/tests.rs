@@ -103,7 +103,15 @@ fn legacy_file_calls_preserve_text_binary_and_batch_contracts() -> Result<()> {
             .code(),
         "FILE_NOT_FOUND"
     );
-    assert!(!tools().iter().any(|tool| tool.name == "read_many_files"));
+    let catalog = tools();
+    for (name, limit) in [("read_files", 20), ("read_many_files", 500)] {
+        let schema = &catalog
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap()
+            .input_schema;
+        assert_eq!(schema["properties"]["files"]["maxItems"], limit);
+    }
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 #![allow(clippy::items_after_test_module)]
 
+use crate::mcp::ToolContract;
 use std::{
     collections::HashSet,
     io::Read,
@@ -10,7 +11,7 @@ use std::{
 
 use cap_std::fs::Metadata;
 use regex::Regex;
-use rmcp::model::{Tool, ToolAnnotations};
+use rmcp::model::ToolAnnotations;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -90,7 +91,7 @@ pub(super) struct SourceSymbols {
     pub(super) interfaces: Vec<String>,
 }
 
-pub(super) fn tools() -> [Tool; 2] {
+pub(super) fn tools() -> [ToolContract; 2] {
     [
         schema_tool::<IndexRequest>(
             "workspace_index",
@@ -111,11 +112,11 @@ pub(super) fn invoke(
     store: &Store,
 ) -> Option<Result<Value>> {
     match name {
-        "workspace_index" => Some(apply::<IndexRequest>(arguments, |request| {
+        "workspace_index" => Some(apply::<IndexRequest>(name, arguments, |request| {
             checked_workspace(files, Some(&request.workspace_id))?;
             output(build(files, store, request.include_ignored)?)
         })),
-        "workspace_index_status" => Some(apply::<WorkspaceRequest>(arguments, |request| {
+        "workspace_index_status" => Some(apply::<WorkspaceRequest>(name, arguments, |request| {
             checked_workspace(files, Some(&request.workspace_id))?;
             status(files, store)
         })),
@@ -175,6 +176,10 @@ fn build(files: &WorkspaceFiles, store: &Store, include_ignored: bool) -> Result
     }
     write_setting(&database, &setting_key(files), &encoded)?;
     Ok(snapshot)
+}
+
+pub(in crate::mcp) fn health(files: &WorkspaceFiles, store: &Store) -> Result<Option<String>> {
+    Ok(load(files, store)?.map(|snapshot| snapshot.indexed_at))
 }
 
 fn status(files: &WorkspaceFiles, store: &Store) -> Result<Value> {
@@ -240,7 +245,7 @@ pub(super) fn load(files: &WorkspaceFiles, store: &Store) -> Result<Option<Snaps
     Ok(Some(snapshot))
 }
 
-fn setting_key(files: &WorkspaceFiles) -> String {
+pub(in crate::mcp) fn setting_key(files: &WorkspaceFiles) -> String {
     format!("native_workspace_index_v1:{}", files.workspace().id)
 }
 

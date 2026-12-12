@@ -1,4 +1,4 @@
-use rmcp::model::Tool;
+use crate::mcp::ToolContract;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -32,7 +32,7 @@ struct ExpansionRequest {
     symbol: Option<String>,
 }
 
-pub(super) fn tools() -> Vec<Tool> {
+pub(super) fn tools() -> Vec<ToolContract> {
     vec![
         read_tool::<SymbolRequest>(
             "symbol_search",
@@ -82,7 +82,7 @@ pub(super) fn invoke(
         | "find_references"
         | "find_implementations"
         | "call_hierarchy"
-        | "type_search" => Some(apply::<SymbolRequest>(arguments, |request| {
+        | "type_search" => Some(apply::<SymbolRequest>(name, arguments, |request| {
             let Some(id) = request.workspace_id.as_deref() else {
                 return Ok(workspace_needed(name));
             };
@@ -102,7 +102,7 @@ pub(super) fn invoke(
                 "matches": matches, "lowerRankedResultsRemainAvailable": candidates.next().is_some(),
             }))
         })),
-        "repo_map" => Some(apply::<RepoMapRequest>(arguments, |request| {
+        "repo_map" => Some(apply::<RepoMapRequest>(name, arguments, |request| {
             let Some(id) = request.workspace_id.as_deref() else {
                 return Ok(
                     json!({"workspaceId": Value::Null, "entries": [], "indexed": false, "traversable": true}),
@@ -126,7 +126,7 @@ pub(super) fn invoke(
             }))
         })),
         "context_expand" | "dependency_context" => {
-            Some(apply::<ExpansionRequest>(arguments, |request| {
+            Some(apply::<ExpansionRequest>(name, arguments, |request| {
                 let Some(id) = request.workspace_id.as_deref() else {
                     return Ok(workspace_needed(name));
                 };

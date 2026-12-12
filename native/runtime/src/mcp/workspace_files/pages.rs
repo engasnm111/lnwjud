@@ -1,3 +1,4 @@
+use crate::mcp::ToolContract;
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -7,7 +8,6 @@ use std::{
 };
 
 use cap_std::{fs::File, time::SystemTime};
-use rmcp::model::Tool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -78,7 +78,7 @@ struct Cursor {
     page: Page,
 }
 
-pub(super) fn tools() -> [Tool; 2] {
+pub(super) fn tools() -> [ToolContract; 2] {
     [
         read_tool::<PageRequest>(
             "read_file_page",
@@ -99,7 +99,7 @@ pub(super) fn invoke(
     session: &str,
 ) -> Option<Result<Value>> {
     match name {
-        "read_file_page" => Some(apply::<PageRequest>(arguments, |request| {
+        "read_file_page" => Some(apply::<PageRequest>(name, arguments, |request| {
             checked_workspace(files, request.workspace_id.as_deref())?;
             let start_line = request.start_line.unwrap_or(1);
             if start_line == 0 || request.path.trim().is_empty() {
@@ -122,7 +122,7 @@ pub(super) fn invoke(
             };
             read_at(files, store, session, page)
         })),
-        "read_file_page_continue" => Some(apply::<ContinueRequest>(arguments, |request| {
+        "read_file_page_continue" => Some(apply::<ContinueRequest>(name, arguments, |request| {
             let token =
                 Uuid::parse_str(request.continuation_token.trim()).map_err(|_| invalid_token())?;
             let mut page = consume(files, store, session, token)?;

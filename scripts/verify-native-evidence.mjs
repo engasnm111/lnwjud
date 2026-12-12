@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {createReadStream} from 'node:fs';
+import {createReadStream,existsSync} from 'node:fs';
 import {readFile,writeFile} from 'node:fs/promises';
-import {join,resolve} from 'node:path';
+import {dirname,join,resolve} from 'node:path';
 import process from 'node:process';
 import {URL,pathToFileURL} from 'node:url';
 
 const catalog=JSON.parse(await readFile(new URL('../config/native-tool-catalog.json',import.meta.url),'utf8'));
-const required=catalog.tools.filter(tool=>tool.scope==='default').map(tool=>tool.name).sort();
-assert.equal(new Set(required).size,required.length);
+assert.equal(new Set(catalog.tools.map(tool=>tool.name)).size,catalog.tools.length);
+export function runtimeCatalog(runtime){
+  const desktop=process.platform==='win32' || existsSync(join(dirname(runtime),
+    process.platform==='darwin'?'lnwjud-macos-host':'lnwjud-linux-host'));
+  return catalog.tools.filter(tool=>(tool.scope==='default' || (desktop && tool.scope==='desktop'))
+    && (!tool.platforms || tool.platforms.includes(process.platform)));
+}
+const requiredNames=runtime=>runtimeCatalog(runtime).map(tool=>tool.name).sort();
 const version=JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8')).version;
 async function digest(file) {
   const hash=createHash('sha256');
@@ -33,6 +39,7 @@ export async function beginEvidence(runtime,output){
 }
 export async function finishEvidence(started,kind,observed){
   if(!started)return;
+  const required=requiredNames(started.runtime);
   assert.deepEqual(source(),{sourceCommit:started.identity.sourceCommit,sourceDirty:started.identity.sourceDirty});
   assert.equal(await digest(started.runtime),started.identity.runtimeSha256,'The tested runtime changed');
   const passed=[...new Set(observed)].sort();
@@ -43,7 +50,8 @@ export async function finishEvidence(started,kind,observed){
   },null,2)+'\n',{flag:'wx'});
 }
 
-async function merge(directory,runtime){
+export async function verifyBehavioralCoverage(directory,runtime){
+  const required=requiredNames(runtime);
   const started=await beginEvidence(runtime,join(directory,'mcp-coverage.json'));
   const suites=[
     ['mcp-contract.json','native MCP transport and mutation fixtures'],
@@ -73,12 +81,17 @@ async function merge(directory,runtime){
   const missing=[...covered].filter(([,suites])=>suites.length===0).map(([name])=>name);
   assert.deepEqual(missing,[],'Every default catalog tool must have at least one completed behavioral fixture');
   assert.equal(await digest(runtime),started.identity.runtimeSha256);
-  await writeFile(started.output,JSON.stringify({
+  return {
     schemaVersion:1,kind:'native MCP catalog behavioral baseline',releaseParity:false,
     ...started.identity,required,passed:required,notCovered:missing,reports,
     coverage:Object.fromEntries(covered),
-    limitations:['Representative behavioral fixtures, not all input combinations or legacy feature equivalence','Scheduled receipts are isolated synthetic fixtures, not a live ChatGPT task','Renderer IPC and platform packaging require independent evidence'],
-  },null,2)+'\n',{flag:'wx'});
+    limitations:['Representative behavioral fixtures, not all input combinations or legacy feature equivalence','Desktop probes cover input rejection without controlling a live user session','Scheduled receipts are isolated synthetic fixtures, not a live ChatGPT task','Renderer IPC and platform packaging require independent evidence'],
+  };
+}
+async function merge(directory,runtime){
+  const report=await verifyBehavioralCoverage(directory,runtime);
+  const {required}=report;
+  await writeFile(join(directory,'mcp-coverage.json'),JSON.stringify(report,null,2)+'\n',{flag:'wx'});
   process.stdout.write('Verified baseline assertions for '+required.length+'/'+required.length+' default native MCP tools; not full release parity.\n');
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){

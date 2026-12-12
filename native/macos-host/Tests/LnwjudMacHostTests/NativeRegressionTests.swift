@@ -86,6 +86,10 @@ final class NativeRegressionTests: XCTestCase {
         XCTAssertNil(selected.uniqueMatch(in: [focused]))
         XCTAssertNil(selected.uniqueMatch(in: [selected, selected]))
         XCTAssertNil(selected.uniqueMatch(in: [MacWindowTarget(bounds: selected.bounds, title: "Other")]))
+        XCTAssertEqual(selected.focusedID(in: [(10, focused), (27, selected)]), 27)
+        XCTAssertNil(selected.focusedID(in: [(10, selected), (27, selected)]))
+        XCTAssertNil(selected.focusedID(in: [(0, selected)]))
+        XCTAssertNil(selected.focusedID(in: []))
     }
 
     func testImageLargerThan4096Base64CharactersCanBeDecodedAndAnnotated() throws {

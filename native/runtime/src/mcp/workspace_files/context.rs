@@ -1,3 +1,4 @@
+use crate::mcp::ToolContract;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -5,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rmcp::model::Tool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -239,7 +239,7 @@ struct Cursor {
     page: Page,
 }
 
-pub(super) fn tools() -> Vec<Tool> {
+pub(super) fn tools() -> Vec<ToolContract> {
     vec![
         read_tool::<ContextRequest>(
             "workspace_context",
@@ -272,18 +272,18 @@ pub(super) fn invoke(
     session: &str,
 ) -> Option<Result<Value>> {
     let result = match name {
-        "workspace_context" => apply::<ContextRequest>(arguments, |request| {
+        "workspace_context" => apply::<ContextRequest>(name, arguments, |request| {
             checked_workspace(files, request.workspace_id.as_deref())?;
             let page = prepare_context(files, request)?;
             context_page(files, store, session, page)
         }),
-        "workspace_full_scan" => apply::<ScanRequest>(arguments, |request| {
+        "workspace_full_scan" => apply::<ScanRequest>(name, arguments, |request| {
             checked_workspace(files, request.workspace_id.as_deref())?;
             let page = prepare_scan(files, request)?;
             scan_page(files, store, session, page)
         }),
         "workspace_context_continue" | "workspace_full_scan_continue" => {
-            apply::<ContinueRequest>(arguments, |request| {
+            apply::<ContinueRequest>(name, arguments, |request| {
                 let workspace = &files.workspace().id;
                 let scan = name == "workspace_full_scan_continue";
                 let page = consume(store, workspace, session, &request.continuation_token, scan)?;
@@ -299,7 +299,7 @@ pub(super) fn invoke(
                 }
             })
         }
-        "workspace_snapshot" => apply::<WorkspaceRequest>(arguments, |request| {
+        "workspace_snapshot" => apply::<WorkspaceRequest>(name, arguments, |request| {
             checked_workspace(files, Some(&request.workspace_id))?;
             snapshot(files)
         }),

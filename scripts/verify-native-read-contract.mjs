@@ -1,4 +1,11 @@
 import assert from 'node:assert/strict';
+import {Buffer} from 'node:buffer';
+import {runtimeCatalog} from './verify-native-evidence.mjs';
+import {verifyPlanning,verifyDatabase} from './verify-native-planning.mjs';
+import {verifyDocuments} from './verify-native-documents.mjs';
+import {verifyWorkbench} from './verify-native-workbench.mjs';
+import {verifyDiagnostics} from './verify-native-diagnostics.mjs';
+import {verifyAutomation} from './verify-native-automation.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
@@ -34,7 +41,7 @@ if(process.env.GITHUB_ACTIONS==='true'){
 }
 const version=JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8')).version;
 assert.equal(execFileSync(runtime,['--version'],{encoding:'utf8',windowsHide:true}).trim(),'lnwjud-runtime '+version);
-const catalog=JSON.parse(await readFile(new URL('../config/native-tool-catalog.json',import.meta.url),'utf8')).tools.filter(t=>t.scope==='default');
+const catalog=runtimeCatalog(runtime);
 const required=catalog.map(t=>t.name).sort();
 const root=await mkdtemp(join(tmpdir(),'l6-audit-'));
 const workspace=join(root,'ws');
@@ -45,10 +52,14 @@ let fixtureComplete=false;
 try{
  await mkdir(workspace);
  await mkdir(join(workspace,'src'));
+ await mkdir(join(workspace,'.agents','skills','demo'), {recursive:true});
+ await writeFile(join(workspace,'.agents','skills','demo','SKILL.md'),'---\nname: demo\ndescription: Verify the workspace\n---\n# Demo skill\n');
+ await writeFile(join(workspace,'demo.plugin.json'),JSON.stringify({name:'demo-plugin',version:'1.0.0',description:'Fixture',skills:['.agents/skills/demo/SKILL.md']}));
  const git=(...args)=>execFileSync('git',['-C',workspace,'-c','user.name=lnwjud fixture','-c','user.email=fixture@invalid.example','-c','commit.gpgSign=false',...args],{encoding:'utf8',windowsHide:true,env:{...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:join(root,'empty.gitconfig')}});
  await writeFile(join(workspace,'src','model.ts'),'export interface AuditMarker { value: number }\nexport function AuditMarkerFactory(): AuditMarker { return {value:1}; }\n');
  await writeFile(join(workspace,'src','consumer.ts'),"import { AuditMarkerFactory } from './model';\nexport const AuditMarkerValue = AuditMarkerFactory();\n");
  await writeFile(join(workspace,'src','other.ts'),'export const Other = 9;\n');
+ await writeFile(join(workspace,'src','consumer.test.ts'),"import { AuditMarkerValue } from './consumer.js';\n");
  await writeFile(join(workspace,'package.json'),JSON.stringify({name:'native-audit-fixture',version:'1.0.0'}));
  git('init','--initial-branch=main'); git('add','.');git('commit','-m','Fixture baseline');
  await writeFile(join(workspace,'src','other.ts'),'export const Other = 10;\n');
@@ -63,6 +74,20 @@ try{
  await send('notifications/initialized',undefined,true);
  const listing=(await send('tools/list',{})).tools;
  assert.deepEqual(listing.map(t=>t.name).sort(),required);
+ const ids=[];
+ let offset=0;
+ let catalogHash;
+ do {
+  const page=(await send('tools/call',{name:'tool_schema_list',arguments:{compact:true,limit:40,offset}})).structuredContent;
+  catalogHash??=page.catalogInputSchemaSha256;
+  assert.equal(page.catalogInputSchemaSha256,catalogHash);
+  assert.equal(page.total,listing.length);
+  assert.equal(page.offset,ids.length);
+  assert.ok(page.schemas.length>0 && page.schemas.every(t=>t.permissions.length===1 && !t.inputSchema));
+  ids.push(...page.schemas.map(t=>t.id));
+  offset=page.nextOffset;
+ } while(offset!==null);
+ assert.deepEqual(ids,required);
  const projects=(await send('tools/call',{name:'workspace_list',arguments:{}})).structuredContent.value;
  assert.equal(projects.length,1);
  const workspaceId=projects[0].id;
@@ -77,11 +102,28 @@ try{
   }catch(e){results.push({name,status:'failed',reason:String(e).slice(0,1800)});return null;}
  }
  const isModel=x=>pathOf(x)==='src/model.ts';
+ async function reject(name,args,code){
+  const schema=listing.find(t=>t.name===name)?.inputSchema;
+  assert.ok(schema,name);
+  const reply=await send('tools/call',{name,arguments:schema.properties?.workspaceId?{workspaceId,...args}:args});
+  assert.equal(reply.isError,true,name);
+  assert.equal(reply.structuredContent.error.code,code,JSON.stringify(reply.structuredContent));
+  results.push({name,status:'passed',refused:code});
+  return reply.structuredContent.error;
+ }
  const isConsumer=x=>pathOf(x)==='src/consumer.ts';
  await call('workspace_info',{},v=>assert.equal(v.id,workspaceId));
  await call('workspace_index',{},v=>{assert.ok(v.entries.some(isModel));assert.ok(v.entries.some(isConsumer));});
  await call('workspace_index_status',{},v=>{assert.equal(v.indexed,true);assert.ok(v.snapshot.entries.some(isModel));assert.match(v.generation,/^[a-f0-9]{64}$/);});
  await call('repo_map',{},v=>{assert.equal(v.indexed,true);assert.ok(v.entries.some(isModel));});
+ await call('import_graph',{path:'src/consumer.ts'},v=>assert.ok(v.edges.some(e=>e.from==='src/consumer.ts'&&e.to==='src/model.ts')));
+ await call('dependency_graph',{path:'src/model.ts',depth:2},v=>assert.ok(v.dependents.some(e=>e.path==='src/consumer.test.ts'&&e.depth===2)));
+ await call('module_graph',{path:'src/consumer.ts'},v=>assert.ok(v.modules.some(m=>m.module==='src'&&m.internalImports===2)));
+ await call('trace_symbol',{symbol:'AuditMarkerFactory'},v=>{assert.ok(v.definitions.some(isModel));assert.ok(v.consumers.some(isConsumer));});
+ await call('discover_tests',{query:'consumer'},v=>assert.deepEqual(v.tests.map(t=>t.path),['src/consumer.test.ts']));
+ await call('test_context',{path:'src/model.ts'},v=>assert.deepEqual(v.tests.map(t=>t.path),['src/consumer.test.ts']));
+ await call('symbol_context',{query:'AuditMarkerFactory'},v=>assert.ok(v.matches.some(x=>isModel(x)&&x.exported)));
+ await call('context_ranking',{query:'AuditMarkerFactory',limit:1},v=>assert.ok(isModel(v.matches[0])));
  for(const name of ['symbol_search','find_definition','find_references','find_implementations','call_hierarchy','type_search']){
   await call(name,{query:'AuditMarker'},v=>{assert.equal(v.indexed,true);assert.ok(v.matches.some(x=>isModel(x)&&x.symbols.includes('AuditMarker')));assert.ok(v.matches.some(isConsumer));});
  }
@@ -89,8 +131,21 @@ try{
  const ctx=await call('workspace_context',{query:'AuditMarker',pageSize:1},v=>{assert.ok(v.files.length===1);assert.equal(v.hasMore,true);assert.ok(v.continuationToken);});
  if(ctx)await call('workspace_context_continue',{continuationToken:ctx.continuationToken,pageSize:1},v=>{assert.equal(v.files.length,1);assert.notEqual(pathOf(v.files[0]),pathOf(ctx.files[0]));});
  const scan=await call('workspace_full_scan',{path:'src',pageSize:1},v=>{assert.equal(v.files.length,1);assert.equal(v.hasMore,true);assert.ok(v.continuationToken);});
- if(scan)await call('workspace_full_scan_continue',{continuationToken:scan.continuationToken,pageSize:2},v=>{assert.equal(v.files.length,2);assert.equal(v.hasMore,false);assert.ok(!v.files.some(x=>pathOf(x)===pathOf(scan.files[0])));});
+ if(scan)await call('workspace_full_scan_continue',{continuationToken:scan.continuationToken,pageSize:3},v=>{assert.equal(v.files.length,3);assert.equal(v.hasMore,false);assert.ok(!v.files.some(x=>pathOf(x)===pathOf(scan.files[0])));});
  await call('workspace_snapshot',{},v=>{assert.equal(v.workspace.id,workspaceId);assert.equal(v.project.git.repository,true);assert.equal(v.project.git.changedFiles,1);});
+ await call('project_snapshot',{},v=>{assert.equal(v.project.kind,'node');assert.equal(v.index.indexed,true);});
+ for(const name of ['search_all','debug_context']) await call(name,{query:'AuditMarkerFactory'},v=>assert.ok(v.matches.some(isModel)));
+ for(const role of ['frontend','backend']) await call(role+'_context',{},v=>{assert.equal(v.role,role);assert.ok(Array.isArray(v.files));});
+ await call('dev_context',{},v=>assert.ok(v.tests.some(t=>pathOf(t)==='src/consumer.test.ts')));
+ await call('path_context',{executable:'node'},v=>{assert.equal(v.executable,'node');assert.ok(Array.isArray(v.matches));});
+ await call('git_context',{},v=>{assert.match(v.unstaged.patch,/Other = 10/);assert.equal(v.staged.patch,'');});
+ await call('review_context',{},v=>assert.ok(v.targets.some(t=>pathOf(t)==='src/other.ts')));
+ await call('change_context',{},v=>assert.ok(v.changes.some(t=>pathOf(t)==='src/other.ts')));
+ await call('changed_symbols',{},v=>assert.ok(v.symbols.some(t=>t.name==='Other' && pathOf(t)==='src/other.ts')));
+ await call('coverage_context',{},v=>assert.equal(v.status,'no_report'));
+ for(const name of ['test_history','test_failures','regression_report']) await call(name,{},v=>assert.deepEqual(v.runs,[]));
+ const image=(await readFile(new URL('../native/runtime/src/mcp/desktop_bridge/ocr-fixture.png',import.meta.url))).toString('base64');
+ await call('compare_screenshot',{baseline_base64:image,actual_base64:image},v=>{assert.equal(v.pixelEqual,true);assert.equal(v.comparison,'RGBA8');});
  await call('git_history_context',{maxCommits:1},v=>assert.match(JSON.stringify(v.history),/Fixture baseline/));
  await call('git_blame_context',{path:'src/model.ts'},v=>{assert.equal(v.blame.exitCode,0);assert.match(v.blame.stdout,/AuditMarkerFactory/);});
  await call('affected_modules',{},v=>{assert.ok(v.changedPaths.some(x=>String(x).replaceAll('\\','/')==='src/other.ts'));assert.ok(v.modules.includes('src'));});
@@ -98,6 +153,9 @@ try{
  await call('capabilities',{},v=>{assert.equal(v.primitiveToolsRemainAvailable,true);assert.ok(v.categories);});
  await call('tool_categories',{},v=>assert.ok(v.categories));
  await call('tool_aliases',{},v=>assert.equal(v.aliases.read,'read_file'));
+ await call('health',{},v=>{assert.equal(v.status,'ok');assert.equal(v.visibleTools,listing.length);assert.match(v.catalogInputSchemaSha256,/^[a-f0-9]{64}$/);});
+ await call('system_info',{},v=>{assert.equal(v.platform,process.platform);assert.equal(v.architecture,process.arch);assert.ok(v.logicalProcessors>0);});
+ await call('execution_plan',{prompt:'test the project'},v=>{assert.equal(v.route,'test');assert.deepEqual(v.operations,['workspace_context','discover_tests','test_context']);assert.equal(v.sideEffectsStarted,false);});
  for(const name of ['tool_dynamic_filter','tool_function_find'])await call(name,{query:'read_file',limit:10},v=>{assert.ok(v.matches.some(x=>x.name==='read_file'));assert.equal(v.authorizationUnchanged,true);});
  await call('route_intent',{prompt:'find and read source file'},v=>{assert.equal(v.authorizationUnchanged,true);assert.equal(v.selectedModel,'deterministic');assert.ok(v.route);});
  await call('live_logs_status',{},v=>{assert.equal(v.source,'native-activity');assert.equal(v.sourceState,'active');});
@@ -154,6 +212,46 @@ try{
     // The isolated fixture has never created a native schedule; delete the temporary database in finally.
    }
   }
+ }
+ await verifyWorkbench({call,reject});
+ await verifyDiagnostics({call,send,reject,workspaceId});
+ await call('port_context',{},v=>{assert.equal(v.transport,'stdio');assert.equal(v.automatic,v.configuredPort===0);});
+ await call('startup_context',{},v=>assert.equal(v.launchAtStartup,false));
+ if(process.platform==='win32')await call('registry_context',{},v=>{assert.equal(v.product,'lnwjud');assert.ok(Array.isArray(v.installations));});
+ await verifyPlanning({call,send,reject,workspaceId});
+ await verifyAutomation({call,send,reject,workspaceId});
+ await verifyDatabase({call,reject,workspace});
+ await verifyDocuments({call,workspace,workspaceId,reject});
+ const monitor=await call('workspace_index_watch',{debounceMs:250},v=>assert.equal(v.running,true));
+ if(monitor){
+  await writeFile(join(workspace,'src','watch-fixture.txt'),'watch');
+  let changed=false;
+  for(let poll=0;poll<40;poll++){
+   await delay(100);
+   const frame=await send('tools/call',{name:'workspace_index_status',arguments:{workspaceId}});
+   if(frame.structuredContent?.watcher?.changed){
+     assert.equal(frame.structuredContent.watcher.watchId,monitor.watchId);
+     changed=true;
+     break;
+   }
+  }
+  await reject('workspace_index_stop',{watchId:'other'},'CONFLICT');
+  await call('workspace_index_stop',{watchId:monitor.watchId},v=>assert.ok(v.stopped && !v.watcher.running));
+  assert.ok(changed,'No change notification from the active workspace monitor');
+ }
+ if(process.platform==='win32'){
+  const wave=Buffer.alloc(124,0);
+  wave.write('RIFF');wave.writeUInt32LE(wave.length-8,4);wave.write('WAVEfmt ',8);
+  wave.writeUInt32LE(16,16);wave.writeUInt16LE(1,20);wave.writeUInt16LE(1,22);
+  wave.writeUInt32LE(8000,24);wave.writeUInt32LE(8000,28);wave.writeUInt16LE(1,32);
+  wave.writeUInt16LE(8,34);wave.write('data',36);wave.writeUInt32LE(80,40);
+  await writeFile(join(workspace,'test.wav'),wave);
+  for(const [name,args] of Object.entries({
+   audio:{action:'play',file_path:'test.wav'},
+   clipboard:{action:'get_text'},
+   notification:{title:'lnwjud',message:'Test preview'},
+   file_dialog:{action:'open'},
+  })) await call(name,{...args,dry_run:true},v=>{assert.equal(v.dryRun,true);assert.equal(v.executed,false);});
  }
  fixtureComplete=true;
 }finally{

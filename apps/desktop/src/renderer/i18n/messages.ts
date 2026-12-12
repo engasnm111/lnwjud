@@ -5,6 +5,7 @@ import patch604Release from '../features/release-notes/v6.0.4.json' with { type:
 import patch605Release from '../features/release-notes/v6.0.5.json' with { type: 'json' };
 import patch606Release from '../features/release-notes/v6.0.6.json' with { type: 'json' };
 import patch607Release from '../features/release-notes/v6.0.7.json' with { type: 'json' };
+import patch608Release from '../features/release-notes/v6.0.8.json' with { type: 'json' };
 
 export type MessageKey = keyof typeof th;
 
@@ -959,6 +960,14 @@ export const th = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.th.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.th.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.th.description,
+  'whatsNew.608.desktopTools.title': patch608Release.entries.desktopTools.th.title,
+  'whatsNew.608.desktopTools.description': patch608Release.entries.desktopTools.th.description,
+  'whatsNew.608.preview.title': patch608Release.entries.preview.th.title,
+  'whatsNew.608.preview.description': patch608Release.entries.preview.th.description,
+  'whatsNew.608.dependencySecurity.title': patch608Release.entries.dependencySecurity.th.title,
+  'whatsNew.608.dependencySecurity.description': patch608Release.entries.dependencySecurity.th.description,
+  'whatsNew.608.mcpContract.title': patch608Release.entries.mcpContract.th.title,
+  'whatsNew.608.mcpContract.description': patch608Release.entries.mcpContract.th.description,
   'whatsNew.607.writerRemoval.title': patch607Release.entries.writerRemoval.th.title,
   'whatsNew.607.writerRemoval.description': patch607Release.entries.writerRemoval.th.description,
   'whatsNew.607.setupLaunch.title': patch607Release.entries.setupLaunch.th.title,
@@ -2276,6 +2285,14 @@ export const en = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.en.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.en.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.en.description,
+  'whatsNew.608.desktopTools.title': patch608Release.entries.desktopTools.en.title,
+  'whatsNew.608.desktopTools.description': patch608Release.entries.desktopTools.en.description,
+  'whatsNew.608.preview.title': patch608Release.entries.preview.en.title,
+  'whatsNew.608.preview.description': patch608Release.entries.preview.en.description,
+  'whatsNew.608.dependencySecurity.title': patch608Release.entries.dependencySecurity.en.title,
+  'whatsNew.608.dependencySecurity.description': patch608Release.entries.dependencySecurity.en.description,
+  'whatsNew.608.mcpContract.title': patch608Release.entries.mcpContract.en.title,
+  'whatsNew.608.mcpContract.description': patch608Release.entries.mcpContract.en.description,
   'whatsNew.607.writerRemoval.title': patch607Release.entries.writerRemoval.en.title,
   'whatsNew.607.writerRemoval.description': patch607Release.entries.writerRemoval.en.description,
   'whatsNew.607.setupLaunch.title': patch607Release.entries.setupLaunch.en.title,

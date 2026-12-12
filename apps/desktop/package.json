@@ -1,6 +1,6 @@
 {
   "name": "@lnwjud/desktop",
-  "version": "6.0.7",
+  "version": "6.0.8",
   "private": true,
   "description": "Cross-platform local AI-agent runtime and MCP gateway with 285 total tool definitions.",
   "author": "Adisorn",
@@ -47,17 +47,17 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.3.0",
-    "@playwright/test": "1.55.0",
+    "@playwright/test": "1.55.1",
     "@types/react": "19.1.10",
     "@types/react-dom": "19.1.7",
     "@types/unzipper": "0.10.11",
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "5.0.2",
-    "electron": "45.0.0-alpha.7",
+    "electron": "45.7.0",
     "electron-builder": "26.17.0",
     "electron-builder-squirrel-windows": "26.17.0",
     "esbuild": "0.25.12",
-    "vite": "7.3.6"
+    "vite": "7.3.8"
   },
   "license": "MIT"
 }

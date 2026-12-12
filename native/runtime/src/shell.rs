@@ -1,12 +1,13 @@
 //! Bounded shell execution for local coding agents.
 
 use std::{
-    io::Read,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
+    process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
+
+#[cfg(windows)]
+use std::{io::Read, thread};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -14,11 +15,37 @@ use serde_json::{Value, json};
 
 use crate::{Result, RuntimeError, files::WorkspaceFiles};
 
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub(crate) use unix::check_signal_error;
+
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 14_400_000;
 const DEFAULT_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct CapturedOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl CapturedOutput {
+    fn append(&mut self, bytes: &[u8], limit: usize) {
+        let keep = bytes.len().min(limit.saturating_sub(self.bytes.len()));
+        self.bytes.extend_from_slice(&bytes[..keep]);
+        self.truncated |= keep < bytes.len();
+    }
+}
+
+struct ShellOutput {
+    status: Option<ExitStatus>,
+    timed_out: bool,
+    stdout: CapturedOutput,
+    stderr: CapturedOutput,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,52 +106,72 @@ pub(crate) fn invoke(files: &WorkspaceFiles, request: ShellRequest) -> Result<Va
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let started = Instant::now();
+    #[cfg(unix)]
+    let output = unix::run(&mut command, started + timeout, limit)?;
     #[cfg(windows)]
-    let (mut child, tree) = crate::windows_process_tree::spawn(&mut command).map_err(|error| {
+    let output = run_windows(&mut command, started, timeout, limit)?;
+    Ok(json!({
+        "command": request.command,
+        "cwd": cwd.to_string_lossy(),
+        "exitCode": output.status.and_then(|status| status.code()),
+        "timedOut": output.timed_out,
+        "durationMs": started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+        "stdout": String::from_utf8_lossy(&output.stdout.bytes),
+        "stderr": String::from_utf8_lossy(&output.stderr.bytes),
+        "stdoutTruncated": output.stdout.truncated,
+        "stderrTruncated": output.stderr.truncated,
+    }))
+}
+
+#[cfg(windows)]
+fn run_windows(
+    command: &mut Command,
+    started: Instant,
+    timeout: Duration,
+    limit: usize,
+) -> Result<ShellOutput> {
+    let (mut child, tree) = crate::windows_process_tree::spawn(command).map_err(|error| {
         RuntimeError::Input(format!(
             "The contained shell command could not be started: {error}"
         ))
-    })?;
-    #[cfg(not(windows))]
-    let mut child = command.spawn().map_err(|error| {
-        RuntimeError::Input(format!("The shell command could not be started: {error}"))
     })?;
     let stdout = child.stdout.take().ok_or(RuntimeError::Unavailable)?;
     let stderr = child.stderr.take().ok_or(RuntimeError::Unavailable)?;
     let out_reader = thread::spawn(move || read_bounded(stdout, limit));
     let err_reader = thread::spawn(move || read_bounded(stderr, limit));
-    #[cfg(windows)]
     let (status, timed_out) = tree.wait(&mut child, started, timeout)?;
-    #[cfg(not(windows))]
-    let (status, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (Some(status), false),
-            Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break (None, true);
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.into());
-            }
-        }
-    };
-    let (stdout, stdout_truncated) = out_reader.join().unwrap_or_default();
-    let (stderr, stderr_truncated) = err_reader.join().unwrap_or_default();
-    Ok(json!({
-        "command": request.command,
-        "cwd": cwd.to_string_lossy(),
-        "exitCode": status.and_then(|status| status.code()),
-        "timedOut": timed_out,
-        "durationMs": started.elapsed().as_millis().min(i64::MAX as u128) as i64,
-        "stdout": String::from_utf8_lossy(&stdout),
-        "stderr": String::from_utf8_lossy(&stderr),
-        "stdoutTruncated": stdout_truncated,
-        "stderrTruncated": stderr_truncated,
-    }))
+    Ok(ShellOutput {
+        status,
+        timed_out,
+        stdout: out_reader.join().unwrap_or_default(),
+        stderr: err_reader.join().unwrap_or_default(),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn scheduled_task_listing() -> Result<Vec<u8>> {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or(RuntimeError::Unavailable)?)
+        .join("System32");
+    if !system.is_absolute() {
+        return Err(RuntimeError::Unavailable);
+    }
+    let mut command = Command::new(system.join("schtasks.exe"));
+    command
+        .current_dir(system)
+        .args(["/Query", "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = run_windows(
+        &mut command,
+        Instant::now(),
+        Duration::from_secs(8),
+        MAX_OUTPUT_BYTES,
+    )?;
+    if out.timed_out || out.stdout.truncated || !out.status.is_some_and(|s| s.success()) {
+        return Err(RuntimeError::Unavailable);
+    }
+    Ok(out.stdout.bytes)
 }
 
 fn resolve_cwd(root: &Path, value: &str) -> Result<PathBuf> {
@@ -149,27 +196,19 @@ fn resolve_cwd(root: &Path, value: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
-    let mut output = Vec::new();
+#[cfg(windows)]
+fn read_bounded(mut reader: impl Read, limit: usize) -> CapturedOutput {
+    let mut output = CapturedOutput::default();
     let mut buffer = [0u8; 64 * 1024];
-    let mut truncated = false;
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => {
-                let remaining = limit.saturating_sub(output.len());
-                if read <= remaining {
-                    output.extend_from_slice(&buffer[..read]);
-                } else {
-                    output.extend_from_slice(&buffer[..remaining]);
-                    truncated = true;
-                }
-            }
+            Ok(read) => output.append(&buffer[..read], limit),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    (output, truncated)
+    output
 }
 
 pub(crate) fn dangerous(command: &str) -> bool {
@@ -204,5 +243,62 @@ mod tests {
         assert!(dangerous("git reset --hard origin/main"));
         assert!(!dangerous("cargo test"));
         assert!(!dangerous("echo hello"));
+    }
+
+    #[cfg(unix)]
+    fn run(command: &str, timeout_ms: u64) -> Result<Value> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let workspace =
+            crate::store::Store::open(profile.path())?.register_workspace(project.path())?;
+        invoke(
+            &WorkspaceFiles::open(workspace)?,
+            ShellRequest {
+                workspace_id: None,
+                command: command.to_owned(),
+                cwd: None,
+                timeout_ms: Some(timeout_ms),
+                max_output_bytes: Some(1024),
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deadline_covers_stderr_after_shell_exit() -> Result<()> {
+        let result = run("printf ready >&2; sleep 3 >/dev/null & exit 0", 300)?;
+        assert_eq!(result["timedOut"], true, "{result}");
+        assert_eq!(result["exitCode"], Value::Null);
+        assert_eq!(result["stderr"], "ready");
+        assert_eq!(result["stderrTruncated"], true);
+        assert_eq!(result["stdoutTruncated"], false);
+        assert!(result["durationMs"].as_u64().unwrap() < 2_000, "{result}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_pipes_still_require_shell_exit() -> Result<()> {
+        let result = run("exec >/dev/null 2>&1; sleep 3", 300)?;
+        assert_eq!(result["timedOut"], true, "{result}");
+        assert_eq!(result["exitCode"], Value::Null);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_streams_drain_past_the_capture_limit() -> Result<()> {
+        let result = run(
+            "dd if=/dev/zero bs=1024 count=256 2>/dev/null; \
+             dd if=/dev/zero bs=1024 count=256 >&2 2>/dev/null; exit 7",
+            5_000,
+        )?;
+        assert_eq!(result["exitCode"], 7);
+        assert_eq!(result["timedOut"], false);
+        for stream in ["stdout", "stderr"] {
+            assert_eq!(result[stream].as_str().unwrap().len(), 1024);
+            assert_eq!(result[format!("{stream}Truncated")], true);
+        }
+        Ok(())
     }
 }

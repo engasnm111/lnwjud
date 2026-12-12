@@ -18,6 +18,9 @@ struct Preferences {
     version: u8,
     generation: u64,
     overrides: BTreeMap<String, Value>,
+    // Revalidate the installed helper per request, once for the entire listing.
+    #[serde(skip)]
+    desktop_available: std::cell::OnceCell<bool>,
 }
 
 impl Preferences {
@@ -29,6 +32,7 @@ impl Preferences {
             version: 1,
             generation: 0,
             overrides: BTreeMap::new(),
+            desktop_available: Default::default(),
         }))
     }
 
@@ -47,10 +51,44 @@ impl Preferences {
 
     fn effective(&self, database: &Connection, name: &str) -> Result<Availability> {
         let preference = self.preference(name);
-        let (eligible, default_enabled) = if let Some(provider) = optional_tools::provider(name) {
+        let (eligible, default_enabled) = if !cfg!(windows)
+            && matches!(name, "audio" | "file_dialog" | "clipboard" | "notification")
+        {
+            (false, false)
+        } else if name.starts_with("ecc_") {
+            let enabled = setting_from(database, "ecc_enabled")?
+                .as_deref()
+                .and_then(crate::store::parse_flag)
+                .unwrap_or(false);
+            (enabled, enabled)
+        } else if name == "compare_screenshot" {
+            (true, true)
+        } else if cfg!(target_os = "linux")
+            && matches!(
+                name,
+                "capture_ui_state"
+                    | "visual_context"
+                    | "form_context"
+                    | "layout_metadata"
+                    | "debug_ui"
+            )
+        {
+            // The Linux AT-SPI bridge does not yet restrict trees to a single window.
+            (false, false)
+        } else if super::desktop::handles(name) {
+            (
+                *self
+                    .desktop_available
+                    .get_or_init(super::desktop_bridge::available),
+                true,
+            )
+        } else if let Some(provider) = optional_tools::provider(name) {
             let enabled = optional_tools::enabled_from(database, provider)?;
-            let eligible =
-                provider.supported() && (provider != optional_tools::Provider::Codex || enabled);
+            let requires_opt_in = provider == optional_tools::Provider::Codex
+                || optional_tools::browser_inspect::handles(name)
+                || super::wsl::permission(name).is_some()
+                || super::documents::permission(name).is_some();
+            let eligible = provider.supported() && (!requires_opt_in || enabled);
             (eligible, enabled)
         } else {
             (true, true)
@@ -80,7 +118,7 @@ pub(super) fn tools(database: &Connection) -> Result<Vec<Tool>> {
     let mut tools = Vec::new();
     for tool in catalog() {
         if preferences.effective(database, tool.name.as_ref())?.exposed {
-            tools.push(tool.clone());
+            tools.push(tool.published.clone());
         }
     }
     Ok(tools)
@@ -159,7 +197,10 @@ fn desktop_item(
     let provider = optional_tools::provider(name);
     let permission = policy::classification(name, &Map::new());
     let decision = permission.map(|permission| policy.profile_decision(permission));
-    let delivery = if provider.is_some_and(|provider| !provider.supported()) {
+    let is_desktop = super::desktop::handles(name);
+    let delivery = if is_desktop && !state.eligible {
+        "dependency_gated"
+    } else if provider.is_some_and(|provider| !provider.supported()) {
         "unsupported"
     } else if !state.exposed {
         if provider.is_some() && state.preference == "default" {
@@ -169,7 +210,7 @@ fn desktop_item(
         }
     } else if decision == Some("DENY") {
         "blocked_by_safety_policy"
-    } else if provider.is_some() {
+    } else if provider.is_some() || is_desktop {
         "dependency_gated"
     } else {
         "operational"
@@ -180,17 +221,17 @@ fn desktop_item(
     // (`systemEligible && readiness === 'ready'`) false, which locked the tool's
     // own switch with "Setup first" and left "Use default" as the only way back —
     // a control that does not exist for eligible default-off optional tools.
-    let (readiness, readiness_reason) =
-        if provider.is_some_and(|provider| !provider.supported()) {
-            ("unsupported", Some("unsupported_platform"))
-        } else if !state.eligible {
-            ("disabled", Some("feature_disabled"))
-        } else if decision == Some("DENY") {
-            ("blocked", Some("permission_denied"))
-        } else {
-            ("ready", None)
-        };
+    let (readiness, readiness_reason) = if provider.is_some_and(|provider| !provider.supported()) {
+        ("unsupported", Some("unsupported_platform"))
+    } else if !state.eligible {
+        ("disabled", Some("feature_disabled"))
+    } else if decision == Some("DENY") {
+        ("blocked", Some("permission_denied"))
+    } else {
+        ("ready", None)
+    };
     let category = match provider {
+        None if is_desktop => "browser_desktop",
         Some(optional_tools::Provider::Browser) => "browser_desktop",
         Some(optional_tools::Provider::Office) => "office_media",
         Some(optional_tools::Provider::Wsl) => "process",
@@ -210,7 +251,7 @@ fn desktop_item(
         "declaredPermission": permission.map_or("UNKNOWN", policy::Permission::label),
         "profileDecision": decision.unwrap_or("UNKNOWN"),
         "riskMode": "fixed", "readiness": readiness, "deliveryState": delivery,
-        "available": provider.is_none() || state.eligible,
+        "available": state.eligible,
         "userPreference": state.preference, "systemEligible": state.eligible,
         "effectiveExposed": state.exposed, "stale": false, "checkedAt": null,
         "supportsCancel": null, "supportsDryRun": null,

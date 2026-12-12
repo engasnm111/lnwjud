@@ -1455,7 +1455,7 @@ fn ponytail(value: Option<&str>) -> &'static str {
     }
 }
 
-fn extensions(value: Option<&str>) -> Value {
+pub(crate) fn extensions(value: Option<&str>) -> Value {
     let fields = object_setting(value);
     let mode = if fields.get("mode").and_then(Value::as_str) == Some("allowlist") {
         "allowlist"
@@ -1467,13 +1467,13 @@ fn extensions(value: Option<&str>) -> Value {
             .filter(|entry| !entry.trim().is_empty())
             .collect::<Vec<_>>()
     };
-    let servers = fields
-        .get("extraMcpServers")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, config)| extension_server(name, config))
-        .collect::<Vec<_>>();
+    // A migrated profile contains a name-keyed object. Desktop saves edits as
+    // an array. Decode both without dropping entries on the next settings read.
+    let servers: Vec<_> = match fields.get("extraMcpServers") {
+        Some(Value::Object(map)) => map.iter().filter_map(|(name, config)| extension_server(name, config)).collect(),
+        Some(Value::Array(items)) => items.iter().filter_map(|config| extension_server(config.get("name")?.as_str()?, config)).collect(),
+        _ => Vec::new(),
+    };
     json!({
         "mode": mode,
         "disabledServers": list("disabledServers"),

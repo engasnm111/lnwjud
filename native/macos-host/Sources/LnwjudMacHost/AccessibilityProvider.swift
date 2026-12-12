@@ -30,6 +30,11 @@ struct MacWindowTarget {
         }
         return matches.count == 1 ? matches[0] : nil
     }
+
+    func focusedID(in records: [(Int, MacWindowTarget)]) -> Int? {
+        guard let index = uniqueMatch(in: records.map { $0.1 }), records[index].0 > 0 else { return nil }
+        return records[index].0
+    }
 }
 
 /// Permission and semantic-observation boundary for macOS accessibility.
@@ -229,6 +234,11 @@ enum MacAccessibilityProvider {
         default:
             return .unavailable
         }
+    }
+
+    static func focusedTarget(for pid: pid_t) -> MacWindowTarget? {
+        guard isTrusted(), let window = focusedWindow(for: pid), let bounds = windowBounds(window) else { return nil }
+        return MacWindowTarget(bounds: bounds, title: stringAttribute(window, kAXTitleAttribute as CFString))
     }
 
     private static func focusedWindow(for pid: pid_t) -> AXUIElement? {
