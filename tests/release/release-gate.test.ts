@@ -142,7 +142,7 @@ describe('MVP release verification gate', () => {
     expect(workflow).toContain("(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'");
   });
 
-  it('requires both parallel Windows jobs before the protected release check succeeds', async () => {
+  it('requires all three OS matrices and both Windows jobs at the protected PR check', async () => {
     const workflow = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'ci.yml'), 'utf8')).replaceAll('\r\n', '\n');
     const testJob = workflow.slice(workflow.indexOf('  windows-release-tests:\n'), workflow.indexOf('  windows-release-build:\n'));
     const buildJob = workflow.slice(workflow.indexOf('  windows-release-build:\n'), workflow.indexOf('  verify:\n'));
@@ -152,16 +152,14 @@ describe('MVP release verification gate', () => {
     expect(testJob.indexOf('Build workspace type declarations')).toBeGreaterThan(testJob.indexOf('Install dependencies'));
     expect(testJob).toContain('run: pnpm typecheck');
     expect(testJob.indexOf('Build workspace type declarations')).toBeLessThan(testJob.indexOf('Run complete Windows workspace release suite'));
-    const standardWindowsGate = "!inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')";
+    const standardWindowsGate = "if: needs.plan.outputs.checks == 'true'";
     expect(testJob).toContain(standardWindowsGate);
     expect(buildJob).toContain('scripts/verify-release.ps1 -SkipWindowsPackaging -SkipWorkspaceTests');
     expect(buildJob).toContain(standardWindowsGate);
     expect(requiredJob).toContain('name: Authoritative Release Verification (Windows)');
-    expect(requiredJob).toContain('needs: [windows-release-tests, windows-release-build]');
-    expect(requiredJob).toContain('WORKSPACE_TESTS_RESULT: ${{ needs.windows-release-tests.result }}');
-    expect(requiredJob).toContain('BUILD_RESULT: ${{ needs.windows-release-build.result }}');
-    expect(requiredJob).toContain('process.env.WORKSPACE_TESTS_RESULT === "success"');
-    expect(requiredJob).toContain('process.env.BUILD_RESULT === "success"');
+    expect(requiredJob).toContain('needs: [plan, native-platform-contract, desktop-test-shards, rust-regressions, windows-release-tests, windows-release-build, native-production-release]');
+    expect(requiredJob).toContain('RESULTS: ${{ toJSON(needs) }}');
+    expect(requiredJob).toContain('Verified PR ${{ github.event.pull_request.number }} tree ${{ needs.plan.outputs.tree }}');
     // v6 retires the Electron update-package attestation; the Rust updater
     // verifies NATIVE-PROVENANCE and asset digests instead.
     expect(workflow).not.toContain('  update-package-attestation:');
@@ -172,7 +170,12 @@ describe('MVP release verification gate', () => {
     const verifyStart = workflow.indexOf('  verify:\n');
     expect(verifyStart).toBeGreaterThan(-1);
     const verifyJob = workflow.slice(verifyStart, workflow.indexOf('\n\n', verifyStart));
-    expect(verifyJob).toContain("if: always() && !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')");
+    expect(verifyJob).toContain('if: always() && !inputs.release_candidate_version');
+    const triggers = workflow.slice(0, workflow.indexOf('permissions:'));
+    expect(triggers).toContain('push:\n    branches: [main]');
+    const dev = await readFile(path.join(repositoryRoot, '.github/workflows/dev-checks.yml'), 'utf8');
+    expect(dev).toContain('branches: [dev');
+    expect(dev).not.toContain('verify-release.ps1');
   });
 
   it('verifies a pending version on Windows before the version commit is pushed', async () => {
@@ -224,7 +227,7 @@ describe('MVP release verification gate', () => {
 
     for (const required of [
       'Push `dev` and verify its exact CI run',
-      "Wait for the user's installed test result before pushing `dev`",
+      "Wait for the user's installed test result before tagging",
       'successful `ci.yml` push run on `main` for the exact tag SHA',
       'Never create or push the release tag before',
       'windows-release-<main merge SHA>',
@@ -250,20 +253,20 @@ describe('MVP release verification gate', () => {
     expect(ci).toContain('actions/upload-artifact@v7');
     expect(ci).toContain('native-production-release:');
     const productionJob = ci.slice(ci.indexOf('  native-production-release:'), ci.indexOf('  windows-release-tests:'));
-    // Routine dev pushes must not pay the five-target installer cost, but
-    // PR/main/explicit dispatch still exercise full native production acceptance.
-    expect(productionJob).toContain("if: ${{ !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}");
+    expect(productionJob).toContain("if: contains(fromJSON('[\"release\", \"recheck\", \"preview\"]'), needs.plan.outputs.mode)");
+    expect(productionJob).toContain('matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}');
+    expect(productionJob).toContain("if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.mode == 'preview'");
+    expect(productionJob).toContain("if: github.event_name == 'push' && github.ref == 'refs/heads/main'");
+    expect(productionJob).toContain("scripts/verify-native-windows-setup-service.ps1");
+    expect(productionJob).not.toContain("github.event_name == 'pull_request'");
     expect(productionJob).toContain("cache-workspace-crates: 'false'");
     expect(productionJob).toContain("save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}");
     expect(ci).toContain('native-production-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
     expect(ci).toContain('native-production-preview-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
-    for (const target of [
-      'platform: win32',
-      'platform: darwin',
-      'platform: linux',
-      'arch: x64',
-      'arch: arm64',
-    ]) expect(ci).toContain(target);
+    const planner = await readFile(path.join(repositoryRoot, 'scripts/ci-plan.mjs'), 'utf8');
+    for (const host of ['windows-2025', 'macos-15', 'macos-15-intel', 'ubuntu-24.04', 'ubuntu-24.04-arm']) {
+      expect(planner).toContain("'" + host + "'");
+    }
     const candidateTriggers = nativeCandidate.slice(nativeCandidate.indexOf('\non:'), nativeCandidate.indexOf('\npermissions:'));
     expect(candidateTriggers.trim()).toBe('on:\n  workflow_dispatch:');
     expect(nativeCandidate).toContain('name: native-rust-candidate-packages-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
@@ -275,6 +278,9 @@ describe('MVP release verification gate', () => {
     expect(release).toContain('native-production-linux-x64-$sha');
     expect(release).toContain('native-production-linux-arm64-$sha');
 
+    expect(release).toContain('scripts/ci-candidate.mjs resolve');
+    expect(release).toContain('scripts/ci-candidate.mjs verify');
+    expect(release).toContain('scripts/ci-candidate.mjs recheck');
     expect(release).toContain('actions: read');
     expect(release).toContain('timeout-minutes: 120');
     expect(release).toContain('gh run list');
@@ -347,34 +353,35 @@ describe('MVP release verification gate', () => {
     expect(signer.indexOf('inspectSigningPolicy(app')).toBeGreaterThan(signer.indexOf("run(['--verify', '--deep', '--strict', app])"));
   });
 
-  it('routes v6 publication only to exact native production bundles and fails without fallback', async () => {
-    const workflow = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'release.yml'), 'utf8')).replaceAll('\r\n', '\n');
-    const downloadStep = workflow.split('- name: Download verified target-native CI artifacts for the exact commit')[1]
-      ?.split('\n      - name:')[0];
-    const run = downloadStep?.split('        run: |\n')[1]?.split('\n').map(line => line.slice(10)).join('\n');
-    expect(run).toBeTruthy();
-    const exec = promisify(execFile);
-    const bash = process.platform === 'win32'
-      ? path.resolve((await exec('git', ['--exec-path'])).stdout.trim(), '../../../bin/bash.exe')
-      : 'bash';
-    const sha = 'a'.repeat(40);
-    const targets = ['win32-x64', 'darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'];
-    const stub = [
-      'gh() {',
-      '  if [[ "$1 $2" == "run list" ]]; then printf "111\\t2\\tcompleted\\tsuccess\\n"; return; fi',
-      '  if [[ "$1 $2" != "run download" ]]; then return 9; fi',
-      '  while [[ $# -gt 0 ]]; do if [[ "$1" == --name ]]; then shift; echo "downloaded:$1"; if [[ "$FAIL_NATIVE" == 1 ]]; then return 9; fi; return; fi; shift; done',
-      '  return 9',
-      '}',
-    ].join('\n') + '\n';
-    for (const [mode, missing] of [['true', '0'], ['false', '0'], ['true', '1'], ['unknown', '0']] as const) {
+  it.each([['true', '0'], ['false', '0'], ['true', '1'], ['unknown', '0']] as const)(
+      'routes release downloads without fallback (native %s, missing %s)', async (mode, missing) => {
+      const workflow = (await readFile(path.join(repositoryRoot, '.github', 'workflows', 'release.yml'), 'utf8')).replaceAll('\r\n', '\n');
+      const downloadStep = workflow.split('- name: Download verified target-native CI artifacts for the exact commit')[1]
+        ?.split('\n      - name:')[0];
+      const run = downloadStep?.split('        run: |\n')[1]?.split('\n').map(line => line.slice(10)).join('\n');
+      expect(run).toBeTruthy();
+      const exec = promisify(execFile);
+      const bash = process.platform === 'win32'
+        ? path.resolve((await exec('git', ['--exec-path'])).stdout.trim(), '../../../bin/bash.exe')
+        : 'bash';
+      const sha = 'a'.repeat(40);
+      const targets = ['win32-x64', 'darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'];
+      const stub = [
+        'gh() {',
+        '  if [[ "$1 $2" == "run list" ]]; then printf "111\\t2\\tcompleted\\tsuccess\\n"; return; fi',
+        '  if [[ "$1 $2" != "run download" ]]; then return 9; fi',
+        '  while [[ $# -gt 0 ]]; do if [[ "$1" == --name ]]; then shift; echo "downloaded:$1"; if [[ "$FAIL_NATIVE" == 1 ]]; then return 9; fi; return; fi; shift; done',
+        '  return 9',
+        '}',
+      ].join('\n') + '\n';
       const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-release-routing-'));
       try {
         const result = await exec(bash, ['-c', stub + run], {
           cwd: root,
           windowsHide: true,
           env: { ...process.env, GITHUB_REPOSITORY: 'engasnm111/lnwjud', GITHUB_SHA: sha,
-            GITHUB_ENV: 'ci.env', LNWJUD_NATIVE_RELEASE: mode, FAIL_NATIVE: missing },
+            GITHUB_ENV: 'ci.env', LNWJUD_NATIVE_RELEASE: mode, FAIL_NATIVE: missing,
+            LNWJUD_RELEASE_CI_RUN_ID: '111', LNWJUD_RELEASE_CI_RUN_ATTEMPT: '2' },
         }).then(value => ({ ok: true, stdout: value.stdout }), (error: { stdout: string }) => ({ ok: false, stdout: error.stdout ?? '' }));
         const names = result.stdout.split(/\r?\n/).filter(line => line.startsWith('downloaded:')).map(line => line.slice(11));
         if (mode === 'unknown') {
@@ -393,8 +400,8 @@ describe('MVP release verification gate', () => {
       } finally {
         await rm(root, { recursive: true, force: true });
       }
-    }
-  });
+    },
+  );
 
   it('pins the macOS signer binary detector to the protobuf-safe release', async () => {
     const workspace = await readFile(path.join(repositoryRoot, 'pnpm-workspace.yaml'), 'utf8');

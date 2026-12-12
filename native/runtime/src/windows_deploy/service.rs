@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use crate::{
@@ -26,7 +26,10 @@ fn files(pin: BundledServicePin) -> [(&'static str, &'static str); 3] {
 }
 
 pub fn verify_service_payload(source: &Path) -> Result<()> {
-    let pin = bundled_service_pin().ok_or_else(invalid_payload)?;
+    verify_pinned_payload(source, bundled_service_pin().ok_or_else(invalid_payload)?)
+}
+
+fn verify_pinned_payload(source: &Path, pin: BundledServicePin) -> Result<()> {
     let _directories = pin_directories(source)?;
     if fs::symlink_metadata(source.join(EXECUTABLE))?.len() != pin.size_bytes {
         return Err(invalid_payload());
@@ -35,6 +38,24 @@ pub fn verify_service_payload(source: &Path) -> Result<()> {
         verify(&source.join(name), sha, io::sink())?;
     }
     Ok(())
+}
+
+fn service_slots(resources: &Path, pin: BundledServicePin) -> [PathBuf; 2] {
+    let base = format!("native-containment-v6-{}", &pin.sha256[..12]);
+    [
+        resources.join(&base),
+        resources.join(format!("{base}-{}", &pin.manifest_sha256[..12])),
+    ]
+}
+
+// Installation may have avoided a damaged base slot. Never run a candidate
+// until all three pins match. The helper still checks its exact SCM image and
+// the live attempt ledger before removing anything.
+fn verified_removal_slot(resources: &Path, pin: BundledServicePin) -> Result<PathBuf> {
+    service_slots(resources, pin)
+        .into_iter()
+        .find(|slot| verify_pinned_payload(slot, pin).is_ok())
+        .ok_or_else(invalid_payload)
 }
 
 pub fn configure_service(root: &Path, source: Option<&Path>) -> Result<()> {
@@ -51,13 +72,15 @@ pub fn configure_service(root: &Path, source: Option<&Path>) -> Result<()> {
     let _root = pin_directories(&root)?;
     let resources = checked_subdirectory(&root, "resources")?;
     let _resources = pin_directories(&resources)?;
-    let base = resources.join(format!("native-containment-v6-{}", &pin.sha256[..12]));
-    let mut target = base.clone();
+    let [mut target, repair] = service_slots(&resources, pin);
     if let Some(source) = source {
         let source = dunce::canonicalize(source)?;
         verify_service_payload(&source)?;
         if target.try_exists()? && verify_service_payload(&target).is_err() {
-            if verify(&target.join(EXECUTABLE), pin.sha256, io::sink()).is_ok() {
+            let directories = pin_directories(&target);
+            if directories.is_ok()
+                && verify(&target.join(EXECUTABLE), pin.sha256, io::sink()).is_ok()
+            {
                 // The running image is the pinned helper; refresh stale package metadata
                 // so an interrupted earlier setup can be retried without a service upgrade.
                 for (name, sha) in [(PIN, pin.pin_sha256), (MANIFEST, pin.manifest_sha256)] {
@@ -67,11 +90,7 @@ pub fn configure_service(root: &Path, source: Option<&Path>) -> Result<()> {
                     }
                 }
             } else {
-                target = resources.join(format!(
-                    "native-containment-v6-{}-{}",
-                    &pin.sha256[..12],
-                    &pin.manifest_sha256[..12]
-                ));
+                target = repair;
             }
         }
         if !target.try_exists()? {
@@ -85,7 +104,45 @@ pub fn configure_service(root: &Path, source: Option<&Path>) -> Result<()> {
             }
             fs::rename(temporary.path(), &target)?;
         }
+        verify_pinned_payload(&target, pin)?;
+    } else {
+        target = verified_removal_slot(&resources, pin)?;
     }
-    verify_service_payload(&target)?;
     Authority::configure_bundled(&target.join(EXECUTABLE), source.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_rechecks_the_exact_repair_slot_and_all_three_pins() -> Result<()> {
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let pin = BundledServicePin {
+            sha256: ABC,
+            size_bytes: 3,
+            pin_sha256: ABC,
+            manifest_sha256: ABC,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(temp.path())?;
+        let [base, repair] = service_slots(&root, pin);
+        fs::create_dir(&base)?;
+        fs::write(base.join(EXECUTABLE), b"bad")?;
+        let unrelated = root.join("native-containment-v6-ba7816bf8f01-000000000000");
+        for folder in [&repair, &unrelated] {
+            fs::create_dir(folder)?;
+            for (name, _) in files(pin) {
+                fs::write(folder.join(name), b"abc")?;
+            }
+        }
+        assert_eq!(verified_removal_slot(&root, pin)?, repair);
+        for (name, _) in files(pin) {
+            fs::write(repair.join(name), b"bad")?;
+            assert!(verified_removal_slot(&root, pin).is_err());
+            fs::write(repair.join(name), b"abc")?;
+        }
+        assert_eq!(fs::read(base.join(EXECUTABLE))?, b"bad");
+        Ok(())
+    }
 }

@@ -28,41 +28,25 @@ describe('platform verification orchestrator', () => {
 
   it('keeps macOS and Linux package checks in target-native CI jobs', async (): Promise<void> => {
     const workflow = await readFile(path.join(repositoryRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
-    expect(workflow).toContain('native-package-verification:');
+    const planner = await readFile(path.join(repositoryRoot, 'scripts', 'ci-plan.mjs'), 'utf8');
+    expect(workflow).not.toContain('native-package-verification:');
+    expect(workflow).not.toContain('macos-26-package-compatibility:');
     expect(workflow).toContain('desktop-test-shards:');
-    const packageHeader = workflow.slice(workflow.indexOf('  native-package-verification:'), workflow.indexOf('    strategy:', workflow.indexOf('  native-package-verification:')));
-    expect(packageHeader).not.toContain('needs:');
-    expect(workflow).toContain('macos-15');
-    expect(workflow).toContain('macos-15-intel');
-    expect(workflow).toContain('macos-26-package-compatibility:');
-    expect(workflow).toContain('macos-26');
-    expect(workflow).toContain('macos-26-intel');
-    expect(workflow).toContain('needs: native-package-verification');
-    expect(workflow).toContain('actions/download-artifact@v8');
-    expect(workflow).toContain('native-darwin-${{ matrix.arch }}-${{ github.sha }}');
-    expect(workflow).toContain('Record exact v4.62.1 macOS signing-policy regression');
-    expect(workflow).toContain('inspect-macos-signing-policy.mjs');
-    expect(workflow).toContain('lacks disable-library-validation');
-    expect(workflow).toContain('Build packaged-smoke workspace dependencies');
-    expect(workflow).toContain('pnpm --filter @lnwjud/storage... --if-present build');
-    expect(workflow.indexOf('Build packaged-smoke workspace dependencies'))
-      .toBeLessThan(workflow.indexOf('Run packaged Electron smoke on macOS 26'));
-    expect(workflow).toContain('Stage exact DMG and ZIP apps without launching');
-    expect(workflow.indexOf('Stage exact DMG and ZIP apps without launching'))
-      .toBeLessThan(workflow.indexOf('Run packaged Electron smoke on macOS 26'));
-    expect(workflow.indexOf('Run packaged Electron smoke on macOS 26'))
-      .toBeLessThan(workflow.indexOf('Launch exact DMG and ZIP apps through LaunchServices'));
-    expect(workflow).toContain('ubuntu-24.04-arm');
+    for (const host of ['macos-15', 'macos-15-intel', 'ubuntu-24.04', 'ubuntu-24.04-arm']) {
+      expect(planner).toContain("'" + host + "'");
+    }
+    const production = workflow.slice(workflow.indexOf('  native-production-release:'), workflow.indexOf('  windows-release-tests:'));
+    expect(production).toContain('matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}');
+    expect(production).toContain('host: $env:LNWJUD_RUST_TARGET');
+    expect(production).toContain('scripts/verify-native-unix-package.sh --production');
+    const verifier = await readFile(path.join(repositoryRoot, 'scripts', 'verify-native-unix-package.sh'), 'utf8');
+    expect(verifier).toContain('scripts/build-native-unix-package.sh');
+    expect(production).toContain('scripts/write-native-production-acceptance.mjs');
+    expect(production).toContain('scripts/collect-native-release-assets.mjs');
+    expect(production).toContain('native-production-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}');
+    expect(production).not.toContain('action-gh-release');
     expect(workflow).toContain('sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2');
     expect(workflow).toContain("cosign-release: 'v3.1.3'");
-    const nativeBuild = workflow.slice(workflow.indexOf('  native-package-verification:'), workflow.indexOf('  macos-26-package-compatibility:'));
-    expect(nativeBuild).not.toContain('run: pnpm prepare:containment');
-    expect(nativeBuild).not.toContain('run: pnpm prepare:update-worker');
-    // The verifier itself prepares the same runtime after recording clean source input.
-    expect(workflow).toContain('verify:platform -- --package');
-    expect(workflow).toContain('verify:macos-release');
-    expect(workflow).toContain('verify:linux-release');
-    expect(workflow).not.toMatch(/native-package-verification:[\s\S]*?action-gh-release/i);
   });
 
   it('rejects mixed signing identities that newer macOS dyld refuses to map', async (): Promise<void> => {

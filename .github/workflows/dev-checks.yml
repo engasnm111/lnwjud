@@ -1,0 +1,63 @@
+name: Dev checks
+
+on:
+  push:
+    branches: [dev, 'release/v*']
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dev-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  feedback:
+    name: Changed files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - id: changes
+        name: Detect changed subsystems and check for an open PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-plan.mjs
+      - name: Test CI routing and acceptance contract
+        if: steps.changes.outputs.deferred != 'true'
+        run: |
+          node --test scripts/ci-plan.test.mjs scripts/ci-candidate.test.mjs
+          node scripts/test-acceptance-prompt.mjs
+      - name: Validate locked Rust manifests
+        if: steps.changes.outputs.rust == 'true'
+        run: |
+          export RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' native/runtime/rust-toolchain.toml)"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          for crate in native/runtime native/desktop native/linux-host; do
+            cargo metadata --locked --no-deps --format-version 1 --manifest-path "$crate/Cargo.toml" >/dev/null
+          done
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        if: steps.changes.outputs.workspace == 'true'
+        with:
+          version: '10.15.0'
+          run_install: false
+      - name: Check workspace versions, release gates and packaging contracts
+        if: steps.changes.outputs.workspace == 'true'
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test:version
+          pnpm test:release-gate
+          if git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            git diff --no-renames --diff-filter=AM --name-only -z "$BEFORE_SHA" "$GITHUB_SHA" -- '*.ts' '*.tsx' '*.mjs' '*.js' |
+              xargs -0 -r pnpm exec eslint --no-warn-ignored --
+          fi

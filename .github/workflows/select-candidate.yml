@@ -1,0 +1,73 @@
+name: Select Candidate
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Select CI {0} attempt {1}', inputs.ci_run_id, inputs.ci_run_attempt) || 'Reconcile superseded main CI' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: 'Main push CI run ID with a successful Windows production job'
+        type: string
+        required: true
+      ci_run_attempt:
+        description: 'Exact attempt that produced the Windows packages'
+        type: string
+        required: true
+  push:
+    branches: [main]
+
+permissions: {}
+
+# The default single pending slot would let a later push discard a queued
+# selection. Serialize both decisions, including the pin read-back.
+concurrency:
+  group: lnwjud-main-candidate
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  select:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.repository == 'engasnm111/lnwjud'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Pin exact Windows production packages for manual testing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          CI_RUN_ATTEMPT: ${{ inputs.ci_run_attempt }}
+        run: node scripts/ci-candidate.mjs select
+
+  reconcile:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && !github.event.forced && github.repository == 'engasnm111/lnwjud'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Cancel superseded unselected main push runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: node scripts/ci-candidate.mjs reconcile

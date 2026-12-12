@@ -74,27 +74,37 @@ async function resolve(environmentOverride = {}, metadata = runMetadata(), respo
   return { ...observed, exitCode: process.exitCode };
 }
 
-test('protected main CI requires the Windows release gates before release verification', () => {
-  const verifyStart = mainWorkflow.indexOf('\n  verify:');
-  assert.ok(verifyStart >= 0);
-  const verifyJob = mainWorkflow.slice(verifyStart);
-  // v6 retires the Electron update-package builder: the Rust updater verifies
-  // NATIVE-PROVENANCE and asset digests instead of consuming an attested
-  // Electron update package.
+test('the protected CI check rejects every missing, skipped, cancelled or failed dependency', () => {
+  const verifyJob = mainWorkflow.split('\n  verify:')[1].split('\n  windows-release-candidate:')[0];
   assert.equal(mainWorkflow.includes('\n  update-package-attestation:'), false);
-  assert.match(verifyJob, /needs: \[windows-release-tests, windows-release-build\]/);
   assert.match(verifyJob, /node-version: '24\.22\.2'/);
-  const verificationCommand = verifyJob.match(/run: >-\r?\n\s+node --input-type=module -e '([^'\r\n]+)'/)?.[1];
-  assert.equal(typeof verificationCommand, 'string');
-  for (const [workspace, build, expected] of [
-    ['success', 'success', 0], ['failure', 'success', 1], ['cancelled', 'success', 1],
-    ['skipped', 'success', 1], ['success', 'failure', 1], ['success', 'cancelled', 1],
-    ['success', 'skipped', 1],
-  ]) {
-    const actual = spawnSync(process.execPath, ['--input-type=module', '-e', verificationCommand], {
-      encoding: 'utf8', env: { ...process.env, WORKSPACE_TESTS_RESULT: workspace, BUILD_RESULT: build },
+  const command = verifyJob.split("<<'NODE'")[1].split(/\r?\n\s+NODE\b/)[0];
+  const checks = ['native-platform-contract','desktop-test-shards','rust-regressions','windows-release-tests','windows-release-build'];
+  const packages = 'native-production-release';
+  function execute(event, results) {
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', command], {
+      encoding:'utf8', env:{...process.env, GITHUB_EVENT_NAME:event, RESULTS:JSON.stringify(results)},
     });
-    assert.equal(actual.status, expected, `workspace=${workspace}, build=${build}`);
+    assert.ifError(run.error);
+    return run.status;
+  }
+  for (const [event,mode,check,pack] of [
+    ['pull_request','pr',true,false], ['push','release',false,true], ['push','recheck',true,true],
+    ['push','docs',false,false], ['workflow_dispatch','preview',false,true], ['workflow_dispatch','validate',true,false],
+  ]) {
+    const results = {plan:{outputs:{mode},result:'success'},[packages]:{result:pack?'success':'skipped'}};
+    for (const job of checks) results[job] = {result:check?'success':'skipped'};
+    assert.equal(execute(event,results),0,mode);
+    if (mode === 'pr' || mode === 'release') {
+      for (const job of Object.keys(results)) {
+        if (results[job].result !== 'success') continue;
+        for (const result of ['failure','cancelled','skipped',undefined]) {
+          const broken = {...results,[job]:result ? {...results[job],result} : undefined};
+          assert.equal(execute(event,broken),1,mode + ' ' + job + ' ' + result);
+        }
+      }
+    }
+    if (mode !== 'pr') assert.equal(execute('pull_request',results),1);
   }
 });
 

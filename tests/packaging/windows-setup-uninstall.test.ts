@@ -34,6 +34,28 @@ describe('Windows Setup uninstall', () => {
   const setup = read('native/windows-setup/setup.nsi');
   const install = section(setup, 'Section "Install lnwjud"');
   const uninstall = section(setup, 'Section "Uninstall"');
+  const shared = read('native/windows-setup/shared-containment.nsh');
+
+  it('restricts the per-user elevation request to a fixed service-only command', () => {
+    const request = between(shared, 'Function RequestSharedService', 'FunctionEnd');
+    ordered(request, ['IfSilent done', 'Push "$EXEPATH"', 'Push "runas"', 'Push "${INSTALL_SHARED}"', 'StdUtils::ExecShellWaitEx']);
+    expect(request).not.toMatch(/\$(?:INSTDIR|PLUGINSDIR|Receipt|TEMP|CMDLINE)/i);
+    const child = between(shared, 'Function ConfigureSharedService', 'FunctionEnd');
+    ordered(child, [
+      '!insertmacro ReadTokenElevation', 'SetRegView 64', 'ProgramFilesDir',
+      'CreateDirectoryW(w "$ServiceStage"', '--verify-windows-containment',
+      '--install-windows-containment "$SharedRoot"', '--uninstall-windows-containment "$SharedRoot"',
+    ]);
+    expect(child).not.toMatch(/HKCU|RMDir \/r|\$(?:INSTDIR|Receipt|PLUGINSDIR|TEMP)\b/i);
+    ordered(setup, ['Function .onInit', 'Call HandleSharedServiceCommand', '!insertmacro OwnSetup']);
+  });
+
+  it('keeps shared service ownership separate from either application uninstall', () => {
+    ordered(install, ['Call SelectContainmentMode', 'Call RequestSharedService', 'SetupTrace "Shared Windows containment service installed or verified"', '"Containment" "not-confirmed"']);
+    const removal = between(uninstall, 'ReadINIStr $3 "$Receipt" "Install" "Containment"', '--uninstall-windows-containment');
+    ordered(removal, ['$3 == ""', '$Scope == "all"', '$3 == "yes"']);
+    expect(uninstall).not.toMatch(/ConfigureSharedService|remove-shared-containment/);
+  });
 
   it('keeps the registration and Autostart value until every refusing step has passed', () => {
     // A live writer (idle check, STDIO restore) or a locked payload file used to
@@ -173,9 +195,14 @@ describe('Windows Setup uninstall', () => {
 
     // `configure_service` refuses any root outside Program Files, so enrollment
     // has to skip that directory instead of aborting the whole activation.
-    ordered(install, [
+    ordered(between(shared, 'Function SelectContainmentMode', 'FunctionEnd'), [
       'StrCpy $7 $INSTDIR $6',
       '${If} $7 == "$PROGRAMFILES64\\"',
+      'StrCpy $ServiceMode "owned"',
+    ]);
+    ordered(install, [
+      'Call SelectContainmentMode',
+      '$ServiceMode == "owned"',
       '--install-windows-containment',
       'WriteINIStr "$Receipt" "Install" "Containment" "yes"',
       'WriteINIStr "$Receipt" "Install" "Containment" "no"',
@@ -185,7 +212,7 @@ describe('Windows Setup uninstall', () => {
     // `configure_service`, which would refuse the root and block the uninstall.
     ordered(uninstall, [
       'ReadINIStr $3 "$Receipt" "Install" "Containment"',
-      '${AndIf} $3 != "no"',
+      '${AndIf} $3 == "yes"',
       '--uninstall-windows-containment',
     ]);
   });

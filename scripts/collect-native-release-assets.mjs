@@ -18,7 +18,7 @@ const hashPattern = /^[a-f0-9]{64}$/;
 const idPattern = /^[1-9][0-9]*$/;
 const legacySource = '5.9.7';
 const requiredChecks = {
-  win32: ['clean-install', 'legacy-upgrade', 'rollback', 'protected-service', 'stdio', 'renderer', 'portable', 'one-click-updater', 'portable-updater'],
+  win32: ['clean-install', 'legacy-upgrade', 'rollback', 'protected-service', 'shared-service', 'stdio', 'renderer', 'portable', 'one-click-updater', 'portable-updater'],
   darwin: ['dmg-install', 'legacy-upgrade', 'rollback', 'signature', 'stdio', 'renderer'],
   linux: ['deb-install', 'legacy-upgrade', 'rollback', 'appimage', 'stdio', 'renderer', 'appimage-updater'],
 };
