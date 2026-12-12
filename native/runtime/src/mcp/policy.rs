@@ -198,8 +198,14 @@ impl Policy {
                     | "delegate"
                     | "parallel_delegate"
                     | "agent_swarm_run"
+                    | "workspace_register"
+                    | "web_fetch"
+                    | "wsl_exec"
+                    | "docx_merge"
                     | "self_heal_apply"
-            ) || crate::file_edit::operations::modifies(name)
+            ) || super::hub::starts_server(name)
+                || crate::optional_tools::browser_inspect::handles(name)
+                || crate::file_edit::operations::modifies(name)
                 || super::desktop::requires_approval(name, arguments)
                 || (write && (self.file_write_approval || protected))
                 || decision == Decision::Ask);
@@ -223,7 +229,9 @@ impl Policy {
 }
 
 pub(super) fn starts_workspace_mutation(name: &str, arguments: &Map<String, Value>) -> bool {
-    crate::file_edit::operations::modifies(name)
+    super::hub::starts_server(name)
+        || (name == "docx_merge" && arguments.get("dryRun") == Some(&Value::Bool(false)))
+        || crate::file_edit::operations::modifies(name)
         || matches!(
             name,
             "write_file"
@@ -249,6 +257,8 @@ pub(super) fn starts_workspace_mutation(name: &str, arguments: &Map<String, Valu
 
 fn has_native_approval(name: &str) -> bool {
     super::desktop::handles(name)
+        || crate::optional_tools::browser_inspect::handles(name)
+        || super::hub::starts_server(name)
         || crate::file_edit::operations::modifies(name)
         || matches!(
             name,
@@ -259,6 +269,10 @@ fn has_native_approval(name: &str) -> bool {
                 | "delegate"
                 | "parallel_delegate"
                 | "agent_swarm_run"
+                | "workspace_register"
+                | "web_fetch"
+                | "wsl_exec"
+                | "docx_merge"
                 | "self_heal_apply"
         )
 }
@@ -314,6 +328,7 @@ pub(super) fn classification(name: &str, arguments: &Map<String, Value>) -> Opti
         return Some(Execute);
     }
     if super::discovery::handles(name)
+        || crate::optional_tools::browser_inspect::handles(name)
         || super::git_tools::handles(name)
         || super::logs::handles(name)
     {

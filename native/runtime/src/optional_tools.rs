@@ -25,6 +25,7 @@ const SETTING_PREFIX: &str = "native_provider_enabled_";
 const OUTPUT_LIMIT: u64 = 64 * 1024;
 
 mod delegation;
+pub(crate) mod browser_inspect;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,13 +149,16 @@ pub(crate) fn tools() -> Vec<ToolContract> {
         ),
     ];
     tools.extend(delegation::tools());
+    tools.extend(browser_inspect::tools());
     tools
 }
 
 pub(crate) fn provider(name: &str) -> Option<Provider> {
     match name {
         "browser_open_url" => Some(Provider::Browser),
+        _ if browser_inspect::handles(name) => Some(Provider::Browser),
         "office_list_worksheets"
+        | "docx_merge"
         | "office_status"
         | "office"
         | "office_excel"
@@ -171,11 +175,19 @@ pub(crate) fn provider(name: &str) -> Option<Provider> {
         | "inspect_workbook"
         | "render_excel_preview"
         | "compare_workbook_layout" => Some(Provider::Office),
-        "wsl_status" => Some(Provider::Wsl),
+        "wsl_status" | "wsl_exec" | "wsl_fs" => Some(Provider::Wsl),
         "codex_status" | "codex_run" => Some(Provider::Codex),
         _ if delegation::handles(name) => Some(Provider::Codex),
         _ => None,
     }
+}
+
+pub(crate) fn async_provider(name: &str) -> Option<Provider> {
+    provider(name).filter(|provider| match provider {
+        Provider::Office => name == "office_list_worksheets",
+        Provider::Wsl => name == "wsl_status",
+        _ => true,
+    })
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -226,6 +238,9 @@ pub(crate) async fn invoke(
             let request: OfficeRequest = decode_tool(name, arguments)?;
             require_workspace(workspace, request.workspace_id.as_deref())?;
             office(files, request.path)
+        }
+        Provider::Browser if browser_inspect::handles(name) => {
+            browser_inspect::invoke(store, workspace, actor, name, arguments).await
         }
         Provider::Browser => {
             let request: BrowserRequest = decode_tool(name, arguments)?;
@@ -431,7 +446,7 @@ fn office(files: &WorkspaceFiles, input: PathBuf) -> Result<Value> {
     )
 }
 
-fn discover(name: &str) -> Option<PathBuf> {
+pub(crate) fn discover(name: &str) -> Option<PathBuf> {
     let filename = if cfg!(windows) {
         format!("{name}.exe")
     } else {

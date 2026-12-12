@@ -7,6 +7,7 @@ import process from 'node:process';
 import {fileURLToPath, URL} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {Buffer} from 'node:buffer';
+import { samplePdf } from './verify-native-documents.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const {version}=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
@@ -39,6 +40,8 @@ wave.write('RIFF');wave.writeUInt32LE(116,4);wave.write('WAVEfmt ',8);wave.write
 wave.writeUInt16LE(1,20);wave.writeUInt16LE(1,22);wave.writeUInt32LE(8000,24);wave.writeUInt32LE(8000,28);
 wave.writeUInt16LE(1,32);wave.writeUInt16LE(8,34);wave.write('data',36);wave.writeUInt32LE(80,40);
 await file('silence.wav',wave);
+await file('documents-baseline.pdf', samplePdf(1));
+await file('documents-actual.pdf', samplePdf(2));
 const db=new DatabaseSync(join(destination,'fixture.sqlite'));
 try{
   db.exec("CREATE TABLE inventory (id INTEGER PRIMARY KEY, name TEXT, quantity INTEGER); INSERT INTO inventory VALUES(1,'ชา',20),(2,'กาแฟ',22)");

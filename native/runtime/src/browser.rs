@@ -7,12 +7,16 @@ use tokio::process::Command;
 
 use crate::{Result, RuntimeError, store::Store};
 
-pub(crate) async fn launch(store: &Store) -> Result<Value> {
-    let port = std::env::var("LNWJUD_BROWSER_CDP_PORT")
+pub(crate) fn managed_port() -> u16 {
+    std::env::var("LNWJUD_BROWSER_CDP_PORT")
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
         .filter(|port| *port > 0)
-        .unwrap_or(9333);
+        .unwrap_or(9333)
+}
+
+pub(crate) async fn launch(store: &Store) -> Result<Value> {
+    let port = managed_port();
     if cdp_ready(port).await {
         return Ok(json!({ "ready": true, "port": port, "launched": false }));
     }

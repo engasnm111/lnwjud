@@ -4,7 +4,7 @@ import {join} from 'node:path';
 
 // Two real text pages, with a known change on the second page. Construct an
 // ASCII PDF with an explicit cross-reference table, independent of the reader.
-function samplePdf(quantity) {
+export function samplePdf(quantity) {
   const content = rows => {
     const commands = 'BT /F1 12 Tf 72 700 Td 15 TL (' + rows.join(") Tj T* (") + ') Tj ET\n';
     return '<< /Length ' + commands.length + ' >>\nstream\n' + commands + 'endstream';

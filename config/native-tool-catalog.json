@@ -498,6 +498,41 @@
       "scope": "default"
     },
     {
+      "name": "mcp_call",
+      "permission": "DANGEROUS",
+      "scope": "default"
+    },
+    {
+      "name": "mcp_describe",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "mcp_discover",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "mcp_health",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "mcp_hub",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "mcp_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "mcp_resources",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
       "name": "module_graph",
       "permission": "READ",
       "scope": "default"
@@ -1023,6 +1058,11 @@
       ]
     },
     {
+      "name": "web_fetch",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "window",
       "permission": "EXECUTE",
       "scope": "desktop"
@@ -1103,6 +1143,11 @@
     {
       "name": "workspace_path_preflight",
       "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_register",
+      "permission": "WRITE",
       "scope": "default"
     },
     {

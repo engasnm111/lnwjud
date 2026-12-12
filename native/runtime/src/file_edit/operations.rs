@@ -141,7 +141,7 @@ fn input(message: &str) -> RuntimeError {
     RuntimeError::Input(message.into())
 }
 
-fn path_in_project(files: &WorkspaceFiles, path: &Path) -> Result<PathBuf> {
+pub(crate) fn path_in_project(files: &WorkspaceFiles, path: &Path) -> Result<PathBuf> {
     let path = files.scoped_path(path)?;
     if files::secret_path(path)
         || path
@@ -200,10 +200,29 @@ fn check_expected(expected: Option<&str>, before: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn destination_free(files: &WorkspaceFiles, path: &Path) -> Result<()> {
+pub(crate) fn destination_free(files: &WorkspaceFiles, path: &Path) -> Result<()> {
     if state(files, path)?.is_some() {
         return Err(RuntimeError::Conflict("Destination already exists".into()));
     }
+    Ok(())
+}
+
+/// Publish a prepared binary document atomically, never replacing an existing file.
+pub(crate) fn publish_document(files: &WorkspaceFiles, path: &Path, bytes: &[u8]) -> Result<()> {
+    let relative = path_in_project(files, path)?;
+    let (directory, leaf) = location(files, &relative)?;
+    let name = PathBuf::from(format!(".lnwjud-document-{}.tmp", Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut output = directory.open_with(&name, &options)?;
+    let temporary = Temporary {
+        directory: &directory,
+        path: name,
+    };
+    output.write_all(bytes)?;
+    output.sync_all()?;
+    drop(output);
+    directory.hard_link(&temporary.path, &directory, leaf)?;
     Ok(())
 }
 

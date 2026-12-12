@@ -67,6 +67,46 @@ const WORD: &str = r#"<w:document xmlns:w="urn:word"><w:body>
     </w:body></w:document>"#;
 
 #[test]
+fn merging_word_text_requires_exact_approval_and_a_new_destination() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut request = json!({"workspaceId":f.host.files.workspace().id,"file_path":"first.docx",
+        "merge_paths":["second.docx"],"target_path":"merged.docx"});
+    assert!(f.call("docx_merge", request.clone()).is_err());
+    optional_tools::set_enabled(&f.host.store, Provider::Office, true)?;
+    f.package("first.docx", &[("word/document.xml", WORD)])?;
+    f.package(
+        "second.docx",
+        &[("word/document.xml", &WORD.replace("First", "A &amp; B"))],
+    )?;
+    let plan = f.call("docx_merge", request.clone())?;
+    assert_eq!(plan["dryRun"], true);
+    assert_eq!(plan["paragraphs"], 4);
+    assert!(!f.project.path().join("merged.docx").exists());
+    request["dryRun"] = json!(false);
+    assert!(f.call("docx_merge", request.clone()).is_err());
+    request["userConfirmed"] = json!(true);
+    let Err(RuntimeError::ApprovalRequired(id)) = f.call("docx_merge", request.clone()) else {
+        panic!("expected approval")
+    };
+    crate::file_edit::decide(&f.host.store, uuid::Uuid::parse_str(&id).unwrap(), true)?;
+    request["approvalId"] = json!(id);
+    let mut changed = request.clone();
+    changed["merge_paths"] = json!(["first.docx"]);
+    assert!(f.call("docx_merge", changed).is_err());
+    assert_eq!(
+        f.call("docx_merge", request.clone())?["sha256"],
+        plan["sha256"]
+    );
+    let result = f.call(
+        "office_convert",
+        json!({"source_path":"merged.docx","format":"text"}),
+    )?;
+    assert!(result["content"].as_str().unwrap().contains("A & B"));
+    assert!(f.call("docx_merge", request).is_err());
+    Ok(())
+}
+
+#[test]
 fn converts_in_memory_and_respects_reader_opt_out() -> Result<()> {
     let f = Fixture::new()?;
     optional_tools::set_enabled(&f.host.store, Provider::Office, true)?;

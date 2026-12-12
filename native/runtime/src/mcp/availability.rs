@@ -56,7 +56,10 @@ impl Preferences {
         {
             (false, false)
         } else if name.starts_with("ecc_") {
-            let enabled=setting_from(database,"ecc_enabled")?.as_deref().and_then(crate::store::parse_flag).unwrap_or(false);
+            let enabled = setting_from(database, "ecc_enabled")?
+                .as_deref()
+                .and_then(crate::store::parse_flag)
+                .unwrap_or(false);
             (enabled, enabled)
         } else if name == "compare_screenshot" {
             (true, true)
@@ -82,6 +85,8 @@ impl Preferences {
         } else if let Some(provider) = optional_tools::provider(name) {
             let enabled = optional_tools::enabled_from(database, provider)?;
             let requires_opt_in = provider == optional_tools::Provider::Codex
+                || optional_tools::browser_inspect::handles(name)
+                || super::wsl::permission(name).is_some()
                 || super::documents::permission(name).is_some();
             let eligible = provider.supported() && (!requires_opt_in || enabled);
             (eligible, enabled)

@@ -27,7 +27,10 @@ fn pinned_documents_are_data_and_vault_is_actor_scoped() -> Result<()> {
             .iter()
             .any(|t| t.name.starts_with("ecc_"))
     );
-    super::super::set_tool_availability(&store, "ecc_status", Some(true))?;
+    assert!(matches!(
+        super::super::set_tool_availability(&store, "ecc_status", Some(true)),
+        Err(RuntimeError::Denied(_))
+    ));
     assert!(
         !host
             .visible_tools()
@@ -35,6 +38,14 @@ fn pinned_documents_are_data_and_vault_is_actor_scoped() -> Result<()> {
             .any(|t| t.name.starts_with("ecc_"))
     );
     crate::store::write_setting(&*store.connection()?, "ecc_enabled", "true")?;
+    super::super::set_tool_availability(&store, "ecc_status", Some(false))?;
+    assert!(
+        !host
+            .visible_tools()
+            .iter()
+            .any(|tool| tool.name == "ecc_status")
+    );
+    super::super::set_tool_availability(&store, "ecc_status", Some(true))?;
     assert_eq!(
         host.visible_tools()
             .iter()

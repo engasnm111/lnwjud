@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
   modes: new Map<string, number>(),
@@ -243,12 +243,21 @@ async function fakeCodesign(args: string[]): Promise<{ stdout: string; stderr: s
 }
 
 describe('macOS signing transaction', () => {
+  // Load the installed dependency graph once. Both architectures then run the
+  // same validator against their own bundle, options and final file hashes.
+  let validateSignOpts: SignValidator;
+  beforeAll(async () => {
+    validateSignOpts = await loadInstalledSignValidator();
+  });
+
   it.each(['x64', 'arm64'])('preserves source provenance and seals final runtime hashes (%s)', async (arch) => {
     const f = await fixture('darwin', arch);
     const run = vi.fn(fakeCodesign);
     const signApp = vi.fn(async (options: Omit<SignConfiguration, 'ignore'> & { ignore: (file: string) => boolean }): Promise<void> => {
       expect(options.optionsForFile(f.bundle).entitlements).toBe('/build/inherit.plist');
-      const ignored = await installedIgnorePredicate(options);
+      const normalized = await validateSignOpts({ ...options, platform: 'darwin' });
+      expect(normalized.ignore).toHaveLength(1);
+      const ignored = (file: string): boolean => normalized.ignore.some((rule) => rule(file));
       for (const binary of f.binaries.slice(2)) expect(ignored(path.join(f.bundle, binary))).toBe(true);
       expect(ignored(path.join(f.bundle, f.binaries[0]))).toBe(false);
       expect(ignored(f.bundle)).toBe(false);
@@ -381,18 +390,18 @@ describe('macOS signing transaction', () => {
   });
 });
 
-async function installedIgnorePredicate(options: { app: string; ignore: unknown }): Promise<(file: string) => boolean> {
+type SignValidator = (options: unknown) => Promise<{ ignore: Array<(file: string) => boolean> }>;
+
+async function loadInstalledSignValidator(): Promise<SignValidator> {
   const builderRequire = createRequire(createRequire(path.resolve('apps/desktop/package.json')).resolve('electron-builder'));
   const libraryRequire = createRequire(builderRequire.resolve('app-builder-lib'));
   const signPath = libraryRequire.resolve('@electron/osx-sign/dist/cjs/sign.js');
   const source = await fs.readFile(signPath, 'utf8');
-  const module = { exports: {} as { validateSignOpts: (options: unknown) => Promise<{ ignore: Array<(file: string) => boolean> }> } };
+  const module = { exports: {} as { validateSignOpts: SignValidator } };
   // Execute the installed module unchanged, exposing its private sanitizer only
   // to this fixture. Array shares our realm so its instanceof check is faithful.
   runInNewContext(`${source}\nmodule.exports.validateSignOpts = validateSignOpts;`, {
     require: createRequire(signPath), module, exports: module.exports, Array,
   });
-  const normalized = await module.exports.validateSignOpts({ ...options, platform: 'darwin' });
-  expect(normalized.ignore).toHaveLength(1);
-  return (file: string): boolean => normalized.ignore.some((rule) => rule(file));
+  return module.exports.validateSignOpts;
 }

@@ -11,6 +11,7 @@ import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { beginEvidence, finishEvidence } from './verify-native-evidence.mjs';
+import { verifyHub } from './verify-native-hub.mjs';
 
 const { fetch } = globalThis;
 const binary = resolve(process.argv[2] ?? `native/runtime/target/debug/lnwjud-runtime${process.platform === 'win32' ? '.exe' : ''}`);
@@ -99,7 +100,24 @@ try {
           await desktopRequest('setOptionalProvider', { provider: 'browser', enabled: true });
           const refusedUrl = await call('browser_open_url', { workspaceId: project.id, url: 'file:///outside' });
           assert.equal(refusedUrl.error.code, 'INVALID_INPUT');
+          for (const name of ['dom_cdp','dom_snapshot','inspect_web_app','browser_debug_context','console_context','network_context']) {
+            assert.ok((await toolNames()).includes(name));
+            const missingTarget = await call(name, { workspaceId: project.id });
+            assert.equal(missingTarget.error.code, 'INVALID_INPUT');
+          }
           await desktopRequest('setOptionalProvider', { provider: 'browser', enabled: false });
+          assert.ok(!(await toolNames()).includes('dom_cdp'));
+          if (process.platform === 'win32') {
+            await desktopRequest('setOptionalProvider', { provider: 'wsl', enabled: true });
+            const metadata = await call('wsl_fs', { workspaceId: project.id, operation: 'metadata', path: 'fixture.txt' });
+            assert.equal(metadata.bytes, Buffer.byteLength(fixtureText));
+            const reverse = await call('wsl_fs', { workspaceId: project.id, path: metadata.wslPath, direction: 'wsl_to_windows' });
+            assert.equal(reverse.windowsPath, metadata.windowsPath);
+            const shellString = await call('wsl_exec', { workspaceId: project.id, distro: 'Ubuntu', executable: 'sh', arguments: ['-c','echo'] });
+            assert.equal(shellString.error.code, 'INVALID_INPUT');
+            await desktopRequest('setOptionalProvider', { provider: 'wsl', enabled: false });
+            assert.ok(!(await toolNames()).includes('wsl_exec'));
+          }
           const editArgs = { workspaceId: project.id, path: args.path, oldText: 'อนุมัติแล้ว', newText: 'แก้ไขแล้ว' };
           const stale = await call('edit_file', { ...editArgs, expectedOccurrences: 2 });
           assert.equal(stale.error.code, 'CONFLICT');
@@ -145,6 +163,33 @@ try {
           assert.equal(fixed.repaired,true,JSON.stringify(fixed));
           assert.equal((await call('self_heal_plan',{workspaceId:project.id})).action,'none');
           observeTools('self_heal_plan','self_heal_apply');
+          const registration = { workspaceId: project.id, path: join(workspace, 'build') };
+          const outside = await call('workspace_register', { ...registration, path: folder });
+          assert.equal(outside.error.code, 'PATH_OUTSIDE_WORKSPACE');
+          const register = async () => {
+            const pending = await call('workspace_register', registration);
+            assert.equal(pending.error.code, 'APPROVAL_REQUIRED');
+            const { approvalId } = pending.error;
+            await desktopRequest('decideApproval', { approvalId, allow: true });
+            return call('workspace_register', { ...registration, approvalId });
+          };
+          const child = await register();
+          assert.ok(child.id && child.id !== project.id);
+          assert.equal((await register()).id, child.id);
+          const snapshotAfterRegistration = await desktopRequest('snapshot');
+          assert.deepEqual(snapshotAfterRegistration.activeWorkspaces, [project.id]);
+          assert.ok(snapshotAfterRegistration.workspaces.some((row) => row.id === child.id));
+          observeTools('workspace_register');
+          await verifyHub({ call, desktopRequest, project, folder, observeTools });
+          const fetchText = (url) => call('web_fetch', { workspaceId: project.id, url });
+          for (const url of ['file:///outside','https://127.0.0.1/','https://username:password@example.org/']) {
+            assert.equal((await fetchText(url)).error.code,'INVALID_INPUT');
+          }
+          const webPending = await fetchText('https://example.org/fixture');
+          assert.equal(webPending.error.code,'APPROVAL_REQUIRED');
+          await desktopRequest('decideApproval', { approvalId: webPending.error.approvalId, allow: false });
+          assert.equal((await fetchText('https://example.org/fixture')).error.code, 'PERMISSION_DENIED');
+          observeTools('web_fetch');
           if (verifyWindowsEngineering) {
             disconnectedJob = await verifyContainedJob(send, desktopProfile, workspace, project.id);
           }

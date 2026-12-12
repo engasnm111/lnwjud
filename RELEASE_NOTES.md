@@ -4,6 +4,12 @@ Release history is maintained here for release authoring; the [README](README.md
 
 ### What's new in v6.0.8
 
+- Read batches with per-file errors using `read_many_files`, register a subproject without switching the active project, and recover deleted files from project checkpoints. Compare PDF pages, read local Office files, and query SQLite data in the active project.
+
+- Inspect a managed browser tab by its exact ID and origin. Console and network samples return event counts without request bodies or headers. Use `web_fetch` for a bounded public HTTPS read.
+
+- Discover configured local MCP servers and inspect their tools or resources in separate sessions. Desktop now preserves servers saved as a list as well as older name-keyed entries.
+
 - On supported desktops, inspect controls with `accessibility`, manage windows with `window`, send input with `input_event`, capture images with `vision` and coordinate those actions with `computer_use`. Recheck numbered controls from `vision_annotated_capture` with `ui_target_action`. Windows OCR supports installed language packs.
 
 - Preview a tool request with `dry_run` to check its input format and permission requirements without executing it. On macOS and Linux shell deadlines now apply while draining output from child processes.

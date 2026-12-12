@@ -76,6 +76,10 @@ native_families!(
     diagnostics,
     automation,
     ecc,
+    registration,
+    hub,
+    web,
+    wsl,
     index_watch
 );
 
@@ -355,9 +359,7 @@ impl McpHost {
             .get("goalId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if let Some(provider) = optional_tools::provider(&name).filter(|provider| {
-            *provider != optional_tools::Provider::Office || name == "office_list_worksheets"
-        }) {
+        if let Some(provider) = optional_tools::async_provider(&name) {
             let _permit = permit;
             let _handoff = handoff;
             let scoped = tokio::task::spawn_blocking(move || {
@@ -1434,9 +1436,7 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .clone();
-            let result = if let Some(provider) = optional_tools::provider(name).filter(|p| {
-                *p != optional_tools::Provider::Office || name == "office_list_worksheets"
-            }) {
+            let result = if let Some(provider) = optional_tools::async_provider(name) {
                 if !provider.supported() {
                     // Unsupported provider is checked by the type guard when run
                     // on a supported platform. No provider should run in this test.

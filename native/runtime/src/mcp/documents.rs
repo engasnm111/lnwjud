@@ -16,6 +16,7 @@ use std::{
 };
 
 mod excel;
+mod merge;
 mod openxml;
 mod pdf;
 #[cfg(test)]
@@ -217,10 +218,14 @@ pub(super) fn tools() -> Vec<ToolContract> {
         ),
     ];
     list.extend(offline::tools());
+    list.push(super::schema_tool::<merge::Merge>("docx_merge","Merge 2–8 DOCX files into a new text-only DOCX. Formatting, images and links are omitted. Review the default plan before dryRun=false with confirmation and approval."));
     list
 }
 
 pub(super) fn permission(name: &str) -> Option<Permission> {
+    if name == "docx_merge" {
+        return Some(Permission::Write);
+    }
     (OFFICE_LEAVES.contains(&name)
         || matches!(
             name,
@@ -239,7 +244,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Args) -> Result<Valu
         deadline: Instant::now() + Duration::from_secs(20),
     };
     read.check()?;
-    if name.starts_with("office")
+    if (name.starts_with("office") || name == "docx_merge")
         && !optional_tools::enabled_from(&*host.store.connection()?, Provider::Office)?
     {
         return Err(RuntimeError::Denied(
@@ -247,6 +252,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Args) -> Result<Valu
         ));
     }
     let result = match name {
+        "docx_merge" => merge::run(&read, decode_tool(name, arguments)?)?,
         "office_status" => {
             let request: StatusRequest = decode_tool(name, arguments)?;
             host.check_workspace(request.workspace_id.as_deref())?;
