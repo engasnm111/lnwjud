@@ -18,13 +18,13 @@ node scripts/collect-native-release-assets.mjs --stage-target \
   --parity "$PARITY_RECEIPT" --acceptance "$INSTALLED_RECEIPT" --output "$BUNDLE"
 ```
 
-The staging command reads the release build identity from the executable and binds the canonical packages and both receipts to the clean checkout, target, workflow run and attempt. The production upload must use that staging directory. The tag workflow verifies the published release and the native update feed after upload, including the downloaded-asset URLs, sizes and SHA-256 values reported by GitHub. A partial CI re-run regenerates artifacts only for the jobs it re-runs, so the collector accepts a target receipt from any earlier attempt of the exact same successful run and records each target's attempt in `RELEASE_MANIFEST.json`; a receipt from a different run, a different commit, or an attempt newer than the run's current attempt still fails.
+The staging command reads the release build identity from the executable and binds the canonical packages and both receipts to the clean checkout, target, workflow run and attempt. The production upload must use that staging directory. The tag workflow verifies the published release and the native update feed after upload, including the downloaded-asset URLs, sizes and SHA-256 values reported by GitHub. For a selected build, all five bundles must come from one CI run and attempt. After a failed job, fix the cause and verify a complete build. A partial rerun cannot combine old and new evidence for publication.
 
 The manually dispatched Native Rust Candidate workflow checks Windows x64, macOS x64 and arm64, and Linux x64 and arm64. It builds the Rust binaries, runs the native contract and 5.x migration tests, and records the original React first launch for the checked-out commit. The evidence artifact records candidate startup and hashes. The publication workflow uses its own exact-commit package and provenance gates. [Native candidate workflow](../../.github/workflows/native-rust-candidate.yml)
 
 The candidate workflow also runs the three isolated native MCP suites and requires their digest-bound union to cover every default catalog tool. `mcp-coverage.json` records exactly which behavioral fixture covered each name, matching the source commit, target, version and runtime SHA-256. This baseline does not certify all input combinations, legacy feature equivalence, live scheduled tasks, or full renderer parity. Unix candidates exercise extracted DEB packages and macOS ZIP/DMG bundle layout, launch, launcher and ad-hoc signature; all fixture package filenames have a `-candidate` suffix and the reports explicitly retain `releaseParity: false`. AppImage candidate layout and launch checks are also present; system installation/upgrade, production signing and production publication require separate acceptance evidence.
 
-For this cutover, give the user the completed local installer and SHA-256 after local acceptance. Wait for the user's installed test result before pushing `dev`, opening the release pull request, tagging, publishing, or updating GitHub About. [Windows packaging](PACKAGING_WINDOWS.md)
+Give the tester the selected production Setup, its SHA-256, the CI run ID and attempt, and the [Thai test prompt](lnwjud-6.0.8-test-prompt-th.txt). Wait for the user's installed test result before tagging. Confirm permission to publish separately. [Windows packaging](PACKAGING_WINDOWS.md)
 
 The release is built once on the host that owns each target. Windows, macOS,
 and Linux are separate trust boundaries: a green result on one operating
@@ -39,9 +39,7 @@ system is never evidence for another.
    updater filenames, tool counts, and release-facing docs agree before merge.
 3. A release tag points to the exact commit already present on `main`.
 4. Never create or push the release tag before every required target-native CI
-   job for that exact `main` SHA has succeeded. As a race-condition safeguard,
-   the tag-triggered Release workflow also waits up to 60 minutes for the exact
-   `main` SHA CI run to finish; it still refuses publication if that CI run fails.
+   job for that exact `main` SHA has succeeded. The native Release workflow rejects an incomplete or unsuccessful selection.
 5. For Rust v6 and later, the authoritative CI artifacts must be named
    `native-production-<target>-<main merge SHA>` for each of the five supported targets.
    A candidate or legacy package is never a substitute. The historical 5.x CI artifacts are named
@@ -216,37 +214,11 @@ rebuild artifacts, or alter published binaries.
 
 ## Why CI runs on both the PR and `main`
 
-The pull-request run answers whether the proposed merge is safe to accept. The
-`main` run answers whether the exact commit that will be tagged is verified and
-produces the release artifacts. GitHub may create a merge commit whose SHA
-differs from the `dev` head, so both checks are necessary. On PRs and `main`, the
-complete Windows workspace suite runs alongside the remaining Windows release
-gate. The required `Authoritative Release Verification (Windows)` check succeeds
-only when both jobs succeed. A local `verify-release.ps1` run still executes the
-whole gate without splitting it.
+The PR checks the proposed merge tree on Windows, macOS, and Linux. The required `Authoritative Release Verification (Windows)` check records the tree only after all source checks pass.
 
-PR CI and explicitly dispatched verification runs the full portable/test
-contract while allowing the expensive Windows installer packaging to be
-skipped with `-SkipWindowsPackaging`. Direct pushes to `dev` and other
-non-main branches run the native platform contract without repeating that
-portable gate, so feedback arrives sooner. The separate `Dev Windows Installer`
-workflow is manual-only (`workflow_dispatch`) and must never be triggered by an
-ordinary `dev` push; local installer requests should use `package:windows` on
-the developer machine instead. The native platform contract runs on Windows,
-macOS, and Linux. Its non-desktop workspace tests run in the
-normal bounded pnpm pool, while each desktop shard first builds the workspace
-packages used by acceptance fixtures and then runs an isolated half of the
-desktop suite per operating system so the slowest files run concurrently. A
-protected push to `main` additionally runs Windows packaging and the
-target-native macOS/Linux package matrix alongside the test jobs, including
-macOS arm64/x64 and Linux x64/arm64. The macOS packages are built on
-`macos-15` / `macos-15-intel`,
-then those exact SHA-scoped DMG/ZIP artifacts are downloaded and verified on
-`macos-26` / `macos-26-intel`; the macOS 26 compatibility job is a publication
-gate and must not rebuild the app. macOS provenance embeds the post-seal
-signature-policy snapshot (mode, architecture, Team ID, CDHashes, nested-code
-inventory, root executable hash, and main/helper entitlements), and each DMG/ZIP
-must match a fresh target-native inspection. A merge credential must permit the protected `main` push event to start CI. Publication waits for that exact push run.
+On a protected `main` push, CI compares the merge parents and Git tree against the exact successful PR run and its final check. If evidence is missing or differs, CI repeats all source checks. Production jobs always build their own binaries on the target runners. A change confined to allowlisted Markdown outside the app skips packaging.
+
+For a single diagnostic build, dispatch `ci.yml` with `preview_target` set to one platform. Leave it at `none` to run source checks. Previews cannot become release inputs.
 
 The tag-triggered Release workflow selects a successful `ci.yml` push run on `main` for the exact tag SHA. The workflow downloads the named artifacts, verifies target provenance and hashes, and uploads the verified files. A manually dispatched CI run can supply diagnostic evidence. The current Release workflow selects push runs for publication. [Release workflow](../../.github/workflows/release.yml)
 
@@ -335,20 +307,9 @@ the Action is fixed while the replacement run is queued or in progress.
 
 ## 2. Push `dev` and validate the PR
 
-Push `dev` and verify the CI run for its exact SHA. Routine `dev` pushes run
-the native platform contracts and desktop test shards, but do not rebuild all
-five production installers. The full target-native preview build and installed
-acceptance run on the pull request (or an explicit non-candidate workflow
-dispatch for diagnostics). The separate QA-only Native Rust Candidate workflow
-is manual-only to avoid duplicating this five-target matrix; a protected `main` push repeats the full suite and
-produces exact-SHA publication bundles. Dependency-only Rust caches may be
-restored for these full builds; only successful protected `main` push jobs
-save them. Application crates, release evidence, and final packages are not
-reused as cached publication artifacts.
+Push `dev` and verify the CI run for its exact SHA. `dev-checks.yml` selects fast checks for the paths that changed. When an open PR covers the same head commit, the PR owns verification.
 
-After the development CI succeeds, open or update the `dev` to `main` pull
-request and require every full native preview and release check to pass. The required
-Windows check keeps the stable name `Authoritative Release Verification
+Open or update the `dev` to `main` pull request. Require the native contracts, desktop shards, and Rust runtime regressions on all three operating systems. The required Windows check keeps the stable name `Authoritative Release Verification
 (Windows)` for branch-protection compatibility. On a pull request, one Windows
 job runs `test:release` while another invokes:
 
@@ -365,13 +326,12 @@ branch as mergeable/up to date under the configured protection rules.
 
 Merge through the protected-branch path and record the resulting exact `main` SHA. The Release workflow requires a completed push-event `ci.yml` run on that SHA and uses its package attestations. If the merge credential suppresses the downstream Actions event, publication stays blocked until an exact `main` push run exists. The run must pass each configured target check.
 
-- The Windows workspace release tests and Windows release build/checks both succeed, and their aggregate `Authoritative Release Verification (Windows)` check passes.
-- `Native Platform Contract` passes on Windows, macOS, and Linux.
+- Check the routing summary for the verified PR run or a complete repeat of the source checks.
 - All five `Native Production Release (<platform>-<arch>)` jobs succeed and upload `native-production-<target>-<main merge SHA>` bundles for the exact main SHA.
 
 Each native production bundle contains the exact tested packages and applicable compatibility feeds, `NATIVE-PROVENANCE.json`, `native-parity.json`, and `native-acceptance.json`. `scripts/collect-native-release-assets.mjs` verifies their complete inventory and binds the package bytes and receipts to the clean source commit, target, successful main CI run, and permitted run attempt.
 
-The following table records the historical 5.x Electron package layout. Its `native-<platform>-<arch>-<SHA>` artifacts, blockmaps, and merged macOS feed do not substitute for v6 native production evidence. The retained legacy `Native Package Verification` and macOS 26 package jobs are disabled in the current workflow.
+The following table records the historical 5.x Electron package layout. Its `native-<platform>-<arch>-<SHA>` artifacts, blockmaps, and merged macOS feed do not substitute for v6 native production evidence. Native Package Verification` and macOS 26 package jobs are disabled in the current workflow.
 
 | Target | Release packages | Update metadata |
 | --- | --- | --- |
@@ -386,8 +346,11 @@ not evidence for a foreign host.
 
 ## 4. Create and push the version tag
 
-After all exact-SHA `main` jobs succeed, verify that the intended `vX.Y.Z` tag
-does not already exist. Create the tag at that exact `main` SHA and push it.
+1. When the Windows job passes, open **Actions → Select Candidate → Run workflow** on `main`. Enter the production CI run ID and attempt. Downloading alone leaves the run eligible for cancellation. Selection protects the run while the other targets finish. A newer app change cancels only older unselected runs.
+2. Check the selected Setup and Portable hashes and expiration time in the summary. Artifacts expire after 14 days. An expired, replaced, or mixed bundle requires a fresh build and a new test.
+3. Wait for all five packages, the final check, and the installed test to pass. Match the tested SHA-256 to the selection. Confirm publication approval.
+4. Verify that `vX.Y.Z` is unused. Tag the selected main commit. Later commits may touch only allowlisted standalone documentation. Any intervening app change requires a new selection and test, even after a revert.
+
 Never force-replace an existing public release tag.
 
 The Release workflow checks the package-version/tag match and locates a successful exact-SHA `ci.yml` push run on `main`. A `workflow_dispatch` run does not substitute for that main push run.

@@ -8,6 +8,7 @@ on:
 permissions:
   actions: read
   contents: write
+  statuses: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -22,6 +23,9 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v7
@@ -50,6 +54,12 @@ jobs:
 
       - name: Verify release scope and operator-confirmed updater gate
         run: node scripts/verify-manual-release-scope.mjs
+
+      - name: Require the selected successful main push for this native tag
+        if: env.LNWJUD_NATIVE_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-candidate.mjs resolve
 
       - name: Generate and validate user-facing release notes
         shell: bash
@@ -86,10 +96,17 @@ jobs:
               --jq ".[] | select(.headSha == \"$sha\") | [.databaseId, .attempt, .status, (.conclusion // \"\")] | @tsv" | sed -n '1p'
           }
 
-          # Tag pushes can race protected main CI. Wait for that exact-SHA run
-          # instead of creating a false-red Release before CI has finished.
-          run_id=""
-          run_attempt=""
+          if [[ "$LNWJUD_NATIVE_RELEASE" == true ]]; then
+            run_id="${LNWJUD_RELEASE_CI_RUN_ID:?No selected native CI run}"
+            run_attempt="${LNWJUD_RELEASE_CI_RUN_ATTEMPT:?No selected native CI attempt}"
+            [[ "$run_id" =~ ^[1-9][0-9]*$ && "$run_attempt" =~ ^[1-9][0-9]*$ ]]
+          elif [[ "$LNWJUD_NATIVE_RELEASE" == false ]]; then
+            run_id=""
+            run_attempt=""
+          else
+            echo "Release package family is unverified" >&2
+            exit 1
+          fi
           ci_wait_deadline=$((SECONDS + 3600))
           while [[ -z "$run_id" ]]; do
             candidate="$(find_ci_run push)"
@@ -129,7 +146,7 @@ jobs:
               "linux-x64|native-production-linux-x64-$sha"
               "linux-arm64|native-production-linux-arm64-$sha"
             )
-          elif [[ "$LNWJUD_NATIVE_RELEASE" == false ]]; then
+          else
             declare -a targets=(
               "win32-x64|windows-release-$sha"
               "darwin-arm64|native-darwin-arm64-$sha"
@@ -137,9 +154,6 @@ jobs:
               "linux-x64|native-linux-x64-$sha"
               "linux-arm64|native-linux-arm64-$sha"
             )
-          else
-            echo "Release package family is unverified" >&2
-            exit 1
           fi
           for target in "${targets[@]}"; do
             key="${target%%|*}"
@@ -153,6 +167,10 @@ jobs:
             printf 'LNWJUD_RELEASE_CI_RUN_ATTEMPT=%s\n' "$run_attempt"
           } >> "$GITHUB_ENV"
           echo "Using successful CI run $run_id attempt $run_attempt for exact commit $sha"
+
+      - name: Verify selected Windows hashes and exact attempts on all native receipts
+        if: env.LNWJUD_NATIVE_RELEASE == 'true'
+        run: node scripts/ci-candidate.mjs verify
 
       - name: Prepare source-bound Windows bridge verification metadata
         if: env.LNWJUD_NATIVE_RELEASE == 'false'
@@ -204,7 +222,7 @@ jobs:
 
       - name: Setup pnpm for native receipt validation
         if: env.LNWJUD_NATIVE_RELEASE == 'true'
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.15.0
           run_install: false
@@ -220,6 +238,12 @@ jobs:
           LNWJUD_RELEASE_ASSETS_DIRECTORY: ${{ github.workspace }}/release-assets
           LNWJUD_RELEASE_COMMIT: ${{ github.sha }}
         run: node scripts/collect-native-release-assets.mjs
+
+      - name: Recheck selection, successful run, artifact expiry and main before publishing
+        if: env.LNWJUD_NATIVE_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-candidate.mjs recheck
 
       - name: Publish verified cross-platform release assets
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3

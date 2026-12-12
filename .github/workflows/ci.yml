@@ -2,14 +2,16 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
-      - dev
-      - 'release/v*'
+    branches: [main]
   pull_request:
-    branches: [ main, dev ]
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
+      preview_target:
+        description: 'Build one non-publishable preview, or none for source checks'
+        type: choice
+        default: none
+        options: [none, win32-x64, darwin-arm64, darwin-x64, linux-x64, linux-arm64]
       release_candidate_version:
         description: 'Verify a pending stable version from dev without publishing'
         type: string
@@ -18,14 +20,84 @@ on:
 permissions:
   contents: read
 
+# Protected main cancellation is serialized with manual selection in select-candidate.yml.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.release_candidate_version && '-candidate' || '' }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    name: Resolve checks and package targets
+    if: ${{ !inputs.release_candidate_version }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      checks: ${{ steps.route.outputs.checks }}
+      mode: ${{ steps.route.outputs.mode }}
+      matrix: ${{ steps.route.outputs.matrix }}
+      tree: ${{ steps.route.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Test routing, selection and acceptance contracts
+        run: |
+          node --test scripts/ci-plan.test.mjs scripts/ci-candidate.test.mjs
+          node scripts/test-acceptance-prompt.mjs
+      - id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-plan.mjs
+
+  rust-regressions:
+    name: Runtime regressions (${{ matrix.name }})
+    needs: plan
+    if: needs.plan.outputs.checks == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-2025
+          - name: macOS
+            os: macos-15
+          - name: Linux
+            os: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/runtime
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Select pinned Rust
+        run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: runtime-tests-${{ matrix.os }}
+          workspaces: native/runtime
+          cache-workspace-crates: 'false'
+          cache-bin: 'false'
+      - name: Test runtime including picker aliases and process cleanup
+        run: cargo test --locked --lib
+
   native-platform-contract:
     name: Native Platform Contract (${{ matrix.name }})
-    if: ${{ !inputs.release_candidate_version }}
+    needs: plan
+    if: needs.plan.outputs.checks == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +126,7 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Setup pnpm 10.15.0
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.15.0
           run_install: false
@@ -146,7 +218,8 @@ jobs:
 
   desktop-test-shards:
     name: Desktop Test Shard (${{ matrix.name }}, ${{ matrix.shard_index }}/${{ matrix.shard_total }})
-    if: ${{ !inputs.release_candidate_version }}
+    needs: plan
+    if: needs.plan.outputs.checks == 'true'
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -195,7 +268,7 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Setup pnpm 10.15.0
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.15.0
           run_install: false
@@ -223,536 +296,15 @@ jobs:
         shell: bash
         run: pnpm --filter @lnwjud/desktop exec vitest run --config vitest.config.ts --passWithNoTests --shard=${{ matrix.shard_index }}/${{ matrix.shard_total }}
 
-  native-package-verification:
-    name: Native Package Verification (${{ matrix.name }})
-    timeout-minutes: 45
-    # Retired for v6: this matrix still runs the legacy Electron packager,
-    # which the Rust desktop host rejects by design. The v6 native package
-    # matrix lives in native-rust-candidate.yml. The job body is retained
-    # because release contract fixtures inspect its target matrix and macOS
-    # signing wiring; it must not run until that contract moves to the native
-    # production pipeline.
-    if: false
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS arm64
-            os: macos-15
-            platform: darwin
-            arch: arm64
-          - name: macOS x64
-            os: macos-15-intel
-            platform: darwin
-            arch: x64
-          - name: Linux x64
-            os: ubuntu-24.04
-            platform: linux
-            arch: x64
-          - name: Linux arm64
-            os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-    runs-on: ${{ matrix.os }}
-
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-
-      - name: Setup .NET 8 containment compiler
-        if: runner.os == 'Windows'
-        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Install cosign for tunnel provenance verification
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-        with:
-          cosign-release: 'v3.1.3'
-
-      - name: Setup pnpm 10.15.0
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 10.15.0
-          run_install: false
-
-      - name: Install dependencies
-        shell: bash
-        run: pnpm install --frozen-lockfile
-
-      # verify:platform records input source cleanliness before preparing native
-      # generated integrity files. Earlier preparation dirtied tracked files
-      # and caused provenance to fail macOS 26 exact-artifact verification.
-      - name: Install Linux packaging and Electron smoke prerequisites
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          # Avoid the failing Azure mirror while retaining Ubuntu's signed sources.
-          mirror=https://archive.ubuntu.com/ubuntu
-          if [[ "$(dpkg --print-architecture)" == arm64 ]]; then
-            mirror=https://ports.ubuntu.com/ubuntu-ports
-          fi
-          printf '%s\n' "$mirror" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gnome-keyring libsecret-1-0 dbus dbus-x11 xvfb xauth ripgrep \
-            libnss3 libasound2t64 libgtk-3-0t64 libgbm1 libxss1 \
-            libatk-bridge2.0-0t64 libdrm2 libxkbcommon0
-
-      - name: Install ripgrep for macOS package verification
-        if: matrix.platform == 'darwin'
-        shell: bash
-        run: |
-          if ! command -v rg >/dev/null 2>&1; then
-            brew install ripgrep
-          fi
-          rg --version
-
-      # Issue #223: exercise the real timeout/abort marker regression on both
-      # macOS architectures. One green unit run cannot establish that the
-      # early process-group identity race has stopped recurring.
-      - name: Verify macOS direct-child timeout has no late side effects
-        if: matrix.platform == 'darwin'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            echo "macOS process containment regression attempt ${attempt}/5"
-            pnpm --filter @lnwjud/search exec vitest run src/ripgrep-adapter.integration.test.ts
-          done
-
-      - name: Install native ARM64 Debian packager
-        if: matrix.platform == 'linux' && matrix.arch == 'arm64'
-        shell: bash
-        run: |
-          sudo apt-get install -y --no-install-recommends ruby ruby-dev build-essential
-          sudo gem install fpm --version 1.16.0 --no-document
-          fpm --version
-
-      - name: Build and verify target-native package
-        # Bundled FPM contains x86 Ruby; ARM runners need their native Ruby.
-        shell: bash
-        env:
-          LNWJUD_VERIFY_PLATFORM: ${{ matrix.platform }}
-          LNWJUD_VERIFY_ARCH: ${{ matrix.arch }}
-          LNWJUD_COSIGN_PATH: cosign
-          MACOS_CSC_LINK: ${{ secrets.MACOS_CSC_LINK }}
-          MACOS_CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          # Developer ID signing must be stable across macOS releases. Never
-          # silently fall back to ad-hoc when half a certificate pair is set.
-          if [[ "$LNWJUD_VERIFY_PLATFORM" == darwin ]]; then
-            if [[ -n "$MACOS_CSC_LINK" || -n "$MACOS_CSC_KEY_PASSWORD" ]]; then
-              if [[ -z "$MACOS_CSC_LINK" || -z "$MACOS_CSC_KEY_PASSWORD" ]]; then
-                echo 'macOS signing needs both MACOS_CSC_LINK and MACOS_CSC_KEY_PASSWORD' >&2
-                exit 1
-              fi
-              export CSC_LINK="$MACOS_CSC_LINK"
-              export CSC_KEY_PASSWORD="$MACOS_CSC_KEY_PASSWORD"
-              export LNWJUD_REQUIRE_CODESIGN=1
-              echo 'LNWJUD_REQUIRE_CODESIGN=1' >> "$GITHUB_ENV"
-            fi
-          fi
-          # app-builder checks presence, not truthiness: even an empty value
-          # selects system FPM, so leave it completely unset on other targets.
-          if [[ "$LNWJUD_VERIFY_PLATFORM/$LNWJUD_VERIFY_ARCH" == linux/arm64 ]]; then
-            export USE_SYSTEM_FPM=true
-          else
-            unset USE_SYSTEM_FPM
-          fi
-          mkdir -p apps/desktop/packaged-e2e-diagnostics
-          pnpm verify:platform -- --package 2>&1 \
-            | tee apps/desktop/packaged-e2e-diagnostics/platform-package.log
-
-      - name: Verify packaged artifact layout
-        shell: bash
-        env:
-          LNWJUD_VERIFY_PLATFORM: ${{ matrix.platform }}
-          LNWJUD_VERIFY_ARCH: ${{ matrix.arch }}
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          if [[ "${{ matrix.platform }}" == "darwin" ]]; then
-            pnpm verify:macos-release "apps/desktop/dist/installers/lnwjud-${version}-${{ matrix.arch }}.dmg"
-            pnpm verify:macos-release "apps/desktop/dist/installers/lnwjud-${version}-${{ matrix.arch }}.zip"
-          else
-            pnpm verify:linux-release "apps/desktop/dist/installers/lnwjud-${version}-${{ matrix.arch }}.AppImage"
-            pnpm verify:linux-release "apps/desktop/dist/installers/lnwjud-${version}-${{ matrix.arch }}.deb"
-          fi
-
-      - name: Stage and launch the real macOS DMG package
-        if: matrix.platform == 'darwin'
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(node -p "require('./package.json').version")"
-          installed_app="$RUNNER_TEMP/lnwjud-installed-${{ matrix.arch }}/lnwjud.app"
-          bash scripts/stage-macos-smoke-app.sh \
-            "apps/desktop/dist/installers/lnwjud-${version}-${{ matrix.arch }}.dmg" \
-            "$installed_app"
-          echo "LNWJUD_STAGED_MACOS_EXECUTABLE=$installed_app/Contents/MacOS/lnwjud" >> "$GITHUB_ENV"
-
-      - name: Run native packaged Electron E2E smoke
-        shell: bash
-        timeout-minutes: 10
-        env:
-          TARGET_PLATFORM: ${{ matrix.platform }}
-          TARGET_ARCH: ${{ matrix.arch }}
-          DEBUG: pw:browser*
-          PLAYWRIGHT_HTML_OPEN: never
-        run: |
-          set -euo pipefail
-          if [[ "$TARGET_PLATFORM" == darwin ]]; then
-            test -n "${LNWJUD_STAGED_MACOS_EXECUTABLE:-}"
-            export LNWJUD_PACKAGED_EXECUTABLE="$LNWJUD_STAGED_MACOS_EXECUTABLE"
-          else
-            case "$TARGET_PLATFORM/$TARGET_ARCH" in
-              linux/x64) relative='linux-unpacked/lnwjud' ;;
-              linux/arm64) relative='linux-arm64-unpacked/lnwjud' ;;
-              *) echo 'Unsupported native smoke target' >&2; exit 1 ;;
-            esac
-            export LNWJUD_PACKAGED_EXECUTABLE="$GITHUB_WORKSPACE/apps/desktop/dist/installers/$relative"
-          fi
-          if [[ "$TARGET_PLATFORM" == linux ]]; then
-            # Install the real DEB on this disposable runner. Its post-install
-            # hook configures the supported AppArmor/userns or SUID sandbox.
-            # A generic unshare probe does not prove Electron can use userns.
-            version="$(node -p "require('./package.json').version")"
-            sudo apt-get install -y "$GITHUB_WORKSPACE/apps/desktop/dist/installers/lnwjud-${version}-${TARGET_ARCH}.deb"
-            export LNWJUD_PACKAGED_EXECUTABLE=/opt/lnwjud/lnwjud
-          fi
-          test -f "$LNWJUD_PACKAGED_EXECUTABLE" && test -x "$LNWJUD_PACKAGED_EXECUTABLE"
-          test "$(id -u)" -ne 0
-          cd "$GITHUB_WORKSPACE/apps/desktop"
-          mkdir -p packaged-e2e-diagnostics
-          printf '%s\n' "$LNWJUD_PACKAGED_EXECUTABLE" > packaged-e2e-diagnostics/executable.txt
-          # Execute the installed Linux package or sealed macOS app just built.
-          smoke=(node node_modules/@playwright/test/cli.js test --config playwright.config.ts
-            desktop-dashboard.e2e.ts desktop-mcp-client.e2e.ts tools-doctor.e2e.ts electron-security.e2e.ts
-            --trace=retain-on-failure --reporter=list,html)
-          if [[ "$TARGET_PLATFORM" == linux ]]; then
-            # Record installed sandbox state without altering the artifact or
-            # disabling sandboxing. The Electron security test asserts that
-            # the actual renderer remains sandboxed.
-            sandbox="$(dirname "$LNWJUD_PACKAGED_EXECUTABLE")/chrome-sandbox"
-            test -f "$sandbox" && test ! -L "$sandbox"
-            stat -c '%a %u:%g %n' "$sandbox" | tee packaged-e2e-diagnostics/sandbox.txt
-            dpkg-query -W lnwjud | tee -a packaged-e2e-diagnostics/sandbox.txt
-            if [[ -f /etc/apparmor.d/lnwjud ]]; then
-              cat /etc/apparmor.d/lnwjud >> packaged-e2e-diagnostics/sandbox.txt
-            fi
-            umask 077
-            session_root="$(mktemp -d "$RUNNER_TEMP/lnwjud-keyring.XXXXXXXX")"
-            trap 'case "$session_root" in "$RUNNER_TEMP"/lnwjud-keyring.?*) rm -rf -- "$session_root" ;; esac' EXIT
-            export XDG_DATA_HOME="$session_root/data" XDG_CONFIG_HOME="$session_root/config"
-            export XDG_CACHE_HOME="$session_root/cache" XDG_RUNTIME_DIR="$session_root/runtime"
-            export XDG_CURRENT_DESKTOP=GNOME
-            mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
-            dbus-run-session -- xvfb-run -a bash -euo pipefail -c '
-              password="$(node -e "process.stdout.write(require(\"node:crypto\").randomBytes(32).toString(\"hex\"))")"
-              printf "%s" "$password" | gnome-keyring-daemon --unlock --components=secrets
-              unset password
-              exec "$@"
-            ' bash "${smoke[@]}" 2>&1 | tee packaged-e2e-diagnostics/run.log
-          else
-            "${smoke[@]}" 2>&1 | tee packaged-e2e-diagnostics/run.log
-          fi
-
-      - name: Upload native package and E2E diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-e2e-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
-          path: |
-            apps/desktop/test-results/
-            apps/desktop/playwright-report/
-            apps/desktop/packaged-e2e-diagnostics/
-            apps/desktop/build/platform-verification-${{ matrix.platform }}-${{ matrix.arch }}.json
-            apps/desktop/build/packaged-runtime-evidence.json
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Upload verified native package evidence
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
-          path: |
-            apps/desktop/dist/installers/*
-            apps/desktop/build/platform-verification-${{ matrix.platform }}-${{ matrix.arch }}.json
-            apps/desktop/build/packaged-runtime-evidence.json
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
-
-
-  macos-26-package-compatibility:
-    name: macOS 26 Package Compatibility (${{ matrix.arch }})
-    # Retired with the legacy Electron package matrix; v6 macOS packaging is
-    # exercised by native-rust-candidate.yml.
-    if: false
-    needs: native-package-verification
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-26
-            arch: arm64
-          - os: macos-26-intel
-            arch: x64
-    runs-on: ${{ matrix.os }}
-
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-
-      - name: Setup .NET 8 containment compiler
-        if: runner.os == 'Windows'
-        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Setup pnpm 10.15.0
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 10.15.0
-          run_install: false
-
-      - name: Install dependencies
-        shell: bash
-        run: pnpm install --frozen-lockfile
-
-      - name: Prepare trusted containment runtime
-        run: pnpm prepare:containment
-
-      - name: Prepare trusted update worker
-        run: pnpm prepare:update-worker
-
-      - name: Download exact macOS 15 package artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: native-darwin-${{ matrix.arch }}-${{ github.sha }}
-          path: macos26-artifact
-
-      - name: Build packaged-smoke workspace dependencies
-        shell: bash
-        run: pnpm --filter @lnwjud/storage... --if-present build
-
-      - name: Record exact v4.62.1 macOS signing-policy regression
-        if: matrix.arch == 'arm64'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p macos26-diagnostics "$RUNNER_TEMP/lnwjud-v4.62.1-baseline"
-          sw_vers > macos26-diagnostics/os.txt
-          uname -a >> macos26-diagnostics/os.txt
-          baseline_directory="$RUNNER_TEMP/lnwjud-v4.62.1-baseline"
-          baseline_dmg="$baseline_directory/lnwjud-4.62.1-arm64.dmg"
-          baseline_zip="$baseline_directory/lnwjud-4.62.1-arm64.zip"
-          curl --fail --location --retry 3 \
-            --output "$baseline_dmg" \
-            https://github.com/engasnm111/lnwjud/releases/download/v4.62.1/lnwjud-4.62.1-arm64.dmg
-          curl --fail --location --retry 3 \
-            --output "$baseline_zip" \
-            https://github.com/engasnm111/lnwjud/releases/download/v4.62.1/lnwjud-4.62.1-arm64.zip
-          printf '%s  %s\n%s  %s\n' \
-            d9cf74be1711a123fde49fc070c6fe055bf2c65bf6345395d4c8fa3816bed12c "$baseline_dmg" \
-            cf982b59a42c0ee6f91186212a03a683634e6c14675a718ddbdbf6fe1ba00db8 "$baseline_zip" \
-            | shasum -a 256 -c -
-          for format in dmg zip; do
-            baseline_variable="baseline_${format}"
-            baseline="${!baseline_variable}"
-            baseline_app="$RUNNER_TEMP/lnwjud-v4.62.1-${format}-policy-app/lnwjud.app"
-            bash scripts/stage-macos-smoke-app.sh "$baseline" "$baseline_app" stage-only
-            set +e
-            node apps/desktop/scripts/inspect-macos-signing-policy.mjs \
-              --app "$baseline_app" --arch arm64 \
-              > "macos26-diagnostics/v4.62.1-${format}-signing-policy.log" 2>&1
-            policy_status="$?"
-            set -e
-            if [[ "$policy_status" -eq 0 ]]; then
-              echo "v4.62.1 unexpectedly satisfies the fixed macOS signing policy: $format" >&2
-              exit 1
-            fi
-            if ! grep -Fq 'lacks disable-library-validation' "macos26-diagnostics/v4.62.1-${format}-signing-policy.log"; then
-              cat "macos26-diagnostics/v4.62.1-${format}-signing-policy.log" >&2
-              echo "v4.62.1 $format failed policy inspection for an unexpected reason" >&2
-              exit 1
-            fi
-            echo "Confirmed v4.62.1 $format lacks disable-library-validation"
-
-            # Runtime enforcement differs between hosted runner builds and the
-            # reporter's macOS 26.6.2 (25G83). Record, but do not predicate the
-            # static signing-policy regression on, whether this runner launches it.
-            set +e
-            bash scripts/stage-macos-smoke-app.sh \
-              "$baseline" "$RUNNER_TEMP/lnwjud-v4.62.1-${format}-launch-app/lnwjud.app" \
-              2>&1 | tee "macos26-diagnostics/v4.62.1-${format}-launch-observation.log"
-            launch_status="${PIPESTATUS[0]}"
-            set -e
-            echo "v4.62.1 $format baseline launch observation: exit $launch_status" \
-              | tee -a "macos26-diagnostics/v4.62.1-${format}-launch-observation.log"
-          done
-
-      - name: Verify exact artifact provenance and macOS 26 signing policy
-        shell: bash
-        env:
-          LNWJUD_RELEASE_PLATFORM: darwin
-          LNWJUD_EXPECTED_COMMIT_SHA: ${{ github.sha }}
-          LNWJUD_REQUIRE_CLEAN_PROVENANCE: '1'
-          LNWJUD_RELEASE_ARTIFACT_ONLY: '1'
-        run: |
-          set -euo pipefail
-          provenance_list="$RUNNER_TEMP/lnwjud-macos26-provenance.txt"
-          find "$GITHUB_WORKSPACE/macos26-artifact" -type f -name PROVENANCE.json -print > "$provenance_list"
-          provenance_count="$(wc -l < "$provenance_list" | tr -d '[:space:]')"
-          if [[ "$provenance_count" -ne 1 ]]; then
-            echo "Expected one PROVENANCE.json, found $provenance_count" >&2
-            exit 1
-          fi
-          IFS= read -r provenance_path < "$provenance_list"
-          installer_directory="$(dirname "$provenance_path")"
-          export LNWJUD_RELEASE_INSTALLER_DIRECTORY="$installer_directory"
-          node apps/desktop/scripts/verify-release-evidence.mjs
-          version="$(node -p "require('./package.json').version")"
-          dmg="$installer_directory/lnwjud-${version}-${{ matrix.arch }}.dmg"
-          zip="$installer_directory/lnwjud-${version}-${{ matrix.arch }}.zip"
-          mkdir -p macos26-diagnostics
-          sw_vers > macos26-diagnostics/os.txt
-          uname -a >> macos26-diagnostics/os.txt
-          shasum -a 256 "$dmg" "$zip" > macos26-diagnostics/artifact-sha256.txt
-          bash scripts/verify-macos-release.sh "$dmg" 2>&1 | tee macos26-diagnostics/verify-dmg.log
-          bash scripts/verify-macos-release.sh "$zip" 2>&1 | tee macos26-diagnostics/verify-zip.log
-          echo "LNWJUD_MACOS26_DMG=$dmg" >> "$GITHUB_ENV"
-          echo "LNWJUD_MACOS26_ZIP=$zip" >> "$GITHUB_ENV"
-
-      # Keep the artifacts staged-only here so the UI smoke owns the only live
-      # package instance and its startup journal identifies any pre-window block.
-      # LaunchServices verification still runs independently after UI acceptance.
-      - name: Stage exact DMG and ZIP apps without launching
-        shell: bash
-        run: |
-          set -euo pipefail
-          dmg_app="$RUNNER_TEMP/lnwjud-macos26-dmg/lnwjud.app"
-          zip_app="$RUNNER_TEMP/lnwjud-macos26-zip/lnwjud.app"
-          bash scripts/stage-macos-smoke-app.sh "$LNWJUD_MACOS26_DMG" "$dmg_app" stage-only
-          bash scripts/stage-macos-smoke-app.sh "$LNWJUD_MACOS26_ZIP" "$zip_app" stage-only
-          echo "LNWJUD_PACKAGED_EXECUTABLE=$dmg_app/Contents/MacOS/lnwjud" >> "$GITHUB_ENV"
-
-      - name: Run packaged Electron smoke on macOS 26
-        shell: bash
-        timeout-minutes: 10
-        env:
-          DEBUG: pw:browser*
-          ELECTRON_ENABLE_LOGGING: '1'
-          # GitHub's macOS 26 arm64 runner has no usable login Keychain for a
-          # packaged smoke process. The app accepts this fixture-only switch
-          # only together with LNWJUD_E2E_FIXTURE and only on that host.
-          LNWJUD_E2E_EPHEMERAL_SECRETS: '1'
-        run: |
-          set -euo pipefail
-          mkdir -p macos26-diagnostics
-          ci_keychain="$RUNNER_TEMP/lnwjud-macos26-${{ matrix.arch }}.keychain-db"
-          ci_keychain_password="$(uuidgen)"
-          echo "::add-mask::$ci_keychain_password"
-          original_default_keychain="$(security default-keychain -d user | sed -e 's/^[[:space:]]*//' -e 's/^"//' -e 's/"$//')"
-          original_keychains=()
-          while IFS= read -r keychain_line; do
-            keychain_path="$(printf '%s' "$keychain_line" | sed -e 's/^[[:space:]]*//' -e 's/^"//' -e 's/"$//')"
-            if [[ -n "$keychain_path" ]]; then original_keychains+=("$keychain_path"); fi
-          done < <(security list-keychains -d user)
-          cleanup_ci_keychain() {
-            if [[ -n "$original_default_keychain" ]]; then
-              security default-keychain -d user -s "$original_default_keychain" || true
-            fi
-            if [[ "${#original_keychains[@]}" -gt 0 ]]; then
-              security list-keychains -d user -s "${original_keychains[@]}" || true
-            fi
-            security delete-keychain "$ci_keychain" || true
-          }
-          trap cleanup_ci_keychain EXIT
-          security create-keychain -p "$ci_keychain_password" "$ci_keychain"
-          security set-keychain-settings -lut 21600 "$ci_keychain"
-          security unlock-keychain -p "$ci_keychain_password" "$ci_keychain"
-          security list-keychains -d user -s "$ci_keychain" "${original_keychains[@]}"
-          security default-keychain -d user -s "$ci_keychain"
-          {
-            echo 'User keychains:'
-            security list-keychains -d user
-            echo 'Default keychain:'
-            security default-keychain -d user
-            default_keychain="$(security default-keychain -d user | tr -d ' \"')"
-            if [[ -n "$default_keychain" ]]; then security show-keychain-info "$default_keychain"; fi
-          } > macos26-diagnostics/keychain-context.log 2>&1 || true
-          cd apps/desktop
-          node node_modules/@playwright/test/cli.js test --config playwright.config.ts desktop-dashboard.e2e.ts electron-security.e2e.ts --trace=retain-on-failure --reporter=list,html
-
-      - name: Launch exact DMG and ZIP apps through LaunchServices
-        shell: bash
-        run: |
-          set -euo pipefail
-          dmg_app="$RUNNER_TEMP/lnwjud-macos26-dmg/lnwjud.app"
-          zip_app="$RUNNER_TEMP/lnwjud-macos26-zip/lnwjud.app"
-          bash scripts/stage-macos-smoke-app.sh "$LNWJUD_MACOS26_DMG" "$dmg_app" 2>&1 | tee macos26-diagnostics/launch-dmg.log
-          bash scripts/stage-macos-smoke-app.sh "$LNWJUD_MACOS26_ZIP" "$zip_app" 2>&1 | tee macos26-diagnostics/launch-zip.log
-
-      - name: Upload macOS 26 compatibility diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos26-compat-${{ matrix.arch }}-${{ github.sha }}
-          path: |
-            macos26-diagnostics/
-            apps/desktop/test-results/
-            apps/desktop/playwright-report/
-          if-no-files-found: warn
-          retention-days: 14
-
   native-production-release:
     name: Native Production Release (${{ matrix.platform }}-${{ matrix.arch }})
-    # Keep routine dev pushes fast. Full native preview/acceptance remains a PR gate;
-    # only a protected main push can produce publishable artifacts.
-    if: ${{ !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}
+    needs: plan
+    if: contains(fromJSON('["release", "recheck", "preview"]'), needs.plan.outputs.mode)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            os: windows-2025
-            platform: win32
-            arch: x64
-            rust_target: x86_64-pc-windows-msvc
-          - name: macOS arm64
-            os: macos-15
-            platform: darwin
-            arch: arm64
-            rust_target: aarch64-apple-darwin
-          - name: macOS x64
-            os: macos-15-intel
-            platform: darwin
-            arch: x64
-            rust_target: x86_64-apple-darwin
-          - name: Linux x64
-            os: ubuntu-24.04
-            platform: linux
-            arch: x64
-            rust_target: x86_64-unknown-linux-gnu
-          - name: Linux arm64
-            os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-            rust_target: aarch64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/.local-artifacts/native-prod-target
       CARGO_BUILD_JOBS: '2'
@@ -780,7 +332,7 @@ jobs:
           node-version: '24'
 
       - name: Setup pnpm 10.15.0
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: '10.15.0'
           run_install: false
@@ -813,6 +365,7 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel"
 
       - name: Restore native Rust dependency cache
+        id: rust-deps
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: native-prod-${{ matrix.rust_target }}-${{ matrix.os }}
@@ -868,10 +421,24 @@ jobs:
       - name: Build and test release-ready Rust binaries
         shell: bash
         run: |
+          started=$SECONDS
           cargo test --locked --release --manifest-path native/runtime/Cargo.toml
+          runtime_test=$SECONDS
           cargo test --locked --release --manifest-path native/desktop/Cargo.toml
+          desktop_test=$SECONDS
           cargo build --locked --release --manifest-path native/runtime/Cargo.toml --bin lnwjud-runtime
+          runtime_build=$SECONDS
           cargo build --locked --release --manifest-path native/desktop/Cargo.toml --bin lnwjud
+          {
+            echo "### Rust $LNWJUD_RUST_TARGET"
+            echo "Dependency cache hit: ${{ steps.rust-deps.outputs.cache-hit }}"
+            echo "| Stage | Seconds |"
+            echo "| --- | ---: |"
+            echo "| Test runtime | $((runtime_test-started)) |"
+            echo "| Test desktop | $((desktop_test-runtime_test)) |"
+            echo "| Build runtime | $((runtime_build-desktop_test)) |"
+            echo "| Build desktop | $((SECONDS-runtime_build)) |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify installed protected Windows containment service
         if: runner.os == 'Windows'
@@ -988,6 +555,9 @@ jobs:
           & scripts/build-native-windows-setup.ps1 -RuntimeExe $runtime -DesktopDirectory $payload -ParityEvidence $parity -OutputDirectory $packages
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          & scripts/verify-native-windows-setup-service.ps1 -SetupReceipt (Join-Path $packages 'native-windows-setup.json') -ReceiptFile (Join-Path $evidence 'setup-service-verified.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           node scripts/write-native-production-acceptance.mjs `
             --target win32-x64 `
             --source-commit $env:GITHUB_SHA `
@@ -1002,6 +572,7 @@ jobs:
             --clean-setup-verified (Join-Path $evidence 'clean-setup-verified.json') `
             --setup-verified (Join-Path $evidence 'setup-verified.json') `
             --portable-verified (Join-Path $evidence 'windows-portable.json') `
+            --setup-service-verified (Join-Path $evidence 'setup-service-verified.json') `
             --service-verified (Join-Path $evidence 'windows-service-acceptance.json') `
             --staged-profile-verified (Join-Path $evidence 'windows-staged-profile.json') `
             --standard-setup-verified (Join-Path $evidence 'standard-setup-verified.json') `
@@ -1013,14 +584,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          MACOS_CSC_LINK: ${{ secrets.MACOS_CSC_LINK }}
-          MACOS_CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          MACOS_CSC_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets.MACOS_CSC_LINK || '' }}
+          MACOS_CSC_KEY_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets.MACOS_CSC_KEY_PASSWORD || '' }}
+          APPLE_ID: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_API_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_ID: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
         run: |
           set -euo pipefail
           evidence="$LNWJUD_PROD_ROOT/evidence"
@@ -1099,6 +670,7 @@ jobs:
             --output "$bundle"
 
       - name: Upload native production bundle (main)
+        id: production
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v7
         with:
@@ -1108,8 +680,19 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+      - name: Make the accepted Setup available for testing
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'Windows'
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.production.outputs.artifact-url }}
+        run: |
+          echo "### [Windows Setup and Portable]($BUNDLE)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Windows acceptance passed. Check the other four targets before release." >> "$GITHUB_STEP_SUMMARY"
+          echo "Select Candidate · run $GITHUB_RUN_ID · attempt $GITHUB_RUN_ATTEMPT · retained for 14 days" >> "$GITHUB_STEP_SUMMARY"
+          (cd "$LNWJUD_PROD_ROOT/bundle" && sha256sum ./*.exe) >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload native production preview bundle
-        if: github.ref != 'refs/heads/main' || github.event_name != 'push'
+        if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.mode == 'preview'
         uses: actions/upload-artifact@v7
         with:
           name: native-production-preview-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
@@ -1120,7 +703,8 @@ jobs:
 
   windows-release-tests:
     name: Windows Workspace Release Tests
-    if: "!inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
+    needs: plan
+    if: needs.plan.outputs.checks == 'true'
     runs-on: windows-latest
 
     steps:
@@ -1139,7 +723,7 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Setup pnpm 10.15.0
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.15.0
           run_install: false
@@ -1169,9 +753,8 @@ jobs:
         run: pnpm test:release
 
   windows-release-build:
-    # Direct non-main pushes already run the native platform contract matrix;
-    # keep this portable gate for PRs, main, and explicit manual dispatches.
-    if: "!inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
+    needs: plan
+    if: needs.plan.outputs.checks == 'true'
     name: Windows Release Build and Checks
     runs-on: windows-latest
 
@@ -1266,7 +849,7 @@ jobs:
           Write-Host $versionText
 
       - name: Setup pnpm 10.15.0
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.15.0
           run_install: false
@@ -1285,9 +868,6 @@ jobs:
       - name: Run authoritative release verification gate
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         shell: powershell
-        # v6 packages are produced by the native Rust candidate workflow. This
-        # gate verifies the release contract without invoking the retired
-        # Electron packager, which rejects the Rust desktop host by design.
         run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -SkipWindowsPackaging -SkipWorkspaceTests
 
       - name: Upload Windows E2E diagnostics
@@ -1302,24 +882,39 @@ jobs:
           retention-days: 14
 
   verify:
-    # Preserve the branch-protection check name. The v6 Windows release tests
-    # and the release contract gate must both pass before this required status
-    # can succeed. Legacy Electron update-package attestation is retired: the
-    # v6 updater verifies NATIVE-PROVENANCE and asset digests at install time.
     name: Authoritative Release Verification (Windows)
-    if: always() && !inputs.release_candidate_version && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-    needs: [windows-release-tests, windows-release-build]
+    if: always() && !inputs.release_candidate_version
+    needs: [plan, native-platform-contract, desktop-test-shards, rust-regressions, windows-release-tests, windows-release-build, native-production-release]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '24.22.2'
-      - name: Require complete Windows release gates
+      - name: Check every required result for this event
         env:
-          WORKSPACE_TESTS_RESULT: ${{ needs.windows-release-tests.result }}
-          BUILD_RESULT: ${{ needs.windows-release-build.result }}
-        run: >-
-          node --input-type=module -e 'process.exitCode = process.env.WORKSPACE_TESTS_RESULT === "success" && process.env.BUILD_RESULT === "success" ? 0 : 1'
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node --input-type=module <<'NODE'
+          const results = JSON.parse(process.env.RESULTS);
+          const mode = results.plan.outputs.mode;
+          const modes = { pull_request:['pr'], push:['release','recheck','docs'], workflow_dispatch:['preview','validate'] };
+          if (!modes[process.env.GITHUB_EVENT_NAME]?.includes(mode)) throw Error('Invalid CI route');
+          const checking = ['pr','recheck','validate'].includes(mode);
+          const packing = ['preview','release','recheck'].includes(mode);
+          const expected = {
+            plan: 'success',
+            'native-production-release': packing ? 'success' : 'skipped'
+          };
+          for (const job of ['native-platform-contract','desktop-test-shards','rust-regressions','windows-release-tests','windows-release-build']) {
+            expected[job] = checking ? 'success' : 'skipped';
+          }
+          for (const [job, outcome] of Object.entries(expected)) {
+            if (results[job]?.result !== outcome) throw Error(job + ' must be ' + outcome);
+          }
+          NODE
+      - name: Verified PR ${{ github.event.pull_request.number }} tree ${{ needs.plan.outputs.tree }}
+        if: github.event_name == 'pull_request'
+        run: echo 'All platform checks passed for the merge tree.'
 
   windows-release-candidate:
     name: Windows Release Candidate Preflight

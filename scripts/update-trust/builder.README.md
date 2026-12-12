@@ -12,14 +12,14 @@ The attestation job starts on a fresh runner. It checks out the same immutable c
 
 Run isolated source tests with `node --test scripts/update-trust/builder-control.test.mjs`. They execute the actual inline resolver with bounded mock HTTPS data and exercise filesystem hashing/refusals and generated-source derivation. They do not run native preparation, packaging or a hosted workflow. A real allowed-run attestation/certificate inspection is still required before any production authority is configured.
 
-Official action refs and their `action.yml` were inspected on 2026-10-23:
+Official action refs and their `action.yml` were inspected on 2026-10-23. The pnpm setup pin was checked again on 2026-12-12.
 
 | Action | Immutable commit |
 | --- | --- |
 | [actions/checkout v7](https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/action.yml) | `3d3c42e5aac5ba805825da76410c181273ba90b1` |
 | [actions/setup-node v7](https://github.com/actions/setup-node/blob/949feb2413d6458794dcd2491c4babbbce0c15c1/action.yml) | `949feb2413d6458794dcd2491c4babbbce0c15c1` |
 | [actions/setup-dotnet](https://github.com/actions/setup-dotnet/blob/26b0ec14cb23fa6904739307f278c14f94c95bf1/action.yml) | `26b0ec14cb23fa6904739307f278c14f94c95bf1` |
-| [pnpm/action-setup](https://github.com/pnpm/action-setup/blob/b906affcce14559ad1aafd4ab0e942779e9f58b1/action.yml) | `b906affcce14559ad1aafd4ab0e942779e9f58b1` |
+| [pnpm/action-setup v6.1.1](https://github.com/pnpm/action-setup/blob/73e46992e05b19abd31f2f3c20e0e7370d762115/action.yml) | `73e46992e05b19abd31f2f3c20e0e7370d762115` |
 | [sigstore/cosign-installer](https://github.com/sigstore/cosign-installer/blob/6f9f17788090df1f26f669e9d70d6ae9567deba6/action.yml) | `6f9f17788090df1f26f669e9d70d6ae9567deba6` |
 | [actions/upload-artifact v7](https://github.com/actions/upload-artifact/blob/cf430e030ddbb5b0abf93d22962f4752f3646cd9/action.yml) | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` |
 | [actions/download-artifact v8](https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/action.yml) | `9000827ccba6bdab643e8b6fd33ac0654aef8333` |

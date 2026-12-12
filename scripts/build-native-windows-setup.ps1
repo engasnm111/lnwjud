@@ -181,7 +181,10 @@ if ($desktopPayload) {
     }
 }
 if ($containment) {
+    $serviceSlot = "native-containment-v6-$($containmentPin.sha256.Substring(0, 12))"
     $arguments += @(
+        "/DCONTAINMENT_SLOT=$serviceSlot",
+        "/DCONTAINMENT_REPAIR_SLOT=$serviceSlot-$($containmentPin.manifestSha256.Substring(0, 12))",
         "/DCONTAINMENT_EXE=$(Join-Path $containment 'lnwjud-containment.exe')",
         "/DCONTAINMENT_PIN=$(Join-Path $containment 'lnwjud-containment-pin.node')",
         "/DCONTAINMENT_MANIFEST=$(Join-Path $containment 'manifest.json')"

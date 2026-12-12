@@ -17,7 +17,7 @@ const contracts = {
 };
 const hash = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
 const targetChecks: Record<string, string[]> = {
-  win32: ['clean-install', 'legacy-upgrade', 'rollback', 'protected-service', 'stdio', 'renderer', 'portable', 'one-click-updater', 'portable-updater', 'legacy-setup-updater'],
+  win32: ['clean-install', 'legacy-upgrade', 'rollback', 'protected-service', 'shared-service', 'stdio', 'renderer', 'portable', 'one-click-updater', 'portable-updater', 'legacy-setup-updater'],
   darwin: ['dmg-install', 'legacy-upgrade', 'rollback', 'signature', 'stdio', 'renderer'],
   linux: ['deb-install', 'legacy-upgrade', 'rollback', 'appimage', 'stdio', 'renderer', 'appimage-updater', 'legacy-appimage-updater'],
 };
@@ -403,6 +403,7 @@ describe('native release asset collector contract', () => {
         packagesDir: winPkg, parityPath: winParity, build, publisherConfigured: false,
         setupReceipt: await writeWinJson('setup-receipt', {
           setupSha256: hash(setupBytes), authenticode: 'NotSigned', desktopManifestSha256: manifestSha,
+          protectedContainment: { sha256: 'c'.repeat(64) },
           desktopBuild: { desktopSha256: build.desktopSha256, runtimeSha256: build.runtimeSha256 },
         }),
         portableReceipt: await writeWinJson('portable-receipt', { portableSha256: hash(portableBytes), authenticode: 'NotSigned' }),
@@ -418,6 +419,10 @@ describe('native release asset collector contract', () => {
           artifactSha256: hash(portableBytes), releaseParityVerified: true, desktopLaunched: true,
           profilePreserved: true, stdioProfileIsolated: true, runningGuard: true,
           unrelatedFolderRejected: true, tamperedReleaseRejected: true,
+        }),
+        setupServiceVerified: await writeWinJson('setup-service', {
+          passed: true, serviceSha256: 'c'.repeat(64), setupSha256: hash(setupBytes),
+          verified: ['install', 'running', 'pinned', 'idempotent', 'retained-files', 'removed', 'no-desktop-registration'],
         }),
         serviceVerified: await writeWinJson('service', { passed: true }),
         stagedProfileVerified: await writeWinJson('staged', { passed: true }),

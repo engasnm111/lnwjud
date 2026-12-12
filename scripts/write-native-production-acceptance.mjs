@@ -133,6 +133,12 @@ export async function buildNativeProductionAcceptance(options) {
     assert.equal(portableVerified.unrelatedFolderRejected, true);
     assert.equal(portableVerified.tamperedReleaseRejected, true);
     assert.equal(serviceVerified.passed, true);
+    const shared = await readJson(options.setupServiceVerified);
+    assert.equal(shared.passed, true);
+    assert.equal(shared.setupSha256, setupStats.sha256);
+    assert.match(shared.serviceSha256, /^[a-f0-9]{64}$/);
+    assert.equal(shared.serviceSha256, setupReceipt.protectedContainment.sha256);
+    assert.deepEqual(shared.verified, ['install', 'running', 'pinned', 'idempotent', 'retained-files', 'removed', 'no-desktop-registration']);
     assert.equal(stagedProfile.passed, true);
 
     const publisherConfigured = Boolean(options.publisherConfigured);
@@ -146,6 +152,7 @@ export async function buildNativeProductionAcceptance(options) {
       'verified.json',
       'windows-portable.json',
       'windows-service-acceptance.json',
+      'setup-service-verified.json',
       'windows-staged-profile.json',
       'standard-setup-verified.json',
     ];
@@ -157,6 +164,7 @@ export async function buildNativeProductionAcceptance(options) {
         'legacy-upgrade',
         'rollback',
         'protected-service',
+        'shared-service',
         'stdio',
         'renderer',
         'portable',
@@ -329,6 +337,7 @@ async function main() {
       'clean-setup-verified': { type: 'string' },
       'setup-verified': { type: 'string' },
       'portable-verified': { type: 'string' },
+      'setup-service-verified': { type: 'string' },
       'service-verified': { type: 'string' },
       'staged-profile-verified': { type: 'string' },
       'standard-setup-verified': { type: 'string' },
@@ -363,6 +372,7 @@ async function main() {
     cleanSetupVerified: values['clean-setup-verified'],
     setupVerified: values['setup-verified'],
     portableVerified: values['portable-verified'],
+    setupServiceVerified: values['setup-service-verified'],
     serviceVerified: values['service-verified'],
     stagedProfileVerified: values['staged-profile-verified'],
     standardSetupVerified: values['standard-setup-verified'],

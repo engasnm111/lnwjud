@@ -68,8 +68,8 @@ ShowInstDetails show
 ShowUninstDetails show
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
-; Current-user installs keep the initiating Windows identity. Only a selected
-; machine installation is relaunched with runas, after its scope/path are fixed.
+; The Current User application keeps its initiating Windows identity. Its
+; optional machine service has a separate, fixed-purpose admin entry point.
 RequestExecutionLevel user
 
 Var Scope
@@ -95,6 +95,12 @@ Var CurrentUserRadio
 Var AllUsersRadio
 Var DesktopCheckbox
 Var StartMenuCheckbox
+!ifndef FIXTURE_INSTALL_DIR
+  Var ServiceCheckbox
+  Var RequestService
+  Var ServiceMode
+  Var ServiceResult
+!endif
 
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipElevatedPage
 !insertmacro MUI_PAGE_WELCOME
@@ -137,10 +143,20 @@ LangString AllUsersOption ${LANG_ENGLISH} "Install for all users (requires admin
 LangString AllUsersOption ${LANG_THAI} "ติดตั้งสำหรับผู้ใช้ทุกคน (ต้องใช้สิทธิ์ผู้ดูแลระบบ)"
 LangString ExistingScope ${LANG_ENGLISH} "This upgrade keeps the existing installation scope and folder. To change scope, uninstall first while keeping your application data."
 LangString ExistingScope ${LANG_THAI} "การอัปเกรดจะใช้ขอบเขตและโฟลเดอร์เดิม หากต้องการเปลี่ยนขอบเขต ให้ถอนการติดตั้งโดยเก็บข้อมูลแอปไว้ก่อน"
-LangString TasksTitle ${LANG_ENGLISH} "Choose shortcuts"
-LangString TasksTitle ${LANG_THAI} "เลือกทางลัด"
-LangString TasksDescription ${LANG_ENGLISH} "Setup saves these choices for future updates."
-LangString TasksDescription ${LANG_THAI} "โปรแกรมติดตั้งจะจดจำตัวเลือกเหล่านี้สำหรับการอัปเดตครั้งต่อไป"
+LangString TasksTitle ${LANG_ENGLISH} "Choose installation options"
+LangString TasksTitle ${LANG_THAI} "เลือกตัวเลือกการติดตั้ง"
+LangString TasksDescription ${LANG_ENGLISH} "Setup remembers your shortcut choices for future updates."
+LangString TasksDescription ${LANG_THAI} "โปรแกรมติดตั้งจะจำตัวเลือกทางลัดไว้สำหรับการอัปเดตครั้งต่อไป"
+!ifndef FIXTURE_INSTALL_DIR
+  LangString ServiceOption ${LANG_ENGLISH} "Install or repair LnwjudContainment for all users (requires administrator permission)"
+  LangString ServiceOption ${LANG_THAI} "ติดตั้งหรือซ่อมแซม LnwjudContainment สำหรับทั้งเครื่อง (ต้องใช้สิทธิ์ผู้ดูแลระบบ)"
+  LangString ServiceExplanation ${LANG_ENGLISH} "Only you can use this copy of lnwjud. Managed commands need this shared service in Program Files. You can decline the admin prompt and still install the app."
+  LangString ServiceExplanation ${LANG_THAI} "แอปนี้ยังติดตั้งสำหรับคุณเท่านั้น คำสั่งที่ต้องควบคุมโปรเซสใช้บริการส่วนกลางใน Program Files หากปฏิเสธสิทธิ์ผู้ดูแลระบบก็ยังติดตั้งแอปได้"
+  LangString MachineService ${LANG_ENGLISH} "Setup installs or repairs LnwjudContainment for managed commands when you install lnwjud under Program Files."
+  LangString MachineService ${LANG_THAI} "เมื่อติดตั้ง lnwjud ใน Program Files โปรแกรมติดตั้งจะติดตั้งหรือซ่อมแซมบริการ LnwjudContainment สำหรับคำสั่งที่ต้องควบคุมโปรเซส"
+  LangString ServiceNotConfirmed ${LANG_ENGLISH} "lnwjud is installed for you. Setup could not confirm administrator approval or complete service setup. Managed commands require LnwjudContainment. To retry, run Setup again and approve the service installation."
+  LangString ServiceNotConfirmed ${LANG_THAI} "ติดตั้ง lnwjud สำหรับคุณแล้ว แต่ไม่ได้รับการยืนยันสิทธิ์ผู้ดูแลระบบหรือติดตั้งบริการไม่สำเร็จ คำสั่งที่ต้องควบคุมโปรเซสต้องใช้ LnwjudContainment หากต้องการลองอีกครั้ง ให้เปิดตัวติดตั้งและอนุมัติการติดตั้งบริการ"
+!endif
 LangString DesktopOption ${LANG_ENGLISH} "Create a desktop shortcut"
 LangString DesktopOption ${LANG_THAI} "สร้างทางลัดบนเดสก์ท็อป"
 LangString StartMenuOption ${LANG_ENGLISH} "Create a Start Menu shortcut"
@@ -315,12 +331,30 @@ Function TasksPageCreate
   ${NSD_CreateCheckbox} 0 40u 100% 20u "$(StartMenuOption)"
   Pop $StartMenuCheckbox
   ${NSD_SetState} $StartMenuCheckbox $CreateStartMenu
+  !ifndef FIXTURE_INSTALL_DIR
+    ${If} $Scope == "user"
+      ${NSD_CreateCheckbox} 0 62u 100% 26u "$(ServiceOption)"
+      Pop $ServiceCheckbox
+      ${If} $RequestService != "0"
+        ${NSD_Check} $ServiceCheckbox
+      ${EndIf}
+      ${NSD_CreateLabel} 10u 91u 95% 46u "$(ServiceExplanation)"
+    ${Else}
+      ${NSD_CreateLabel} 0 67u 100% 52u "$(MachineService)"
+    ${EndIf}
+    Pop $0
+  !endif
   nsDialogs::Show
 FunctionEnd
 
 Function TasksPageLeave
   ${NSD_GetState} $DesktopCheckbox $CreateDesktop
   ${NSD_GetState} $StartMenuCheckbox $CreateStartMenu
+  !ifndef FIXTURE_INSTALL_DIR
+    ${If} $Scope == "user"
+      ${NSD_GetState} $ServiceCheckbox $RequestService
+    ${EndIf}
+  !endif
 FunctionEnd
 
 ; Query the effective process token, not Administrators group membership:
@@ -397,7 +431,14 @@ Function RequireSelectedScope
   !insertmacro ElevateSelectedScope "$EXEPATH"
 FunctionEnd
 
+!ifndef FIXTURE_INSTALL_DIR
+  !include "shared-containment.nsh"
+!endif
+
 Function .onInit
+  !ifndef FIXTURE_INSTALL_DIR
+    Call HandleSharedServiceCommand
+  !endif
   !insertmacro OwnSetup
   StrCpy $Scope "user"
   StrCpy $RegistryView "64"
@@ -977,32 +1018,44 @@ Section "Install lnwjud"
     IfErrors revert_activation
     !ifdef CONTAINMENT_EXE
       !ifndef FIXTURE_INSTALL_DIR
-        ${If} $Scope == "all"
-          ; The bundled service refuses any root outside a protected Program
-          ; Files directory, and the directory page still lets a per-machine
-          ; install pick one. Skipping enrollment keeps that install working
-          ; without the service - the same posture a per-user install has -
-          ; instead of failing after every other activation step succeeded.
-          StrLen $6 "$PROGRAMFILES64\"
-          StrCpy $7 $INSTDIR $6
-          ${If} $7 == "$PROGRAMFILES64\"
-            StrCpy $FailureStep "configure Windows containment service"
-            nsExec::ExecToStack '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --install-windows-containment "$INSTDIR" --containment-source "${CONTAINMENT_SOURCE}"'
-            Pop $0
-            Pop $1
-            StrCmp $0 "0" containment_installed
-            !insertmacro SetupTrace "install-windows-containment exit code $0: $1"
-            Goto revert_activation
-            containment_installed:
-            ClearErrors
-            WriteINIStr "$Receipt" "Install" "Containment" "yes"
-          ${Else}
-            !insertmacro SetupTrace "Windows containment service skipped: $INSTDIR is outside $PROGRAMFILES64"
-            ClearErrors
-            WriteINIStr "$Receipt" "Install" "Containment" "no"
-          ${EndIf}
+        Call SelectContainmentMode
+        ${If} $ServiceMode == "owned"
+          StrCpy $FailureStep "configure Windows containment service"
+          nsExec::ExecToStack '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --install-windows-containment "$INSTDIR" --containment-source "${CONTAINMENT_SOURCE}"'
+          Pop $0
+          Pop $1
+          StrCmp $0 "0" containment_installed
+          !insertmacro SetupTrace "install-windows-containment exit code $0: $1"
+          Goto revert_activation
+          containment_installed:
           ClearErrors
+          WriteINIStr "$Receipt" "Install" "Containment" "yes"
+        ${ElseIf} $ServiceMode == "shared"
+          StrCpy $FailureStep "update shared Windows containment service"
+          StrCpy $ServiceAction "install"
+          Call ConfigureSharedService
+          StrCmp $ServiceResult "0" 0 revert_activation
+          WriteINIStr "$Receipt" "Install" "Containment" "shared"
+        ${ElseIf} $ServiceMode == "request-shared"
+          Call RequestSharedService
+          ${If} $ServiceResult == "0"
+            WriteINIStr "$Receipt" "Install" "Containment" "shared"
+            !insertmacro SetupTrace "Shared Windows containment service installed or verified"
+          ${Else}
+            WriteINIStr "$Receipt" "Install" "Containment" "not-confirmed"
+            !insertmacro SetupTrace "Shared Windows containment service was not confirmed (result $ServiceResult)"
+            MessageBox MB_ICONEXCLAMATION|MB_OK "$(ServiceNotConfirmed)"
+          ${EndIf}
+        ${ElseIf} $Scope == "all"
+          !insertmacro SetupTrace "Windows containment service skipped: $INSTDIR is outside $PROGRAMFILES64"
+          WriteINIStr "$Receipt" "Install" "Containment" "no"
+        ${Else}
+          IfSilent service_skipped
+          WriteINIStr "$Receipt" "Install" "Containment" "not-requested"
+          service_skipped:
+          !insertmacro SetupTrace "No shared Windows containment service change requested"
         ${EndIf}
+        ClearErrors
       !endif
     !endif
     !ifdef FIXTURE_INSTALL_DIR
@@ -1220,12 +1273,14 @@ Section "Uninstall"
   !ifdef CONTAINMENT_EXE
     !ifndef FIXTURE_INSTALL_DIR
       ReadINIStr $0 "$Receipt" "Install" "Legacy"
-      ; A per-machine install outside Program Files never enrolled the service,
-      ; so `configure_service` would refuse this root and block the uninstall.
       ReadINIStr $3 "$Receipt" "Install" "Containment"
+      ${If} $3 == ""
+        ; Older machine receipts predate the Containment field.
+        StrCpy $3 "yes"
+      ${EndIf}
       ${If} $Scope == "all"
       ${AndIf} $0 == "no"
-      ${AndIf} $3 != "no"
+      ${AndIf} $3 == "yes"
         nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --uninstall-windows-containment "$INSTDIR"'
         Pop $0
         ${If} $0 != "0"

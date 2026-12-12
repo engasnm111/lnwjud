@@ -23,10 +23,12 @@ const temporaryRoots: string[] = [];
 
 it('wires Developer ID CI signing secrets as an all-or-nothing pair', async () => {
   const workflow = await fs.readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  expect(workflow).toContain('MACOS_CSC_LINK: ${{ secrets.MACOS_CSC_LINK }}');
-  expect(workflow).toContain('MACOS_CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}');
-  expect(workflow).toContain('if [[ -z "$MACOS_CSC_LINK" || -z "$MACOS_CSC_KEY_PASSWORD" ]]; then');
-  expect(workflow).toContain('export LNWJUD_REQUIRE_CODESIGN=1');
+  const packageScript = await fs.readFile(new URL('../../scripts/build-native-unix-package.sh', import.meta.url), 'utf8');
+  for (const secret of ['MACOS_CSC_LINK', 'MACOS_CSC_KEY_PASSWORD']) {
+    expect(workflow).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'macOS' && secrets." + secret);
+  }
+  expect(packageScript).toContain('if [ -z "${MACOS_CSC_LINK:-}" ] || [ -z "${MACOS_CSC_KEY_PASSWORD:-}" ]; then');
+  expect(packageScript).toContain('LNWJUD_REQUIRE_CODESIGN=1 requires MACOS_CSC_LINK and MACOS_CSC_KEY_PASSWORD');
 });
 
 afterEach(async () => {
