@@ -77,6 +77,18 @@ fn cancelled_requests_never_spawn_the_provider() {
     assert_eq!(error.code(), "PROCESS_TIMEOUT");
 }
 
+#[test]
+fn frame_boundary_stops_at_the_first_excess_byte_without_requiring_eof() {
+    let exact = [42; 1024];
+    assert_eq!(read_reply(&exact[..], exact.len()).unwrap(), exact);
+    let mut endless = std::io::repeat(42).take(100_000);
+    assert_eq!(
+        read_reply(&mut endless, 65_536).unwrap_err().code(),
+        "FILE_TOO_LARGE"
+    );
+    assert_eq!(endless.limit(), 100_000 - 65_537);
+}
+
 #[cfg(unix)]
 #[test]
 fn bounds_cover_blocked_writes_and_oversized_replies() {
@@ -98,6 +110,10 @@ fn bounds_cover_blocked_writes_and_oversized_replies() {
         Duration::from_secs(10),
     );
     assert_eq!(too_large.unwrap_err().code(), "FILE_TOO_LARGE");
+    // Also exercise the case where the writer is still alive at the limit.
+    let mut yes = Command::new("/usr/bin/yes");
+    let streaming = exchange(&mut yes, Vec::new(), &flag, Duration::from_secs(10));
+    assert_eq!(streaming.unwrap_err().code(), "FILE_TOO_LARGE");
 }
 
 #[cfg(windows)]

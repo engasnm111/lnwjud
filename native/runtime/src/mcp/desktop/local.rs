@@ -265,7 +265,32 @@ fn selection(files: &WorkspaceFiles, raw: &Value, save: bool) -> Result<PathBuf>
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(RuntimeError::Unavailable);
     }
-    let relative = files.read_input_path(path, false)?;
+    // A native picker can spell the registered root through an OS alias
+    // (e.g. /var vs /private/var or a Windows junction). Resolve only the
+    // existing parent, then check it against the registered root again.
+    // The leaf may be new and must still go through the guarded file handle.
+    let relative = match files.read_input_path(path, false) {
+        Err(error) if error.code() == "PATH_OUTSIDE_WORKSPACE" => {
+            if path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+                || secret_path(path)
+            {
+                return Err(error);
+            }
+            #[cfg(windows)]
+            if path.as_os_str().to_string_lossy().starts_with(r"\\") {
+                return Err(error);
+            }
+            let parent = path.parent().ok_or(RuntimeError::Unavailable)?;
+            let resolved = dunce::canonicalize(parent).map_err(|_| error)?;
+            files.read_input_path(
+                &resolved.join(path.file_name().ok_or(RuntimeError::Unavailable)?),
+                false,
+            )?
+        }
+        result => result?,
+    };
     if secret_path(&relative) {
         return Err(secret_access_denied());
     }
@@ -516,6 +541,36 @@ mod tests {
         )?;
         assert_eq!(decision["written"], false);
         assert!(!project.path().join("new.txt").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picker_alias_preserves_the_root_check_for_existing_and_new_files() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let store = Store::open(other.path())?;
+        let files = WorkspaceFiles::open(store.register_workspace(project.path())?)?;
+        let alias = other.path().join("picker-root");
+        std::os::unix::fs::symlink(project.path(), &alias)?;
+        std::fs::write(project.path().join("sample.txt"), "fixture")?;
+        std::fs::write(other.path().join("outside.txt"), "outside")?;
+        assert_eq!(
+            selection(&files, &json!(alias.join("sample.txt")), false)?,
+            Path::new("sample.txt")
+        );
+        assert_eq!(
+            selection(&files, &json!(alias.join("new.txt")), true)?
+                .file_name()
+                .unwrap(),
+            "new.txt"
+        );
+        assert!(selection(&files, &json!(alias.join("../outside.txt")), true).is_err());
+        assert!(selection(&files, &json!(alias.join(".env")), true).is_err());
+        std::os::unix::fs::symlink(other.path(), project.path().join("outside"))?;
+        for save in [false, true] {
+            assert!(selection(&files, &json!(alias.join("outside/outside.txt")), save).is_err());
+        }
         Ok(())
     }
 

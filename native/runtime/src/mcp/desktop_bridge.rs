@@ -168,6 +168,21 @@ fn normalize_active(value: &mut Value) {
     value["window_id"] = json!(id.filter(|id| *id != 0).map(|id| id.to_string()));
 }
 
+fn read_reply(mut stdout: impl Read, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let len = chunk.len().min(limit - bytes.len() + 1);
+        match stdout.read(&mut chunk[..len]) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) if bytes.len() + n > limit => return Err(provider_error("FILE_TOO_LARGE")),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 fn exchange(
     command: &mut Command,
     request: Vec<u8>,
@@ -194,14 +209,7 @@ fn exchange(
         let mut stdin = child.stdin.take().ok_or(RuntimeError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(RuntimeError::Unavailable)?;
         // Both pipes can block. Keep the deadline outside the reader and writer.
-        let reader = thread::Builder::new().spawn(move || -> Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            stdout.take(MAX_FRAME as u64 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > MAX_FRAME {
-                return Err(provider_error("FILE_TOO_LARGE"));
-            }
-            Ok(bytes)
-        })?;
+        let reader = thread::Builder::new().spawn(move || read_reply(stdout, MAX_FRAME))?;
         if expired() {
             return Err(provider_error("PROCESS_TIMEOUT"));
         }
@@ -244,9 +252,14 @@ fn exchange(
             let signalled = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
             if signalled < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
             {
-                let _ = child.kill();
-                child.wait()?;
-                return Err(RuntimeError::Unavailable);
+                // The last process may have exited after producing the final
+                // byte. A dead group can no longer receive a signal on Darwin.
+                // Do not replace the protocol error if exit is already proven.
+                if child.try_wait()?.is_none() {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(RuntimeError::Unavailable);
+                }
             }
         }
         child.wait()?;
