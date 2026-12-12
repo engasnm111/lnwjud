@@ -129,6 +129,9 @@ fn every_optional_family_maps_to_its_provider() {
         "office_calendar",
         "office_tasks",
         "office_project",
+        "office_access",
+        "office_outlook",
+        "office_publisher",
     ] {
         assert!(matches!(
             super::super::provider(name),

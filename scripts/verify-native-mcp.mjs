@@ -12,6 +12,7 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { beginEvidence, finishEvidence } from './verify-native-evidence.mjs';
 import { verifyHub } from './verify-native-hub.mjs';
+import { verifyRepositories } from './verify-native-repositories.mjs';
 
 const { fetch } = globalThis;
 const binary = resolve(process.argv[2] ?? `native/runtime/target/debug/lnwjud-runtime${process.platform === 'win32' ? '.exe' : ''}`);
@@ -181,6 +182,12 @@ try {
           assert.ok(snapshotAfterRegistration.workspaces.some((row) => row.id === child.id));
           observeTools('workspace_register');
           await verifyHub({ call, desktopRequest, project, folder, observeTools });
+          await verifyRepositories({ call, desktopRequest, project, workspace, observeTools });
+          const schedules = await call('scheduler', { workspaceId: project.id, action: 'list', dryRun: true });
+          assert.equal(schedules.readOnly, true);
+          assert.equal(schedules.enumerated, false);
+          assert.equal((await call('scheduler', { workspaceId: project.id, action: 'run', dryRun: true })).error.code, 'INVALID_INPUT');
+          observeTools('scheduler');
           const fetchText = (url) => call('web_fetch', { workspaceId: project.id, url });
           for (const url of ['file:///outside','https://127.0.0.1/','https://username:password@example.org/']) {
             assert.equal((await fetchText(url)).error.code,'INVALID_INPUT');
@@ -812,6 +819,7 @@ async function verifyTools(request) {
     vision_annotated_capture: { max_marks: 0 },
     ui_target_action: { action: 'read_value' },
     capture_screenshot: { window_id: '0' },
+    screen_record: { window_id: '0', frames: 2, interval_ms: 500, output_path: 'rejected.png' },
     capture_ui_state: { window_id: '0' },
     visual_context: { window_id: '0' },
     layout_metadata: { window_id: '0' },

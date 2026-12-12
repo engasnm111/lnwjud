@@ -146,6 +146,32 @@ fn run_windows(
     })
 }
 
+#[cfg(windows)]
+pub(crate) fn scheduled_task_listing() -> Result<Vec<u8>> {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or(RuntimeError::Unavailable)?)
+        .join("System32");
+    if !system.is_absolute() {
+        return Err(RuntimeError::Unavailable);
+    }
+    let mut command = Command::new(system.join("schtasks.exe"));
+    command
+        .current_dir(system)
+        .args(["/Query", "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = run_windows(
+        &mut command,
+        Instant::now(),
+        Duration::from_secs(8),
+        MAX_OUTPUT_BYTES,
+    )?;
+    if out.timed_out || out.stdout.truncated || !out.status.is_some_and(|s| s.success()) {
+        return Err(RuntimeError::Unavailable);
+    }
+    Ok(out.stdout.bytes)
+}
+
 fn resolve_cwd(root: &Path, value: &str) -> Result<PathBuf> {
     let candidate = Path::new(value);
     if candidate.is_absolute()

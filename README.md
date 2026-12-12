@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Cross-platform local AI-agent runtime and MCP gateway</strong><br />
-  <em>Rust runtime, Tauri desktop and 207 core MCP tools. Community builds for Windows, macOS and Linux, with target-specific release evidence published alongside the downloads.</em>
+  <em>Rust runtime, Tauri desktop and 213 core MCP tools. Community builds for Windows, macOS and Linux, with target-specific release evidence published alongside the downloads.</em>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4" />
   <img alt="Node.js for source development" src="https://img.shields.io/badge/Node.js-24.x-339933" />
-  <img alt="Native MCP development catalog" src="https://img.shields.io/badge/MCP-207%20core%20tools-6f42c1" />
+  <img alt="Native MCP development catalog" src="https://img.shields.io/badge/MCP-213%20core%20tools-6f42c1" />
 </p>
 
 <h2 align="center">Download lnwjud</h2>
@@ -55,7 +55,7 @@
 
 ## Current source version: v6.0.7
 
-The source includes a Rust runtime and a Tauri desktop that embeds the original React Agent Control Center. The native runtime advertises **207 core MCP tools**; the separate TypeScript compatibility inventory reflects the current source after removing ECC/Ponytail and Workspace Writer Lease: 285 total tool definitions, of which 273 are advertised by default, with all 285 when Codex delegation plus Agent Swarm is enabled. These compatibility counts do not describe the native v6 runtime. The published v5.9.7 Electron build advertised 299 definitions. Isolated Windows fixtures launched the desktop after clean installation and upgrades using the flat and slotted 5.x layouts. Migration keeps the original profile and stages a separate working profile with a verified backup. The Windows installer restores the previous registration, shortcuts, and MCP launcher on rollback. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
+The source includes a Rust runtime and a Tauri desktop that embeds the original React Agent Control Center. The native runtime advertises **213 core MCP tools**; the separate TypeScript compatibility inventory reflects the current source after removing ECC/Ponytail and Workspace Writer Lease: 285 total tool definitions, of which 273 are advertised by default, with all 285 when Codex delegation plus Agent Swarm is enabled. These compatibility counts do not describe the native v6 runtime. The published v5.9.7 Electron build advertised 299 definitions. Isolated Windows fixtures launched the desktop after clean installation and upgrades using the flat and slotted 5.x layouts. Migration keeps the original profile and stages a separate working profile with a verified backup. The Windows installer restores the previous registration, shortcuts, and MCP launcher on rollback. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 
 The Rust runtime provisions verified OpenAI and Cloudflare tunnel dependencies in **Auto** mode. **Manual** mode keeps the selected path. A staged dependency update waits for confirmation before restarting an active, owned tunnel. [Local tunnel continuity](docs/development/OPENAI_TUNNEL_LOCAL_CONTINUITY.md)
 

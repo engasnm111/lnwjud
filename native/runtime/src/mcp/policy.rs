@@ -204,6 +204,7 @@ impl Policy {
                     | "docx_merge"
                     | "self_heal_apply"
             ) || super::hub::starts_server(name)
+                || super::repositories::approved_action(name)
                 || crate::optional_tools::browser_inspect::handles(name)
                 || crate::file_edit::operations::modifies(name)
                 || super::desktop::requires_approval(name, arguments)
@@ -231,6 +232,7 @@ impl Policy {
 pub(super) fn starts_workspace_mutation(name: &str, arguments: &Map<String, Value>) -> bool {
     super::hub::starts_server(name)
         || (name == "docx_merge" && arguments.get("dryRun") == Some(&Value::Bool(false)))
+        || name == "screen_record"
         || crate::file_edit::operations::modifies(name)
         || matches!(
             name,
@@ -257,6 +259,7 @@ pub(super) fn starts_workspace_mutation(name: &str, arguments: &Map<String, Valu
 
 fn has_native_approval(name: &str) -> bool {
     super::desktop::handles(name)
+        || super::repositories::approved_action(name)
         || crate::optional_tools::browser_inspect::handles(name)
         || super::hub::starts_server(name)
         || crate::file_edit::operations::modifies(name)

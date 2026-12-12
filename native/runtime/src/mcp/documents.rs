@@ -36,6 +36,9 @@ const OFFICE_LEAVES: &[&str] = &[
     "office_calendar",
     "office_tasks",
     "office_project",
+    "office_outlook",
+    "office_access",
+    "office_publisher",
 ];
 
 fn invalid(message: &str) -> RuntimeError {
@@ -263,7 +266,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Args) -> Result<Valu
                 .filter(|key| visible.iter().any(|t| t.name == *key))
                 .collect();
             json!({"provider":"native_ooxml","readOnly":true,"readers":readers,
-                "formats":["docx","xlsx","pptx","vsdx","vcf","ics","xml"],"macrosExecuted":false,"formulaEvaluation":false,
+                "formats":["docx","xlsx","pptx","vsdx","vcf","ics","xml","msg","pub"],"macrosExecuted":false,"formulaEvaluation":false,
                 "maxFileBytes":openxml::MAX_FILE,"maxBatchOperations":8})
         }
         "office_batch" => {

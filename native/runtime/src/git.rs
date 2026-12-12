@@ -92,7 +92,7 @@ pub(crate) struct Overview {
     pub changed_files: usize,
 }
 
-fn repository(files: &WorkspaceFiles) -> Result<Repository> {
+pub(crate) fn repository(files: &WorkspaceFiles) -> Result<Repository> {
     let workspace = &files.workspace().real_root_path;
     let repo = Repository::open_ext(
         workspace,

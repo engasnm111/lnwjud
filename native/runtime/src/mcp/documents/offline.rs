@@ -5,6 +5,7 @@ use std::io::Read as IoRead;
 
 mod cards;
 mod convert;
+mod exports;
 mod visio;
 
 actions!(VisioAction, ListPages, ReadPage);
@@ -12,6 +13,11 @@ actions!(ContactAction, ListContacts);
 actions!(EventAction, ListEvents);
 actions!(TaskAction, ListTasks);
 actions!(Format, Text, Markdown, Csv);
+actions!(DatabaseAction, ListObjects, ReadRows);
+actions!(MessageAction, ReadMessage);
+document!(Database,action:DatabaseAction,table:Option<String>,start:Option<usize>,limit:Option<usize>);
+document!(Message,action:MessageAction);
+document!(Publication,action:PackageAction);
 document!(VisioRequest,action:VisioAction,page:Option<usize>,start:Option<usize>,limit:Option<usize>);
 document!(ContactRequest,action:ContactAction,start:Option<usize>,limit:Option<usize>);
 document!(EventRequest,action:EventAction,start:Option<usize>,limit:Option<usize>);
@@ -29,8 +35,20 @@ struct ConvertRequest {
     range: Option<String>,
 }
 
-pub(super) fn tools() -> [ToolContract; 6] {
+pub(super) fn tools() -> [ToolContract; 9] {
     [
+        read_tool::<Database>(
+            "office_access",
+            "List tables and row counts in a local Microsoft Access XML data export or read a page of rows by table. Values are text. No database connection, SQL or macros.",
+        ),
+        read_tool::<Message>(
+            "office_outlook",
+            "Read sender, subject, plain text and attachment count in a saved Unicode Outlook .msg file. No account access, HTML, attachment reads or mail delivery.",
+        ),
+        read_tool::<Publication>(
+            "office_publisher",
+            "Inspect a local Publisher .pub compound file. Report content size, SHA-256 and top-level storage manifest. Does not render or launch embedded objects.",
+        ),
         read_tool::<ConvertRequest>(
             "office_convert",
             "Return DOCX paragraphs or PPTX slides as text/markdown, or a cached XLSX range as CSV. Data stays in memory. No file is written.",
@@ -170,6 +188,10 @@ pub(super) fn invoke(read: &Read<'_>, name: &str, args: Args, preflight: bool) -
         }};
     }
     let (source, select) = match name {
+        "office_access" => return exports::database(read, decode_tool(name, args)?, preflight),
+        "office_outlook" | "office_publisher" => {
+            return exports::compound(read, name, args, preflight);
+        }
         "office_convert" => return convert::run(read, decode_tool(name, args)?, preflight),
         "office_visio" => return visio::run(read, decode_tool(name, args)?, preflight),
         "office_contacts" => source!(ContactRequest, ContactAction::ListContacts, "vcf"),

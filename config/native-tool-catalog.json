@@ -379,6 +379,21 @@
       "scope": "default"
     },
     {
+      "name": "git_clone_cancel",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "git_clone_safe",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "git_clone_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "git_context",
       "permission": "READ",
       "scope": "default"
@@ -401,6 +416,16 @@
     {
       "name": "git_status",
       "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "git_worktree_remove",
+      "permission": "DANGEROUS",
+      "scope": "default"
+    },
+    {
+      "name": "git_worktree_spawn",
+      "permission": "WRITE",
       "scope": "default"
     },
     {
@@ -812,6 +837,16 @@
       "name": "run_goal",
       "permission": "WRITE",
       "scope": "default"
+    },
+    {
+      "name": "scheduler",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "screen_record",
+      "permission": "EXECUTE",
+      "scope": "desktop"
     },
     {
       "name": "search_all",

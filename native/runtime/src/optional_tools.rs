@@ -172,6 +172,9 @@ pub(crate) fn provider(name: &str) -> Option<Provider> {
         | "office_calendar"
         | "office_tasks"
         | "office_project"
+        | "office_access"
+        | "office_outlook"
+        | "office_publisher"
         | "inspect_workbook"
         | "render_excel_preview"
         | "compare_workbook_layout" => Some(Provider::Office),

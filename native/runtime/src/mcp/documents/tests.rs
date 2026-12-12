@@ -187,6 +187,90 @@ fn vcard_and_icalendar_read_local_unfolded_properties_only() -> Result<()> {
 }
 
 #[test]
+fn office_exports_are_scoped_optional_and_never_open_embedded_content() -> Result<()> {
+    let f = Fixture::new()?;
+    let dir = f.project.path();
+    fs::write(
+        dir.join("stock.xml"),
+        r#"<dataroot><Stock><Name>ชา</Name><Qty>20</Qty></Stock><Stock><Name>กาแฟ</Name><Qty>22</Qty></Stock><Stock><Qty>0</Qty></Stock></dataroot>"#,
+    )?;
+    let request =
+        json!({"action":"read_rows","path":"stock.xml","table":"Stock","start":2,"limit":1});
+    assert!(f.call("office_access", request.clone()).is_err());
+    optional_tools::set_enabled(&f.host.store, Provider::Office, true)?;
+    let rows = f.call("office_access", request)?;
+    assert_eq!(rows["rows"][0], json!({"Name":"กาแฟ","Qty":"22"}));
+    assert_eq!(rows["total"], 3);
+    assert_eq!(rows["next"], 3);
+    assert_eq!(
+        f.call(
+            "office_access",
+            json!({"action":"list_objects","file":"stock.xml"})
+        )?["tables"][0]["rows"],
+        3
+    );
+    for file in ["../stock.xml", "stock.pub"] {
+        assert!(
+            f.call(
+                "office_access",
+                json!({"action":"list_objects","path":file})
+            )
+            .is_err()
+        );
+    }
+    {
+        let mut msg = cfb::create(dir.join("local.msg"))?;
+        msg.create_stream("__properties_version1.0")?
+            .write_all(&[0; 32])?;
+        msg.create_stream("__substg1.0_0037001F")?.write_all(
+            &"ทดสอบ 42"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        msg.create_storage("__attach_version1.0_#00000000")?;
+        msg.create_stream("__attach_version1.0_#00000000/hidden")?
+            .write_all(b"never return this")?;
+    }
+    let mail = f.call(
+        "office_outlook",
+        json!({"action":"read_message","path":"local.msg"}),
+    )?;
+    assert_eq!(mail["subject"], "ทดสอบ 42");
+    assert_eq!(mail["attachmentCount"], 1);
+    assert!(!mail.to_string().contains("never return this"));
+    fs::copy(dir.join("local.msg"), dir.join("wrong.pub"))?;
+    assert!(
+        f.call(
+            "office_publisher",
+            json!({"action":"inspect","file":"wrong.pub"})
+        )
+        .is_err()
+    );
+    {
+        let mut publication = cfb::create(dir.join("book.pub"))?;
+        publication
+            .create_stream("Contents")?
+            .write_all(&[0; 128])?;
+        publication.create_storage("Quill")?;
+    }
+    let book = f.call(
+        "office_publisher",
+        json!({"action":"inspect","file":"book.pub"}),
+    )?;
+    assert_eq!(book["contentsBytes"], 128);
+    assert_eq!(book["hasQuill"], true);
+    assert!(
+        f.call(
+            "office_outlook",
+            json!({"action":"send_message","path":"local.msg"})
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn project_tasks_and_visio_diagrams_follow_structured_file_references() -> Result<()> {
     let f = Fixture::new()?;
     optional_tools::set_enabled(&f.host.store, Provider::Office, true)?;

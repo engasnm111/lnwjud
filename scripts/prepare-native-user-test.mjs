@@ -42,6 +42,7 @@ wave.writeUInt16LE(1,32);wave.writeUInt16LE(8,34);wave.write('data',36);wave.wri
 await file('silence.wav',wave);
 await file('documents-baseline.pdf', samplePdf(1));
 await file('documents-actual.pdf', samplePdf(2));
+await file('stock.xml', '<dataroot><Stock><Name>ชา</Name><Qty>20</Qty></Stock><Stock><Name>กาแฟ</Name><Qty>22</Qty></Stock></dataroot>\n');
 const db=new DatabaseSync(join(destination,'fixture.sqlite'));
 try{
   db.exec("CREATE TABLE inventory (id INTEGER PRIMARY KEY, name TEXT, quantity INTEGER); INSERT INTO inventory VALUES(1,'ชา',20),(2,'กาแฟ',22)");

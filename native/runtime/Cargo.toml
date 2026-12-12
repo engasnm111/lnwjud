@@ -11,6 +11,7 @@ aws-lc-rs = "1.19"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 base64 = "0.23"
 cap-std = "4.0.3"
+cfb = "0.17.0"
 clap = { version = "4.6", features = ["derive", "env"] }
 directories = "6.0"
 dunce = "1.0"

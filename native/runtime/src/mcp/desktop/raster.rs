@@ -104,6 +104,104 @@ impl Raster {
     }
 }
 
+fn animation(frames: &[(Raster, u16)]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let first = &frames.first().ok_or(RuntimeError::Unavailable)?.0;
+    let mut encoder = png::Encoder::new(&mut bytes, first.width as u32, first.height as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .set_animated(frames.len() as u32, 1)
+        .map_err(|_| RuntimeError::Unavailable)?;
+    let mut writer = encoder
+        .write_header()
+        .map_err(|_| RuntimeError::Unavailable)?;
+    for (frame, delay) in frames {
+        if frame.width != first.width || frame.height != first.height {
+            return Err(RuntimeError::Conflict(
+                "The recorded window changed size".into(),
+            ));
+        }
+        writer
+            .set_frame_delay(*delay, 1000)
+            .map_err(|_| RuntimeError::Unavailable)?;
+        let pixels: Vec<_> = frame.pixels().flatten().collect();
+        writer
+            .write_image_data(&pixels)
+            .map_err(|_| RuntimeError::Unavailable)?;
+    }
+    writer.finish().map_err(|_| RuntimeError::Unavailable)?;
+    Ok(bytes)
+}
+
+pub(super) fn record(ctx: &super::Interaction<'_>, req: &Value) -> Result<Value> {
+    use crate::file_edit::{self, operations};
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+    let files = &ctx.host.files;
+    let output = req["output_path"]
+        .as_str()
+        .ok_or(RuntimeError::Unavailable)?;
+    if file_edit::protected_path(output) {
+        return Err(invalid("Choose a new project PNG"));
+    }
+    let path = operations::path_in_project(files, Path::new(output))?;
+    operations::destination_free(files, &path)?;
+    let count = req["frames"].as_u64().ok_or(RuntimeError::Unavailable)?;
+    let interval = req["interval_ms"]
+        .as_u64()
+        .ok_or(RuntimeError::Unavailable)?;
+    let target = json!({"window_id":req["window_id"]});
+    let mut frames: Vec<(Raster, u16)> = Vec::new();
+    let mut last = None::<Instant>;
+    let mut bounds = None;
+    for _ in 0..count {
+        ctx.ensure_live()?;
+        ctx.check("capture_screenshot", &target)?;
+        if let Some(prev) = last {
+            std::thread::sleep(Duration::from_millis(interval).saturating_sub(prev.elapsed()));
+        }
+        let image = super::insights::run(ctx, "capture_screenshot", &target)?;
+        let now = Instant::now();
+        if let Some(prev) = last
+            && let Some(frame) = frames.last_mut()
+        {
+            frame.1 = now.duration_since(prev).as_millis().clamp(1, 65535) as u16;
+        }
+        last = Some(now);
+        if bounds.as_ref().is_some_and(|b| b != &image["windowBounds"]) {
+            return Err(RuntimeError::Conflict("The recorded window moved".into()));
+        }
+        bounds = Some(image["windowBounds"].clone());
+        let frame = Raster::read(
+            image["data_base64"]
+                .as_str()
+                .ok_or(RuntimeError::Unavailable)?,
+        )?;
+        if frame.width * frame.height * 4 * count as usize > 64 * 1024 * 1024 {
+            return Err(RuntimeError::Limit(
+                "Reduce the frame count or window size".into(),
+            ));
+        }
+        frames.push((frame, interval as u16));
+    }
+    let bytes = animation(&frames)?;
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err(RuntimeError::Limit("Recording exceeds 32 MiB".into()));
+    }
+    ctx.ensure_live()?;
+    ctx.host.admit(
+        "write_file",
+        &serde_json::Map::from_iter([("path".into(), json!(output))]),
+    )?;
+    operations::publish_document(files, &path, &bytes)?;
+    Ok(
+        json!({"path":path,"frames":count,"format":"apng","bytes":bytes.len(),"sha256":hex::encode(Sha256::digest(&bytes))}),
+    )
+}
+
 pub(super) fn compare(req: &Value, ensure_live: impl Fn() -> Result<()>) -> Result<Value> {
     validate(req)?;
     let (left, right) = pair(req)?;
@@ -165,6 +263,28 @@ pub(super) fn compare(req: &Value, ensure_live: impl Fn() -> Result<()>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_writes_decodable_frames_and_rejects_resize() {
+        let sample = |luma| Raster {
+            metadata: Value::Null,
+            width: 1,
+            height: 1,
+            channels: 1,
+            data: vec![luma],
+        };
+        let mut frames = [(sample(12), 250), (sample(42), 500)];
+        let bytes = animation(&frames).unwrap();
+        let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
+        assert_eq!(reader.info().animation_control.unwrap().num_frames, 2);
+        let mut pixel = [0; 4];
+        for value in [12, 42] {
+            reader.next_frame(&mut pixel).unwrap();
+            assert_eq!(pixel, [value, value, value, 255]);
+        }
+        frames[1].0.width = 2;
+        assert!(animation(&frames).is_err());
+    }
 
     fn screenshot(color: png::ColorType, width: u32, height: u32, pixels: &[u8]) -> String {
         let mut bytes = Vec::new();

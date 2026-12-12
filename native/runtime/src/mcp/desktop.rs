@@ -157,6 +157,7 @@ request!(ComputerRequest, action: Computer, app: Option<Object>, window_index: O
     max_marks: Option<usize>, ttl_seconds: Option<u64>, expected_window_id: Option<String>);
 
 request!(ScreenshotRequest, window_id: String, previousHash: Option<String>);
+request!(RecordingRequest, window_id: String, output_path: String, frames: u8, interval_ms: u16);
 request!(UiRequest, window_id: String, previousHash: Option<String>,
     max_depth: Option<u8>, max_items: Option<u16>);
 request!(CompareRequest, baseline_base64: Option<String>, actual_base64: Option<String>,
@@ -167,7 +168,7 @@ request!(DialogRequest, action: Dialog, initial_directory: Option<String>, file_
     multi_select: Option<bool>, dry_run: Option<bool>);
 request!(AudioRequest, action: Audio, file_path: String, dry_run: Option<bool>);
 
-pub(super) fn tools() -> [ToolContract; 18] {
+pub(super) fn tools() -> [ToolContract; 19] {
     [
         schema_tool::<AccessibilityRequest>(
             "accessibility",
@@ -200,6 +201,10 @@ pub(super) fn tools() -> [ToolContract; 18] {
         schema_tool::<ScreenshotRequest>(
             "capture_screenshot",
             "Capture one visible desktop window by decimal window_id from window.get_active. Requires screenshot approval. Pass previousHash to suppress an unchanged PNG.",
+        ),
+        schema_tool::<RecordingRequest>(
+            "screen_record",
+            "Record a short, silent animated PNG of one approved window. Requires a decimal window_id, a new project-relative .png output_path, frames (2–8) and interval_ms (250–2000). Stops on window changes.",
         ),
         schema_tool::<CompareRequest>(
             "compare_screenshot",
@@ -254,6 +259,7 @@ pub(super) fn handles(name: &str) -> bool {
             | "computer_use"
             | "vision_annotated_capture"
             | "ui_target_action"
+            | "screen_record"
     ) || insights::children(name).is_some()
         || local::handles(name)
 }
@@ -411,6 +417,19 @@ pub(super) fn validate(name: &str, req: &Value) -> Result<()> {
     match name {
         _ if local::handles(name) => local::validate(name, req)?,
         "compare_screenshot" => raster::validate(req)?,
+        "screen_record" => {
+            insights::validate(req)?;
+            if !matches!(req["frames"].as_u64(), Some(2..=8))
+                || !matches!(req["interval_ms"].as_u64(), Some(250..=2000))
+                || !req["output_path"]
+                    .as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().ends_with(".png"))
+            {
+                return Err(invalid(
+                    "Use 2–8 frames, 250–2000 ms and a new .png output_path",
+                ));
+            }
+        }
         _ if insights::children(name).is_some() => insights::validate(req)?,
         "window" => {
             if !matches!(op, "list" | "get_active") && !window_selector(p) {
@@ -690,6 +709,9 @@ pub(super) fn check_dependencies(host: &McpHost, name: &str, request: &Value) ->
     }
     match (name, action(request)) {
         ("audio", _) => children.push("read_file"),
+        ("screen_record", _) => {
+            children.extend(["window", "vision", "capture_screenshot", "write_file"])
+        }
         ("computer_use", "snapshot") => children.extend([
             "vision_annotated_capture",
             "window",
@@ -743,6 +765,7 @@ fn decode(name: &str, args: Object) -> Result<Value> {
         "file_dialog" => check!(DialogRequest),
         "audio" => check!(AudioRequest),
         "capture_screenshot" => check!(ScreenshotRequest),
+        "screen_record" => check!(RecordingRequest),
         "compare_screenshot" => check!(CompareRequest),
         _ if insights::children(name).is_some() => check!(UiRequest),
         _ => return Err(invalid("Unknown desktop tool")),
@@ -805,6 +828,14 @@ pub(super) fn invoke(host: &McpHost, name: &str, args: Object, policy: &Policy) 
                 .map(|id| format!(" / window {id}"))
                 .unwrap_or_default()
         );
+        let target = if name == "screen_record" {
+            format!(
+                "{target} / {} frames at {} ms / {}",
+                request["frames"], request["interval_ms"], request["output_path"]
+            )
+        } else {
+            target
+        };
         let binding = if let Some(wave) = &wave {
             digest(&(host.session_id(), name, &request, &wave.sha256))?
         } else {
@@ -822,6 +853,9 @@ pub(super) fn invoke(host: &McpHost, name: &str, args: Object, policy: &Policy) 
     }
     if local::handles(name) {
         return local::run(&interaction, name, &request, wave);
+    }
+    if name == "screen_record" {
+        return raster::record(&interaction, &request);
     }
     let (primitive, step) = match (name, operation) {
         ("compare_screenshot", _) => {

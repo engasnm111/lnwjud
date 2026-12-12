@@ -80,6 +80,8 @@ native_families!(
     hub,
     web,
     wsl,
+    repositories,
+    scheduler,
     index_watch
 );
 
