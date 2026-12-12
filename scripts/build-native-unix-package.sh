@@ -99,6 +99,7 @@ if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$("${version_command[@]}" 
     exit 1
 fi
 build_info=$(node "$project/scripts/verify-native-desktop-package.mjs" "${build_info_args[@]}")
+provider=$(bash "$project/scripts/build-native-desktop-helper.sh" "$target_arch")
 mkdir -p "$4"
 output=$(cd "$4" && pwd -P)
 if "$candidate" && [ -n "$(ls -A "$output")" ]; then
@@ -163,7 +164,8 @@ create_macos_dmg() {
 
 case "$platform" in
     Linux)
-        glibc_version=$(LC_ALL=C readelf --version-info -- "$runtime" "$desktop" | \
+        test "$(architecture_of_elf "$provider")" = "$target_arch"
+        glibc_version=$(LC_ALL=C readelf --version-info -- "$runtime" "$desktop" "$provider" | \
             sed -n 's/.*Name: GLIBC_\([0-9][0-9.]*\) .*/\1/p' | sort -V | tail -n 1)
         libc_dependency=libc6
         if [ -n "$glibc_version" ]; then libc_dependency="libc6 (>= $glibc_version)"; fi
@@ -172,6 +174,10 @@ case "$platform" in
             "$package/usr/share/applications" "$package/usr/share/icons/hicolor/256x256/apps"
         install -m 0755 "$runtime" "$package/opt/lnwjud/lnwjud-runtime"
         install -m 0755 "$desktop" "$package/opt/lnwjud/lnwjud"
+        install -m 0755 "$provider" "$package/opt/lnwjud/lnwjud-linux-host"
+        sha256sum "$package/opt/lnwjud/lnwjud-linux-host" | awk '{print $1}' > "$package/opt/lnwjud/lnwjud-linux-host.sha256"
+        chmod 0755 "$package/opt/lnwjud"
+        chmod 0644 "$package/opt/lnwjud/lnwjud-linux-host.sha256"
         printf '%s\n' "$build_info" > "$package/opt/lnwjud/lnwjud-build.json"
         install -m 0644 "$project/apps/desktop/build/icons/256x256.png" "$package/usr/share/icons/hicolor/256x256/apps/lnwjud.png"
         ln -s /opt/lnwjud/lnwjud "$package/usr/bin/lnwjud"
@@ -211,8 +217,11 @@ EOF
             fi
             appdir="$work/lnwjud.AppDir"
             mkdir -p "$appdir/usr/bin" "$appdir/usr/share/licenses/lnwjud"
+            chmod 0755 "$appdir/usr/bin"
             install -m 0755 "$runtime" "$appdir/usr/bin/lnwjud-runtime"
             install -m 0755 "$desktop" "$appdir/usr/bin/lnwjud"
+            install -m 0755 "$package/opt/lnwjud/lnwjud-linux-host" "$appdir/usr/bin/lnwjud-linux-host"
+            install -m 0644 "$package/opt/lnwjud/lnwjud-linux-host.sha256" "$appdir/usr/bin/lnwjud-linux-host.sha256"
             printf '%s\n' "$build_info" > "$appdir/usr/bin/lnwjud-build.json"
             install_licenses "$appdir/usr/share/licenses/lnwjud"
             install -m 0644 "$package/usr/share/applications/lnwjud.desktop" "$appdir/lnwjud.desktop"
@@ -238,8 +247,11 @@ EOF
         app="$work/dmg-root/lnwjud.app"
         bundle="$app/Contents"
         mkdir -p "$bundle/MacOS" "$bundle/Resources"
+        chmod 0755 "$bundle" "$bundle/MacOS" "$bundle/Resources"
         install -m 0755 "$runtime" "$bundle/MacOS/lnwjud-runtime"
         install -m 0755 "$desktop" "$bundle/MacOS/lnwjud"
+        test "$(lipo -archs "$provider")" = "$(lipo -archs "$runtime")"
+        install -m 0755 "$provider" "$bundle/MacOS/lnwjud-macos-host"
         printf '%s\n' "$build_info" > "$bundle/Resources/lnwjud-build.json"
         install_stdio_launcher "$bundle/Resources/lnwjud-mcp-stdio" ../MacOS/lnwjud-runtime
         install_licenses "$bundle/Resources"
@@ -304,6 +316,9 @@ EOF
                 printf '%s\n' 'MACOS_CSC_LINK does not contain a Developer ID Application certificate.' >&2
                 exit 1
             fi
+            codesign --force --options runtime --timestamp --keychain "$macos_keychain" --sign "$signing_identity" "$bundle/MacOS/lnwjud-macos-host"
+            shasum -a 256 "$bundle/MacOS/lnwjud-macos-host" | awk '{print $1}' > "$bundle/Resources/lnwjud-macos-host.sha256"
+            chmod 0644 "$bundle/Resources/lnwjud-macos-host.sha256"
             codesign --force --options runtime --timestamp --keychain "$macos_keychain" --sign "$signing_identity" "$bundle/MacOS/lnwjud-runtime"
             codesign --force --options runtime --timestamp --keychain "$macos_keychain" --sign "$signing_identity" "$app"
             signing_mode=developer-id
@@ -312,6 +327,9 @@ EOF
                 printf '%s\n' 'LNWJUD_REQUIRE_CODESIGN=1 requires MACOS_CSC_LINK and MACOS_CSC_KEY_PASSWORD.' >&2
                 exit 1
             fi
+            codesign --force --options runtime --timestamp=none --sign - "$bundle/MacOS/lnwjud-macos-host"
+            shasum -a 256 "$bundle/MacOS/lnwjud-macos-host" | awk '{print $1}' > "$bundle/Resources/lnwjud-macos-host.sha256"
+            chmod 0644 "$bundle/Resources/lnwjud-macos-host.sha256"
             codesign --force --options runtime --timestamp=none --sign - "$bundle/MacOS/lnwjud-runtime"
             codesign --force --options runtime --timestamp=none --sign - "$app"
         fi

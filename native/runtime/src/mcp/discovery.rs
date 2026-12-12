@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    Empty, decode, output,
+    Empty, ToolContract, decode_tool, output,
     policy::{Permission, classification},
     schema_tool,
 };
@@ -37,6 +37,17 @@ struct Describe {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct SchemaPage {
+    #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    offset: usize,
+    #[schemars(range(min = 1, max = 500))]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Prompt {
     #[schemars(length(max = 32768))]
     prompt: Option<String>,
@@ -57,8 +68,20 @@ struct Entry<'a> {
     delivery_state: &'static str,
 }
 
-pub(super) fn tools() -> [Tool; 9] {
+pub(super) fn tools() -> [ToolContract; 12] {
     [
+        schema_tool::<Empty>(
+            "health",
+            "Check the native runtime and visible tool registry for missing permission mappings or duplicate names.",
+        ),
+        schema_tool::<Empty>(
+            "system_info",
+            "Read the runtime platform, architecture and available CPU parallelism without machine or account identifiers.",
+        ),
+        schema_tool::<Prompt>(
+            "execution_plan",
+            "Propose an ordered sequence of available tools for a task without executing it.",
+        ),
         schema_tool::<Search>(
             "tool_search",
             "Search available tools by name, description and tags.",
@@ -81,9 +104,9 @@ pub(super) fn tools() -> [Tool; 9] {
             "List shorthand names and their available tools.",
         ),
         schema_tool::<Empty>("capabilities", "Summarize available tool categories."),
-        schema_tool::<Empty>(
+        schema_tool::<SchemaPage>(
             "tool_schema_list",
-            "List the input schemas of available tools.",
+            "List available schemas in name order. Use compact=true for IDs and permissions, with optional offset and limit.",
         ),
         schema_tool::<Prompt>(
             "route_intent",
@@ -96,6 +119,9 @@ pub(super) fn handles(name: &str) -> bool {
     matches!(
         name,
         "tool_search"
+            | "health"
+            | "system_info"
+            | "execution_plan"
             | "tool_dynamic_filter"
             | "tool_function_find"
             | "tool_describe"
@@ -110,14 +136,40 @@ pub(super) fn handles(name: &str) -> bool {
 pub(super) fn invoke(name: &str, arguments: Map<String, Value>, tools: &[Tool]) -> Result<Value> {
     match name {
         "tool_search" | "tool_dynamic_filter" | "tool_function_find" => {
-            search(decode(arguments)?, tools)
+            search(decode_tool(name, arguments)?, tools)
         }
-        "tool_describe" => describe(decode(arguments)?, tools),
-        "route_intent" => {
-            let args: Prompt = decode(arguments)?;
+        "tool_describe" => describe(decode_tool(name, arguments)?, tools),
+        "tool_schema_list" => list_schemas(tools, decode_tool(name, arguments)?),
+        "route_intent" | "execution_plan" => {
+            let args: Prompt = decode_tool(name, arguments)?;
             let intent = route(&normalize(
                 args.prompt.or(args.query).as_deref().unwrap_or_default(),
             ));
+            if name == "execution_plan" {
+                let proposed: &[&str] = match intent.name {
+                    "test" => &["workspace_context", "discover_tests", "test_context"],
+                    "debug" => &["live_logs_status", "live_logs_query", "workspace_context"],
+                    "review" => &["git_status", "git_diff", "affected_modules", "test_context"],
+                    "frontend" => &["workspace_context", "window", "computer_use"],
+                    "release" => &[
+                        "git_status",
+                        "git_log",
+                        "project_typecheck",
+                        "project_test",
+                        "project_build",
+                    ],
+                    _ => &["workspace_info", "workspace_context", "symbol_search"],
+                };
+                let operations: Vec<_> = proposed
+                    .iter()
+                    .copied()
+                    .filter(|&n| tools.iter().any(|t| t.name == n))
+                    .collect();
+                return Ok(
+                    json!({"route":intent.name,"reasonCodes":intent.reasons,"operations":operations,
+                    "omitted":proposed.len()-operations.len(),"sideEffectsStarted":false,"advisory":true,"authorizationUnchanged":true}),
+                );
+            }
             Ok(json!({
                 "route": intent.name, "domain": intent.domain, "confidence": intent.confidence,
                 "selectedModel": "deterministic", "reasonCodes": intent.reasons,
@@ -125,8 +177,27 @@ pub(super) fn invoke(name: &str, arguments: Map<String, Value>, tools: &[Tool]) 
             }))
         }
         _ => {
-            let _: Empty = decode(arguments)?;
+            let _: Empty = decode_tool(name, arguments)?;
             match name {
+                "system_info" => Ok(json!({
+                    "platform":match std::env::consts::OS {"windows"=>"win32","macos"=>"darwin",other=>other},
+                    "architecture":match std::env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",other=>other},
+                    "logicalProcessors":std::thread::available_parallelism().map_or(1,usize::from),
+                    "pointerWidth":usize::BITS,"version":env!("CARGO_PKG_VERSION")
+                })),
+                "health" => {
+                    let names = tools
+                        .iter()
+                        .map(|t| t.name.as_ref())
+                        .collect::<BTreeSet<_>>();
+                    let unclassified = tools.iter().filter(|t| entry(t).is_none()).count();
+                    Ok(
+                        json!({"status":if !tools.is_empty() && names.len()==tools.len() && unclassified==0 {"ok"}else{"degraded"},
+                        "version":env!("CARGO_PKG_VERSION"), "visibleTools":tools.len(), "unclassified":unclassified,
+                        "duplicateNames":tools.len()-names.len(),"catalogInputSchemaSha256":catalog_digest(tools)?,
+                        "scope":"native_runtime_and_visible_registry"}),
+                    )
+                }
                 "tool_categories" => Ok(json!({ "categories": categories(tools) })),
                 "capabilities" => Ok(json!({
                     "categories": categories(tools),
@@ -149,7 +220,6 @@ pub(super) fn invoke(name: &str, arguments: Map<String, Value>, tools: &[Tool]) 
                     .collect::<BTreeMap<_, _>>();
                     Ok(json!({ "aliases": aliases, "primitiveToolsRemainAvailable": true }))
                 }
-                "tool_schema_list" => list_schemas(tools),
                 _ => Err(crate::RuntimeError::NotFound(
                     "Tool is not available".to_owned(),
                 )),
@@ -162,7 +232,31 @@ fn entry(tool: &Tool) -> Option<Entry<'_>> {
     let name = tool.name.as_ref();
     let permission = classification(name, &Map::new())?;
     let (phase, tags): (u8, &[&str]) = match name {
-        "route_intent" => (8, &["router", "intent"]),
+        "route_intent" | "execution_plan" => (8, &["router", "intent", "plan"]),
+        "health" | "system_info" => (0, &["runtime", "diagnostic", "system"]),
+        "window" => (0, &["desktop", "window", "หน้าต่าง"]),
+        "input_event" => (0, &["desktop", "input", "keyboard", "mouse", "พิมพ์", "เมาส์"]),
+        "accessibility" => (0, &["desktop", "ui", "accessibility", "element"]),
+        "vision" | "vision_annotated_capture" => {
+            (0, &["desktop", "image", "ocr", "capture", "หน้าจอ"])
+        }
+        "computer_use" | "ui_target_action" => (19, &["desktop", "ui", "click", "computer", "คลิก"]),
+        "dry_run" => (10, &["permission", "preview", "plan"]),
+        "import_graph" | "dependency_graph" | "module_graph" | "dependency_context" => {
+            (0, &["workspace", "code", "graph", "imports", "dependency"])
+        }
+        "discover_tests" | "test_context" => (0, &["workspace", "test", "tests", "ทดสอบ"]),
+        "symbol_search"
+        | "symbol_context"
+        | "trace_symbol"
+        | "find_definition"
+        | "find_references"
+        | "call_hierarchy"
+        | "find_implementations"
+        | "type_search"
+        | "context_ranking"
+        | "context_expand"
+        | "repo_map" => (0, &["workspace", "code", "symbol", "index"]),
         "permission_check" | "permission_profile" => (25, &["permission", "policy"]),
         "tool_schema_list" | "tool_schema_register" => (32, &["schema", "registry"]),
         "capabilities" => (33, &["capability", "discovery"]),
@@ -196,7 +290,9 @@ fn entry(tool: &Tool) -> Option<Entry<'_>> {
         phase,
         primitive: phase == 0,
         parallel_safe: permission == Permission::Read,
-        delivery_state: if crate::optional_tools::provider(name).is_some() {
+        delivery_state: if crate::optional_tools::provider(name).is_some()
+            || super::desktop::handles(name)
+        {
             "dependency_gated"
         } else {
             "operational"
@@ -217,15 +313,29 @@ fn categories(tools: &[Tool]) -> Vec<Value> {
         .collect()
 }
 
+// Canonical digest of exactly the visible input schemas, ordered by tool name.
+// No client cache observation is claimed. Each transport uses the same registry.
+fn catalog_digest(tools: &[Tool]) -> Result<String> {
+    let mut schemas = Value::Object(
+        tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool.name.to_string(),
+                    Value::Object(tool.input_schema.as_ref().clone()),
+                )
+            })
+            .collect(),
+    );
+    schemas.sort_all_objects();
+    Ok(hex::encode(Sha256::digest(
+        serde_json::to_vec(&schemas).map_err(|_| crate::RuntimeError::Unavailable)?,
+    )))
+}
+
 fn describe(args: Describe, tools: &[Tool]) -> Result<Value> {
     let name = args.name.or(args.tool);
-    let resolved = name.as_deref().map(|name| {
-        if name == "read_many_files" {
-            "read_files"
-        } else {
-            name
-        }
-    });
+    let resolved = name.as_deref();
     let Some(tool) = tools
         .iter()
         .find(|tool| Some(tool.name.as_ref()) == resolved)
@@ -259,6 +369,8 @@ fn describe(args: Describe, tools: &[Tool]) -> Result<Value> {
         "transport": null,
         "protocolVersion": null,
         "inputSchemaSha256": digest,
+        "catalogInputSchemaSha256": catalog_digest(tools)?,
+        "runtimeContract": "native-v6",
         "observedAt": observed,
         "fieldPresence": {
             "engineeringGateUpdates": description["inputSchema"]["properties"].get("engineeringGateUpdates").is_some(),
@@ -275,10 +387,22 @@ fn describe(args: Describe, tools: &[Tool]) -> Result<Value> {
     Ok(description)
 }
 
-fn list_schemas(tools: &[Tool]) -> Result<Value> {
+fn list_schemas(tools: &[Tool], page: SchemaPage) -> Result<Value> {
+    if page.limit.is_some_and(|n| !(1..=500).contains(&n)) {
+        return Err(crate::RuntimeError::Input(
+            "Choose a schema page limit from 1 through 500".into(),
+        ));
+    }
     let mut schemas = Vec::with_capacity(tools.len());
     for tool in tools {
         let Some(entry) = entry(tool) else { continue };
+        if page.compact {
+            schemas.push((
+                entry.name,
+                json!({"id":entry.name,"permissions":[entry.permission]}),
+            ));
+            continue;
+        }
         let contract = output(tool)?;
         let mut schema = json!({
             "id": entry.name, "version": "1.0.0", "permissions": [entry.permission],
@@ -293,9 +417,18 @@ fn list_schemas(tools: &[Tool]) -> Result<Value> {
         schemas.push((entry.name, schema));
     }
     schemas.sort_unstable_by_key(|(name, _)| *name);
+    let total = schemas.len();
+    let limit = page.limit.unwrap_or(total);
+    let end = page.offset.saturating_add(limit);
     Ok(json!({
-        "schemas": schemas.into_iter().map(|(_, schema)| schema).collect::<Vec<_>>(),
+        "schemas": schemas.into_iter().skip(page.offset).take(limit).map(|(_, schema)| schema).collect::<Vec<_>>(),
+        "compact":page.compact,"total":total,"offset":page.offset,"nextOffset":(end<total).then_some(end),
         "persistence": "memory_only",
+        "appVersion": env!("CARGO_PKG_VERSION"),
+        "runtimeContract": "native-v6",
+        "digestAlgorithm": "SHA-256",
+        "digestFormatVersion": 1,
+        "catalogInputSchemaSha256": catalog_digest(tools)?,
     }))
 }
 

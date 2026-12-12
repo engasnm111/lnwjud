@@ -1075,7 +1075,7 @@ impl Store {
         Ok((request, staged))
     }
 
-    fn checkpoint_in_transaction(
+    pub(crate) fn checkpoint_in_transaction(
         transaction: &Connection,
         workspace: &str,
         actor: &str,

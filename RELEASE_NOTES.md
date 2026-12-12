@@ -2,6 +2,20 @@
 
 Release history is maintained here for release authoring; the [README](README.md) contains installation and product documentation, while each [GitHub Release](https://github.com/engasnm111/lnwjud/releases) provides the public Highlights, Features, Fixes and downloads.
 
+### What's new in v6.0.8
+
+- On supported desktops, inspect controls with `accessibility`, manage windows with `window`, send input with `input_event`, capture images with `vision` and coordinate those actions with `computer_use`. Recheck numbered controls from `vision_annotated_capture` with `ui_target_action`. Windows OCR supports installed language packs.
+
+- Preview a tool request with `dry_run` to check its input format and permission requirements without executing it. On macOS and Linux shell deadlines now apply while draining output from child processes.
+
+- Explore indexed relative imports and reverse dependencies with `import_graph`, `dependency_graph` and `module_graph`. Follow a declaration through candidate importers with `trace_symbol`, rank files with `context_ranking` and inspect declarations with `symbol_context`. Use `discover_tests` and `test_context` to identify tests before running them.
+
+- Inspect the visible registry with `health`, check the runtime platform with `system_info` and get an ordered list of available tools with `execution_plan`.
+
+- **Native dependency security update:** Upgrade `serde_json` to 1.0.157 across the native runtime, desktop, desktop preview and Linux host to address RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. Existing permission and package-integrity checks remain in place.
+
+- **Native MCP contract drift protection:** Bind every published native tool input schema to its typed runtime decoder, reject mismatched registrations before handler execution, and expose the current catalog fingerprint and version to help diagnose stale ChatGPT action schemas. Refresh or reconnect clients retaining pre-v6 schemas; no legacy shell argument translation or permission changes.
+
 ### What's new in v6.0.7
 
 - **Native continuation and Engineering Harness.** Embed current continuation guidance in native MCP initialization, preserve exact task identity and require cleanup on opt-out. Start scheduled Engineering Goals and refresh changed native policy without replacing the Goal or discarding required checks. Preserve implementation validation in mixed documentation/release work; reject completed Goals with pending steps or blockers. Update current native guides and identify historical compatibility evidence.

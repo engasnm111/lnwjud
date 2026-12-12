@@ -3,13 +3,101 @@
   "version": "6.0.0",
   "tools": [
     {
+      "name": "accessibility",
+      "permission": "EXECUTE",
+      "scope": "desktop"
+    },
+    {
+      "name": "advance_goal_iteration",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
       "name": "affected_modules",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "apply_patch",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "audio",
+      "permission": "EXECUTE",
+      "scope": "desktop",
+      "platforms": [
+        "win32"
+      ]
+    },
+    {
+      "name": "automation_control",
+      "permission": "DANGEROUS",
+      "scope": "default"
+    },
+    {
+      "name": "automation_create",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "automation_events",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "automation_finalize",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "automation_run",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "automation_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "backend_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "benchmark_run",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "cache_clear",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "cache_invalidate",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "cache_stats",
       "permission": "READ",
       "scope": "default"
     },
     {
       "name": "call_hierarchy",
       "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "call_history",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "cancel_goal",
+      "permission": "WRITE",
       "scope": "default"
     },
     {
@@ -23,7 +111,36 @@
       "scope": "default"
     },
     {
+      "name": "capture_screenshot",
+      "permission": "READ",
+      "scope": "desktop"
+    },
+    {
+      "name": "capture_ui_state",
+      "permission": "READ",
+      "scope": "desktop",
+      "platforms": [
+        "win32",
+        "darwin"
+      ]
+    },
+    {
+      "name": "change_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "changed_symbols",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "checkpoint_goal",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "checkpoint_goal_engineering",
       "permission": "WRITE",
       "scope": "default"
     },
@@ -33,12 +150,119 @@
       "scope": "default"
     },
     {
+      "name": "clipboard",
+      "permission": "EXECUTE",
+      "scope": "desktop",
+      "platforms": [
+        "win32"
+      ]
+    },
+    {
+      "name": "compare_pdf_pages",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "compare_screenshot",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "computer_use",
+      "permission": "EXECUTE",
+      "scope": "desktop"
+    },
+    {
+      "name": "context_economy_stats",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "context_expand",
       "permission": "READ",
       "scope": "default"
     },
     {
+      "name": "context_pressure",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "context_ranking",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "copy_file",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "coverage_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "crash_trace",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "create_context_capsule",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "db_inspect",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "db_query",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "debug_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "debug_ui",
+      "permission": "READ",
+      "scope": "desktop",
+      "platforms": [
+        "win32",
+        "darwin"
+      ]
+    },
+    {
+      "name": "delete_file",
+      "permission": "DANGEROUS",
+      "scope": "default"
+    },
+    {
       "name": "dependency_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "dependency_graph",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "dev_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "discover_tests",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "dry_run",
       "permission": "READ",
       "scope": "default"
     },
@@ -68,6 +292,29 @@
       "scope": "default"
     },
     {
+      "name": "event_log_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "event_watch",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "execution_plan",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "file_dialog",
+      "permission": "EXECUTE",
+      "scope": "desktop",
+      "platforms": [
+        "win32"
+      ]
+    },
+    {
       "name": "find_definition",
       "permission": "READ",
       "scope": "default"
@@ -88,7 +335,31 @@
       "scope": "default"
     },
     {
+      "name": "form_context",
+      "permission": "READ",
+      "scope": "desktop",
+      "platforms": [
+        "win32",
+        "darwin"
+      ]
+    },
+    {
+      "name": "frontend_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "get_context_capsule",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "get_goal",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "get_goal_plan",
       "permission": "READ",
       "scope": "default"
     },
@@ -104,6 +375,11 @@
     },
     {
       "name": "git_blame_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "git_context",
       "permission": "READ",
       "scope": "default"
     },
@@ -128,12 +404,86 @@
       "scope": "default"
     },
     {
+      "name": "goal_result",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "handoff_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "health",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "hook_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "hook_register",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "hook_remove",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "import_graph",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "input_event",
+      "permission": "EXECUTE",
+      "scope": "desktop"
+    },
+    {
+      "name": "inspect_pdf",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "installed_runtime_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "layout_metadata",
+      "permission": "READ",
+      "scope": "desktop",
+      "platforms": [
+        "win32",
+        "darwin"
+      ]
+    },
+    {
       "name": "list_checkpoints",
       "permission": "READ",
       "scope": "default"
     },
     {
+      "name": "list_context_capsules",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "list_delivery_receipts",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "list_goals",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "list_recovery_items",
       "permission": "READ",
       "scope": "default"
     },
@@ -148,6 +498,34 @@
       "scope": "default"
     },
     {
+      "name": "module_graph",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "move_file",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "notification",
+      "permission": "EXECUTE",
+      "scope": "desktop",
+      "platforms": [
+        "win32"
+      ]
+    },
+    {
+      "name": "path_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "pdf_extract_tables",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "permission_check",
       "permission": "READ",
       "scope": "default"
@@ -158,8 +536,43 @@
       "scope": "default"
     },
     {
+      "name": "plugin_disable",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "plugin_enable",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "plugin_install",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "plugin_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "plugin_remove",
+      "permission": "DANGEROUS",
+      "scope": "default"
+    },
+    {
+      "name": "port_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "prepare_scheduled_continuation",
       "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "process_context",
+      "permission": "READ",
       "scope": "default"
     },
     {
@@ -193,8 +606,28 @@
       "scope": "default"
     },
     {
+      "name": "project_dev",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
       "name": "project_lint",
       "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "project_profile_get",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "project_profile_set",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "project_snapshot",
+      "permission": "READ",
       "scope": "default"
     },
     {
@@ -228,8 +661,66 @@
       "scope": "default"
     },
     {
+      "name": "read_many_files",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "recipe_catalog",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "recipe_describe",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "recipe_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "recipe_run",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "reconcile_goals",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "record_delivery_receipt",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
       "name": "record_scheduled_continuation_receipt",
       "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "recover_blocked_goal",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "recovery_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "registry_context",
+      "permission": "READ",
+      "scope": "default",
+      "platforms": [
+        "win32"
+      ]
+    },
+    {
+      "name": "regression_report",
+      "permission": "READ",
       "scope": "default"
     },
     {
@@ -238,12 +729,32 @@
       "scope": "default"
     },
     {
+      "name": "resource_snapshot",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "response_mode",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
       "name": "restore_checkpoint",
       "permission": "WRITE",
       "scope": "default"
     },
     {
+      "name": "restore_deleted_file",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
       "name": "review_changes",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "review_context",
       "permission": "READ",
       "scope": "default"
     },
@@ -258,8 +769,18 @@
       "scope": "default"
     },
     {
+      "name": "run_affected_tests",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
       "name": "run_goal",
       "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "search_all",
+      "permission": "READ",
       "scope": "default"
     },
     {
@@ -273,8 +794,83 @@
       "scope": "default"
     },
     {
+      "name": "self_heal_apply",
+      "permission": "DANGEROUS",
+      "scope": "default"
+    },
+    {
+      "name": "self_heal_plan",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "service_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "session_checkpoint",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "session_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "session_handoff",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "session_history",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "session_resume",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "shell",
       "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "skill_load",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "skill_match",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "skills_import",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "skills_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "skills_read",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "startup_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "symbol_context",
+      "permission": "READ",
       "scope": "default"
     },
     {
@@ -283,7 +879,62 @@
       "scope": "default"
     },
     {
+      "name": "system_info",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "task_cancel",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "task_create",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "task_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "task_result",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "task_status",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "telemetry_dashboard",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "test_context",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "test_failures",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "test_history",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
       "name": "tool_aliases",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "tool_batch",
       "permission": "READ",
       "scope": "default"
     },
@@ -313,7 +964,17 @@
       "scope": "default"
     },
     {
+      "name": "tool_schema_register",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
       "name": "tool_search",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "trace_symbol",
       "permission": "READ",
       "scope": "default"
     },
@@ -323,8 +984,70 @@
       "scope": "default"
     },
     {
+      "name": "ui_target_action",
+      "permission": "EXECUTE",
+      "scope": "desktop"
+    },
+    {
       "name": "update_goal_acceptance",
       "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "update_goal_plan",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "verify_incremental",
+      "permission": "EXECUTE",
+      "scope": "default"
+    },
+    {
+      "name": "vision",
+      "permission": "READ",
+      "scope": "desktop"
+    },
+    {
+      "name": "vision_annotated_capture",
+      "permission": "READ",
+      "scope": "desktop"
+    },
+    {
+      "name": "visual_context",
+      "permission": "READ",
+      "scope": "desktop",
+      "platforms": [
+        "win32",
+        "darwin"
+      ]
+    },
+    {
+      "name": "window",
+      "permission": "EXECUTE",
+      "scope": "desktop"
+    },
+    {
+      "name": "windows_environment",
+      "permission": "READ",
+      "scope": "default",
+      "platforms": [
+        "win32"
+      ]
+    },
+    {
+      "name": "workflow_prepare",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workflow_start",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "workflow_templates",
+      "permission": "READ",
       "scope": "default"
     },
     {
@@ -358,12 +1081,27 @@
       "scope": "default"
     },
     {
+      "name": "workspace_index_stop",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_index_watch",
+      "permission": "WRITE",
+      "scope": "default"
+    },
+    {
       "name": "workspace_info",
       "permission": "READ",
       "scope": "default"
     },
     {
       "name": "workspace_list",
+      "permission": "READ",
+      "scope": "default"
+    },
+    {
+      "name": "workspace_path_preflight",
       "permission": "READ",
       "scope": "default"
     },
@@ -380,6 +1118,11 @@
     {
       "name": "write_file",
       "permission": "WRITE",
+      "scope": "default"
+    },
+    {
+      "name": "write_file_status",
+      "permission": "READ",
       "scope": "default"
     }
   ]

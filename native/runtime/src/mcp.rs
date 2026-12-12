@@ -1,4 +1,5 @@
 use std::{
+    any::TypeId,
     path::{Component, Path},
     sync::{
         Arc, OnceLock,
@@ -12,7 +13,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
         ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
-        Tool,
+        Tool, ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -38,6 +39,8 @@ use crate::{
 };
 
 mod availability;
+mod desktop;
+mod desktop_bridge;
 mod dev;
 pub(crate) use dev::Processes as ManagedMcpProcesses;
 mod discovery;
@@ -46,7 +49,47 @@ mod logs;
 mod policy;
 mod workspace_files;
 
+type Handler = fn(&McpHost, &str, Map<String, Value>) -> Result<Value>;
+
+// Keep the published tools, permission lookup and dispatch in the same set.
+macro_rules! native_families {
+    ($($module:ident),+ $(,)?) => {
+        $(mod $module;)+
+        fn family(name: &str) -> Option<(policy::Permission, Handler)> {
+            $(if let Some(permission) = $module::permission(name) {
+                return Some((permission, $module::invoke));
+            })+
+            None
+        }
+        fn extend_families(tools:&mut Vec<ToolContract>){
+            $(tools.extend($module::tools());)+
+        }
+    };
+}
+native_families!(
+    insights,
+    planning,
+    workbench,
+    extensions,
+    documents,
+    database,
+    diagnostics,
+    automation,
+    ecc,
+    index_watch
+);
+
 const MAX_ACTIVE_CALLS: u32 = 8;
+
+// A dropped HTTP/STDIO invocation must stop the provider it started, even
+// though the blocking worker itself cannot be aborted by Tokio.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 struct CallAdmission {
     slots: Arc<Semaphore>,
@@ -118,6 +161,7 @@ pub struct DrainedCalls {
 
 #[derive(Clone)]
 pub struct McpHost {
+    cancelled: Arc<AtomicBool>,
     files: Arc<WorkspaceFiles>,
     store: Arc<Store>,
     actor: &'static str,
@@ -141,6 +185,7 @@ impl McpHost {
         let store = store.into();
         let processes = store.mcp_processes.clone();
         Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
             files: Arc::new(files),
             store,
             actor,
@@ -302,7 +347,9 @@ impl McpHost {
                 "lnwjud is shutting down for an update".to_owned(),
             ));
         }
-        let host = self.clone();
+        let mut host = self.clone();
+        host.cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(host.cancelled.clone());
         let call_id = uuid::Uuid::new_v4().to_string();
         let goal_id = arguments
             .get("goalId")
@@ -347,6 +394,7 @@ impl McpHost {
                 provider,
                 &name,
                 arguments,
+                &scoped.session_id,
             )
             .await;
             activity.finish(result.as_ref().err().map_or("SUCCESS", RuntimeError::code));
@@ -366,7 +414,7 @@ impl McpHost {
                 Err(error) => tool_error(error),
             };
         }
-        let image_read = name == "read_file";
+        let image_read = name == "read_file" || desktop::handles(&name);
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _handoff = handoff;
@@ -398,7 +446,12 @@ impl McpHost {
                 scoped.actor,
             )
             .ok();
-            let result = scoped.call(&name, arguments, &policy);
+            let mut result = scoped.call(&name, arguments, &policy);
+            if name == "write_file"
+                && let Ok(value) = &mut result
+            {
+                value["operationId"] = json!(call_id);
+            }
             activity.finish(result.as_ref().err().map_or("SUCCESS", RuntimeError::code));
             if let Some(observation) = observation {
                 let _ = audit::finish(
@@ -435,6 +488,67 @@ impl McpHost {
         tools_for_profile(&self.store)
     }
 
+    // Aggregations stay in the caller's project. Only leaf reads may be nested:
+    // a READ label alone does not rule out a provider prompt or recursive routing.
+    fn read_child(&self, name: &str, arguments: Value) -> Result<Value> {
+        let Value::Object(args) = arguments else {
+            return Err(RuntimeError::Input("Expected a tool input object".into()));
+        };
+        if !matches!(
+            name,
+            "workspace_list"
+                | "workspace_snapshot"
+                | "workspace_index_status"
+                | "workspace_info"
+                | "workspace_tree"
+                | "search_files"
+                | "search_text"
+                | "read_file"
+                | "read_files"
+                | "git_status"
+                | "git_diff"
+                | "git_log"
+                | "test_context"
+                | "live_logs_query"
+                | "process_list"
+                | "dependency_context"
+                | "discover_tests"
+                | "symbol_context"
+                | "symbol_search"
+                | "find_definition"
+                | "find_references"
+                | "module_graph"
+                | "import_graph"
+                | "dependency_graph"
+                | "repo_map"
+                | "affected_modules"
+                | "context_ranking"
+                | "health"
+                | "system_info"
+                | "permission_profile"
+                | "tool_describe"
+                | "tool_search"
+                | "workspace_context"
+                | "list_checkpoints"
+                | "get_goal"
+                | "list_goals"
+        ) || policy::classification(name, &args) != Some(policy::Permission::Read)
+        {
+            return Err(RuntimeError::Denied(
+                "Only supported leaf reads may run inside another tool".into(),
+            ));
+        }
+        self.check_workspace(args.get("workspaceId").and_then(Value::as_str))?;
+        let (child, policy) = self.admit(name, &args)?;
+        if child.files.workspace() != self.files.workspace() {
+            return Err(RuntimeError::Denied("The selected project changed".into()));
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(RuntimeError::Unavailable);
+        }
+        child.call(name, args, &policy)
+    }
+
     fn call(
         &self,
         name: &str,
@@ -443,7 +557,7 @@ impl McpHost {
     ) -> Result<Value> {
         let workspace = &self.files.workspace().id;
         if name == "workspace_list" && matches!(self.scope, WorkspaceScope::ActiveProjects) {
-            let _: Empty = decode(arguments)?;
+            let _: Empty = decode_tool(name, arguments)?;
             let active = profile_ipc::active_workspaces(&self.store)?;
             let projects = active
                 .iter()
@@ -458,10 +572,26 @@ impl McpHost {
             &self.store,
             self.session_id(),
         ) {
+            if name == "workspace_index_status"
+                && let Some(watcher) = index_watch::current(self)?
+            {
+                let mut value = result?;
+                if watcher["changed"] == true {
+                    value["stale"] = json!(true);
+                    value["freshness"] = json!("changed");
+                }
+                value["watcherError"] = watcher["error"].clone();
+                value["watcher"] = watcher;
+                return Ok(value);
+            }
             return result;
         }
         if discovery::handles(name) {
-            return discovery::invoke(name, arguments, &self.visible_tools());
+            let mut result = discovery::invoke(name, arguments, &self.visible_tools())?;
+            if name == "tool_schema_list" && result["compact"] != true {
+                result["registeredDataSchemas"] = workbench::registered(self)?;
+            }
+            return Ok(result);
         }
         if git_tools::handles(name) {
             return git_tools::invoke(self, name, arguments);
@@ -472,35 +602,74 @@ impl McpHost {
         if logs::handles(name) {
             return logs::invoke(self, name, arguments);
         }
+        if let Some((_, invoke)) = family(name) {
+            return invoke(self, name, arguments);
+        }
+        if desktop::handles(name) {
+            return desktop::invoke(self, name, arguments, policy);
+        }
+        if file_edit::operations::handles(name) {
+            return file_edit::operations::invoke(
+                &self.store,
+                &self.files,
+                self.actor,
+                self.session_id(),
+                name,
+                arguments,
+            );
+        }
         match name {
             "permission_profile" => {
-                let _: Empty = decode(arguments)?;
+                let _: Empty = decode_tool(name, arguments)?;
                 Ok(policy.summary())
             }
-            "permission_check" => self.permission_preview(decode(arguments)?, policy),
+            "permission_check" => self.permission_preview(decode_tool(name, arguments)?, policy),
+            "dry_run" => {
+                let preview: Preview = decode_tool(name, arguments)?;
+                if let Some(tool) = preview.tool {
+                    return self.preview_call(tool, preview.input.unwrap_or_default(), policy);
+                }
+                let query = preview
+                    .prompt
+                    .or(preview.query)
+                    .filter(|q| !q.trim().is_empty())
+                    .ok_or_else(|| {
+                        RuntimeError::Input("Supply a tool and input or a prompt".into())
+                    })?;
+                let mut plan = discovery::invoke(
+                    "tool_search",
+                    Map::from_iter([("query".into(), json!(query)), ("limit".into(), json!(8))]),
+                    &self.visible_tools(),
+                )?;
+                plan["sideEffectsStarted"] = json!(false);
+                plan["advisory"] = json!(true);
+                plan["sideEffects"] =
+                    json!({"writes":[],"shell":[],"gitMutations":[],"network":[]});
+                Ok(plan)
+            }
             "git_status" => {
-                let request: WorkspaceInfoArgs = decode(arguments)?;
+                let request: WorkspaceInfoArgs = decode_tool(name, arguments)?;
                 self.check_workspace(Some(&request.workspace_id))?;
                 output(git::status(&self.files)?)
             }
             "git_diff" => {
-                let request: GitDiffArgs = decode(arguments)?;
+                let request: GitDiffArgs = decode_tool(name, arguments)?;
                 self.check_workspace(Some(&request.workspace_id))?;
                 output(git::diff(&self.files, request)?)
             }
             "git_log" => {
-                let request: GitLogArgs = decode(arguments)?;
+                let request: GitLogArgs = decode_tool(name, arguments)?;
                 self.check_workspace(Some(&request.workspace_id))?;
                 output(git::log(&self.files, request)?)
             }
             "shell" => {
-                let request: ShellRequest = decode(arguments)?;
+                let request: ShellRequest = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 self.verify_development_mutation()?;
                 output(shell::invoke(&self.files, request)?)
             }
             "write_file" => {
-                let request: WriteFile = decode(arguments)?;
+                let request: WriteFile = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 output(file_edit::write(
                     &self.store,
@@ -510,7 +679,7 @@ impl McpHost {
                 )?)
             }
             "edit_file" => {
-                let request: EditFile = decode(arguments)?;
+                let request: EditFile = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 output(file_edit::edit(
                     &self.store,
@@ -520,7 +689,7 @@ impl McpHost {
                 )?)
             }
             "list_checkpoints" => {
-                let request: ListCheckpoints = decode(arguments)?;
+                let request: ListCheckpoints = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 output(file_checkpoints::list(
                     &self.store,
@@ -529,7 +698,7 @@ impl McpHost {
                 )?)
             }
             "restore_checkpoint" => {
-                let request: RestoreCheckpoint = decode(arguments)?;
+                let request: RestoreCheckpoint = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 output(file_edit::restore(
                     &self.store,
@@ -539,71 +708,80 @@ impl McpHost {
                 )?)
             }
             "engineering_prepare_task" => {
-                let request: PrepareTask = decode(arguments)?;
+                let request: PrepareTask = decode_tool(name, arguments)?;
                 self.check_workspace(Some(&request.workspace_id))?;
                 prepare_task(&self.store, &self.files, request)
             }
             "engineering_start_task" => {
-                let request: StartTask = decode(arguments)?;
+                let request: StartTask = decode_tool(name, arguments)?;
                 self.check_workspace(Some(&request.workspace_id))?;
                 engineering::start_task(&self.store, &self.files, self.actor, request)
             }
             "engineering_get_status" => {
-                let request: TaskStatus = decode(arguments)?;
+                let request: TaskStatus = decode_tool(name, arguments)?;
                 engineering::task_status(&self.store, &self.files, self.actor, request)
             }
-            "engineering_inspect_diff" => {
-                engineering::inspect_diff(&self.store, &self.files, self.actor, decode(arguments)?)
-            }
+            "engineering_inspect_diff" => engineering::inspect_diff(
+                &self.store,
+                &self.files,
+                self.actor,
+                decode_tool(name, arguments)?,
+            ),
             "run_goal" => {
-                let request: RunGoal = decode(arguments)?;
+                let request: RunGoal = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 self.store.run_goal(workspace, self.actor, request)
             }
             "get_goal" => {
-                let request: GetGoal = decode(arguments)?;
+                let request: GetGoal = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 self.store.get_goal(workspace, self.actor, request)
             }
             "list_goals" => {
-                let request: ListGoals = decode(arguments)?;
+                let request: ListGoals = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 self.store.list_goals(workspace, self.actor, request)
             }
-            "get_scheduled_continuation" => {
-                self.store
-                    .get_scheduled_continuation(workspace, self.actor, decode(arguments)?)
-            }
-            "cancel_scheduled_continuation" => {
-                self.store
-                    .cancel_scheduled_continuation(workspace, self.actor, decode(arguments)?)
-            }
-            "prepare_scheduled_continuation" => {
-                self.store
-                    .prepare_scheduled_continuation(workspace, self.actor, decode(arguments)?)
-            }
-            "claim_scheduled_continuation" => {
-                self.store
-                    .claim_scheduled_continuation(workspace, self.actor, decode(arguments)?)
-            }
-            "record_scheduled_continuation_receipt" => {
-                self.store
-                    .record_schedule_receipt(workspace, self.actor, decode(arguments)?)
-            }
+            "get_scheduled_continuation" => self.store.get_scheduled_continuation(
+                workspace,
+                self.actor,
+                decode_tool(name, arguments)?,
+            ),
+            "cancel_scheduled_continuation" => self.store.cancel_scheduled_continuation(
+                workspace,
+                self.actor,
+                decode_tool(name, arguments)?,
+            ),
+            "prepare_scheduled_continuation" => self.store.prepare_scheduled_continuation(
+                workspace,
+                self.actor,
+                decode_tool(name, arguments)?,
+            ),
+            "claim_scheduled_continuation" => self.store.claim_scheduled_continuation(
+                workspace,
+                self.actor,
+                decode_tool(name, arguments)?,
+            ),
+            "record_scheduled_continuation_receipt" => self.store.record_schedule_receipt(
+                workspace,
+                self.actor,
+                decode_tool(name, arguments)?,
+            ),
             "checkpoint_goal" => {
                 self.store
-                    .checkpoint_goal(workspace, self.actor, decode(arguments)?)
+                    .checkpoint_goal(workspace, self.actor, decode_tool(name, arguments)?)
             }
-            "update_goal_acceptance" => {
-                self.store
-                    .update_goal_acceptance(workspace, self.actor, decode(arguments)?)
-            }
+            "update_goal_acceptance" => self.store.update_goal_acceptance(
+                workspace,
+                self.actor,
+                decode_tool(name, arguments)?,
+            ),
             "revise_goal_intent" => {
                 self.store
-                    .revise_goal_intent(workspace, self.actor, decode(arguments)?)
+                    .revise_goal_intent(workspace, self.actor, decode_tool(name, arguments)?)
             }
             "finish_goal" => {
-                let request: FinishGoal = decode(arguments)?;
+                let request: FinishGoal = decode_tool(name, arguments)?;
                 let _mutation = if matches!(request.status, FinishStatus::Completed) {
                     self.verify_idle_workspace()?;
                     Some(self.store.enter_mutation(workspace)?)
@@ -637,18 +815,56 @@ impl McpHost {
                 "reason": "An action class does not identify an exact tool invocation. Supply tool and input to observe host admission."
             }));
         };
+        self.preview_call(name, input, policy)
+    }
+
+    fn preview_call(
+        &self,
+        name: String,
+        input: Map<String, Value>,
+        policy: &policy::Policy,
+    ) -> Result<Value> {
+        let canonical = name.as_str();
         let known = self
             .visible_tools()
             .iter()
-            .any(|tool| tool.name == name.as_str())
-            || name == "read_many_files";
-        if let Err(error) = self.scoped_for_call(&name, &input) {
-            let mut preview = policy.preview(&name, &input, known);
-            preview["decision"] = json!("deny");
-            preview["reason"] = json!(error.to_string());
+            .any(|tool| tool.name == canonical);
+        let mut preview = policy.preview(&name, &input, known);
+        if !known {
             return Ok(preview);
         }
-        Ok(policy.preview(&name, &input, known))
+        let contract = catalog()
+            .iter()
+            .find(|tool| tool.name == canonical)
+            .ok_or(RuntimeError::Unavailable)?;
+        let valid = (contract.valid_input)(&input)
+            && (!desktop::handles(&name)
+                || desktop::validate(&name, &Value::Object(input.clone())).is_ok());
+        preview["validInput"] = json!(valid);
+        preview["validation"] = json!("requestTypeAndWorkspace");
+        let scope = self.scoped_for_call(&name, &input).and_then(|scoped| {
+            scoped.check_workspace(input.get("workspaceId").and_then(Value::as_str))?;
+            if valid && desktop::handles(&name) {
+                desktop::check_dependencies(&scoped, &name, &Value::Object(input.clone()))?;
+            }
+            Ok(())
+        });
+        if !valid {
+            preview["decision"] = json!("deny");
+            preview["hostApprovalRequired"] = json!(false);
+            preview["reason"] =
+                json!("Invalid input. Inspect tool_describe for the active schema.");
+            preview["required"] = contract
+                .input_schema
+                .get("required")
+                .cloned()
+                .unwrap_or(json!([]));
+        } else if let Err(error) = scope {
+            preview["decision"] = json!("deny");
+            preview["hostApprovalRequired"] = json!(false);
+            preview["reason"] = json!(error.to_string());
+        }
+        Ok(preview)
     }
 
     fn check_workspace(&self, requested: Option<&str>) -> Result<()> {
@@ -706,6 +922,7 @@ fn select_project<'a>(
 ) -> Result<&'a Workspace> {
     let requested = arguments
         .get("workspaceId")
+        .filter(|value| !value.is_null())
         .map(|value| {
             value
                 .as_str()
@@ -798,6 +1015,19 @@ fn outside_projects() -> RuntimeError {
 
 fn tool_success(mut value: Value, image_read: bool) -> CallToolResult {
     if image_read
+        && let Some(metadata) = value.as_object_mut()
+        && let Some(mime) = metadata.get("mime_type").and_then(Value::as_str)
+        && matches!(mime, "image/png" | "image/jpeg" | "image/webp")
+        && metadata.get("data_base64").is_some_and(Value::is_string)
+    {
+        let mime = mime.to_owned();
+        if let Some(Value::String(data)) = metadata.remove("data_base64") {
+            let mut result = CallToolResult::structured(value);
+            result.content.insert(0, ContentBlock::image(data, mime));
+            return result;
+        }
+    }
+    if image_read
         && let Value::Object(metadata) = &mut value
         && metadata.get("encoding").and_then(Value::as_str) == Some("base64")
         && let Some(mime) = metadata.get("mimeType").and_then(Value::as_str)
@@ -826,7 +1056,7 @@ pub(crate) fn server_info() -> ServerConfig {
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::new("lnwjud", env!("CARGO_PKG_VERSION")))
         .with_instructions(concat!(
-            "Native lnwjud MCP host scoped to a registered workspace. Use the following continuation guidance only for authorized work.\n\n",
+            "Native lnwjud MCP host scoped to a registered workspace. Use the current tools/list inputSchema; the native contract is distinct from the pre-v6 compatibility runtime. Compare tool_describe or tool_schema_list when a client advertises incompatible arguments; refresh or reconnect the client and start a new chat if it caches old actions. Use the following continuation guidance only for authorized work.\n\n",
             include_str!("../../../.agents/skills/lnwjud-scheduled-continuation/SKILL.md")
         ))
 }
@@ -834,6 +1064,15 @@ pub(crate) fn server_info() -> ServerConfig {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    tool: Option<String>,
+    input: Option<Map<String, Value>>,
+    prompt: Option<String>,
+    query: Option<String>,
+}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -879,12 +1118,13 @@ pub(crate) fn tool_error(error: RuntimeError) -> CallToolResult {
     CallToolResult::structured_error(json!({ "error": { "code": code, "message": message } }))
 }
 
-pub(crate) fn catalog() -> &'static Vec<Tool> {
-    static TOOLS: OnceLock<Vec<Tool>> = OnceLock::new();
+pub(crate) fn catalog() -> &'static Vec<ToolContract> {
+    static TOOLS: OnceLock<Vec<ToolContract>> = OnceLock::new();
     TOOLS.get_or_init(|| {
         let mut tools = vec![
             schema_tool::<Empty>("permission_profile", "Read the active permission profile for this connection."),
             schema_tool::<PermissionCheck>("permission_check", "Observe permission for an exact tool call without starting it."),
+            schema_tool::<Preview>("dry_run", "Check a tool and its input against the native decoder, workspace and policy without running it. A prompt alone returns suggestions."),
             schema_tool::<WorkspaceInfoArgs>(
                 "git_status",
                 "Inspect Git changes in the authorized workspace.",
@@ -984,8 +1224,13 @@ pub(crate) fn catalog() -> &'static Vec<Tool> {
         tools.extend(git_tools::tools());
         tools.extend(dev::tools());
         tools.extend(logs::tools());
+        extend_families(&mut tools);
+        tools.extend(desktop::tools());
+        tools.extend(file_edit::operations::tools());
         tools.extend(optional_tools::tools());
         tools.extend(workspace_files::office_tools());
+        let mut names = std::collections::BTreeSet::new();
+        assert!(tools.iter().all(|entry| names.insert(entry.name.to_string())), "duplicate native MCP tool");
         tools
     })
 }
@@ -1027,17 +1272,291 @@ fn tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
     )
 }
 
-pub(crate) fn schema_tool<T: schemars::JsonSchema>(
+/// One native contract binds the published schema to the request type used at dispatch.
+pub(crate) struct ToolContract {
+    published: Tool,
+    input_type: TypeId,
+    valid_input: fn(&Map<String, Value>) -> bool,
+}
+
+impl std::ops::Deref for ToolContract {
+    type Target = Tool;
+
+    fn deref(&self) -> &Tool {
+        &self.published
+    }
+}
+
+impl ToolContract {
+    fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
+        self.published = self.published.with_annotations(annotations);
+        self
+    }
+}
+
+pub(crate) fn schema_tool<T: schemars::JsonSchema + DeserializeOwned + 'static>(
     name: &'static str,
     description: &'static str,
-) -> Tool {
-    tool(name, description, schemars::schema_for!(T).to_value())
+) -> ToolContract {
+    ToolContract {
+        published: tool(name, description, schemars::schema_for!(T).to_value()),
+        input_type: TypeId::of::<T>(),
+        valid_input: |args| serde_json::from_value::<T>(Value::Object(args.clone())).is_ok(),
+    }
+}
+
+/// All external tool handlers must decode through the catalog-bound request type.
+/// A stale or mismatched declaration must never authorize a different handler input.
+pub(crate) fn decode_tool<T: DeserializeOwned + 'static>(
+    name: &str,
+    args: Map<String, Value>,
+) -> Result<T> {
+    let canonical = name;
+    let contract = catalog()
+        .iter()
+        .find(|entry| entry.name == canonical)
+        .ok_or_else(|| RuntimeError::NotFound("Tool is not available".to_owned()))?;
+    if contract.input_type != TypeId::of::<T>() {
+        return Err(RuntimeError::Conflict(format!(
+            "Native MCP catalog/handler contract mismatch for {canonical}; update lnwjud before retrying"
+        )));
+    }
+    serde_json::from_value(Value::Object(args)).map_err(|_| {
+        let fields = contract.input_schema.get("properties")
+            .and_then(Value::as_object)
+            .map(|properties| properties.keys().cloned().collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        let required = contract.input_schema.get("required")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        RuntimeError::Input(format!(
+            "Invalid arguments for native lnwjud v{} tool {canonical}. Expected fields: [{fields}]; required: [{required}]. Inspect tool_describe for the current inputSchema. If the ChatGPT action schema differs, refresh or reconnect the plugin and start a new chat; the runtime cannot update a cached client-side validator.",
+            env!("CARGO_PKG_VERSION")
+        ))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::write_setting;
+
+    #[tokio::test]
+    async fn recovered_desktop_tools_use_real_mcp_discovery_and_policy() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let workspace = store.register_workspace(project.path())?;
+        let host = McpHost::new(
+            WorkspaceFiles::open(workspace)?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        for name in [
+            "accessibility",
+            "input_event",
+            "vision",
+            "window",
+            "computer_use",
+            "vision_annotated_capture",
+            "ui_target_action",
+        ] {
+            assert!(
+                catalog().iter().any(|entry| entry.name == name),
+                "missing {name}"
+            );
+        }
+        let dry = host
+            .invoke(
+                "dry_run".into(),
+                json!({"tool":"shell","input":{"executable":"echo"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .await;
+        let result = dry.structured_content.unwrap();
+        assert_eq!(result["validInput"], false, "{result}");
+        assert_eq!(result["sideEffectsStarted"], false);
+        assert_eq!(result["decision"], "deny");
+        if desktop_bridge::available() {
+            let preview =
+                |input: Value| host.invoke("dry_run".into(), input.as_object().unwrap().clone());
+            let inspect = json!({"tool":"computer_use","input":{"action":"inspect"}});
+            let available = preview(inspect.clone()).await.structured_content.unwrap();
+            assert_eq!(available["validInput"], true);
+            assert_eq!(available["decision"], "allow", "{available}");
+            availability::set_preference(&store, "accessibility", Some(false))?;
+            let blocked = preview(inspect).await.structured_content.unwrap();
+            assert_eq!(blocked["decision"], "deny", "{blocked}");
+            assert_eq!(blocked["sideEffectsStarted"], false);
+            let sequence = preview(json!({"tool":"input_event","input":{
+                "operation":"sequence","parameters":{"steps":[{"operation":"button_down"}]}
+            }}))
+            .await
+            .structured_content
+            .unwrap();
+            assert_eq!(sequence["validInput"], false);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_native_catalog_entry_uses_its_registered_handler_type() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let workspace = store.register_workspace(project.path())?;
+        let files = WorkspaceFiles::open(workspace)?;
+        let host = McpHost::new(
+            WorkspaceFiles::open(files.workspace().clone())?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        for provider in optional_tools::Provider::ALL {
+            if provider.supported() {
+                optional_tools::set_enabled(&store, provider, true)?;
+            }
+        }
+        let policy = policy::Policy::read(&*store.connection()?, host.actor)?;
+        // No command or other real side effect can start: the supplied argument is
+        // unknown to every strict input type, and the actual handler checks TypeId
+        // before deserializing. A mismatched registration returns CONFLICT instead.
+        for contract in catalog() {
+            let name = contract.name.as_ref();
+            assert_eq!(
+                contract.input_schema.get("additionalProperties"),
+                Some(&json!(false)),
+                "{name}"
+            );
+            let arguments = json!({"__invalid_contract_probe": true})
+                .as_object()
+                .unwrap()
+                .clone();
+            let result = if let Some(provider) = optional_tools::provider(name).filter(|p| {
+                *p != optional_tools::Provider::Office || name == "office_list_worksheets"
+            }) {
+                if !provider.supported() {
+                    // Unsupported provider is checked by the type guard when run
+                    // on a supported platform. No provider should run in this test.
+                    continue;
+                }
+                optional_tools::invoke(
+                    &store,
+                    &files,
+                    host.actor,
+                    provider,
+                    name,
+                    arguments,
+                    &host.session_id,
+                )
+                .await
+            } else {
+                host.call(name, arguments, &policy)
+            };
+            let error = result.expect_err(name);
+            assert_eq!(error.code(), "INVALID_INPUT", "{name}: {error}");
+            assert!(
+                error.to_string().contains("Expected fields:"),
+                "{name}: {error}"
+            );
+        }
+
+        let wrong_type = decode_tool::<Empty>("shell", Map::new());
+        assert!(matches!(wrong_type, Err(RuntimeError::Conflict(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_shell_rejects_legacy_connector_schema_without_launching() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let workspace = store.register_workspace(project.path())?;
+        let host = McpHost::new(
+            WorkspaceFiles::open(workspace.clone())?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        {
+            let db = store.connection()?;
+            write_setting(&db, "permission_profile", "full")?;
+            write_setting(&db, "desktop_full_bypass_all", "true")?;
+        }
+        let call = |name: &str, arguments: Value| {
+            host.invoke(name.to_owned(), arguments.as_object().unwrap().clone())
+        };
+        let described = call("tool_describe", json!({"name":"shell"})).await;
+        let described = described.structured_content.unwrap();
+        let list = call("tool_schema_list", json!({}))
+            .await
+            .structured_content
+            .unwrap();
+        let schema = &described["inputSchema"];
+        let entry = list["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "shell")
+            .unwrap();
+        assert_eq!(entry["inputSchema"], *schema);
+        assert_eq!(
+            described["schemaDiagnostic"]["catalogInputSchemaSha256"],
+            list["catalogInputSchemaSha256"]
+        );
+        assert_eq!(schema["required"], json!(["command"]));
+        assert!(schema["properties"].get("timeoutMs").is_some());
+        assert!(schema["properties"].get("arguments").is_none());
+        let stale = call(
+            "shell",
+            json!({
+                "executable":"echo",
+                "arguments":["unexpected > contract-marker.txt"],
+                "timeout_seconds":30
+            }),
+        )
+        .await;
+        assert!(stale.is_error.unwrap_or_default());
+        let error = &stale.structured_content.unwrap()["error"];
+        assert_eq!(error["code"], "INVALID_INPUT");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("refresh or reconnect")
+        );
+        assert!(error["message"].as_str().unwrap().contains("timeoutMs"));
+        assert!(!project.path().join("contract-marker.txt").exists());
+        let native = call(
+            "shell",
+            json!({
+                "command":"echo native > contract-marker.txt",
+                "timeoutMs":30000
+            }),
+        )
+        .await;
+        assert!(!native.is_error.unwrap_or_default(), "{native:?}");
+        assert_eq!(native.structured_content.unwrap()["exitCode"], 0);
+        assert!(
+            std::fs::read_to_string(project.path().join("contract-marker.txt"))?.contains("native")
+        );
+        // Schemars publishes null as an accepted representation of an optional
+        // property; the workspace handler must not independently reject that value.
+        let nullable = call(
+            "read_file",
+            json!({
+                "path":"contract-marker.txt",
+                "workspaceId":null,
+                "startLine":null
+            }),
+        )
+        .await;
+        assert!(!nullable.is_error.unwrap_or_default(), "{nullable:?}");
+        let required_null = call("read_file", json!({"path":null})).await;
+        assert!(required_null.is_error.unwrap_or_default());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn desktop_routes_absolute_paths_and_continuations_to_the_approved_project() -> Result<()>

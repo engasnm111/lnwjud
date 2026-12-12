@@ -1,11 +1,11 @@
+use crate::mcp::ToolContract;
 use std::{collections::BTreeSet, path::PathBuf};
 
-use rmcp::model::Tool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{McpHost, WorkspaceInfoArgs, decode, output, schema_tool, workspace_files};
+use super::{McpHost, WorkspaceInfoArgs, decode_tool, output, schema_tool, workspace_files};
 use crate::{
     Result, RuntimeError,
     git::{self, GitDiffArgs, GitLogArgs},
@@ -37,7 +37,7 @@ struct ReviewChanges {
     max_commits: Option<i64>,
 }
 
-pub(super) fn tools() -> [Tool; 4] {
+pub(super) fn tools() -> [ToolContract; 4] {
     [
         schema_tool::<HistoryContext>(
             "git_history_context",
@@ -69,7 +69,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
     let mut answer = json!({ "tool": name, "status": "ready", "available": true, "ready": true, "executed": true });
     match name {
         "git_history_context" => {
-            let input: HistoryContext = decode(arguments)?;
+            let input: HistoryContext = decode_tool(name, arguments)?;
             host.check_workspace(Some(&input.workspace_id))?;
             let history = git::log(
                 &host.files,
@@ -82,14 +82,14 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             answer["history"] = output(history)?;
         }
         "git_blame_context" => {
-            let input: BlameContext = decode(arguments)?;
+            let input: BlameContext = decode_tool(name, arguments)?;
             host.check_workspace(Some(&input.workspace_id))?;
             let stdout = git::blame_porcelain(&host.files, &input.path)?;
             answer["path"] = json!(input.path);
             answer["blame"] = json!({ "exitCode": 0, "stdout": stdout, "stderr": "" });
         }
         "review_changes" => {
-            let input: ReviewChanges = decode(arguments)?;
+            let input: ReviewChanges = decode_tool(name, arguments)?;
             host.check_workspace(Some(&input.workspace_id))?;
             let status = git::status(&host.files)?;
             let diff = git::diff(
@@ -119,7 +119,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             answer["history"] = output(history)?;
         }
         "affected_modules" => {
-            let input: WorkspaceInfoArgs = decode(arguments)?;
+            let input: WorkspaceInfoArgs = decode_tool(name, arguments)?;
             host.check_workspace(Some(&input.workspace_id))?;
             let status = git::status(&host.files)?;
             let changed_paths: Vec<_> = status

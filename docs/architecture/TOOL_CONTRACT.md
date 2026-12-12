@@ -6,6 +6,26 @@ The generated registry below records the TypeScript tool definitions in this che
 
 The v6.0.7 native runtime no longer exposes a workspace writer lease or requires lease credentials. File permission, path scope, checkpoint validation, and live operation checks remain independent.
 
+### Native development build
+
+The [native catalog](../../config/native-tool-catalog.json) separates core tools from seven desktop tools. Windows embeds its provider. macOS and Linux require the matching helper in the installed package. A missing or untrusted helper keeps those entries out of discovery. Optional Browser, Office, WSL and Codex tools still follow provider preferences and platform support. A user-disabled tool stays disabled even when called through an aggregate tool.
+
+Use `health` to check the visible tool count and schema digest. `system_info` reports the platform, architecture and available parallelism. `execution_plan` proposes available tools for a prompt. `dry_run` accepts a tool name and an input object, checks its decoded shape, workspace and permission decision, and leaves the operation unexecuted. A preview does not grant consent, resolve a live window or guarantee OS permissions. Check `tool_describe` after reconnecting clients with cached schemas.
+
+| Tool | Example input | What to check |
+| --- | --- | --- |
+| `accessibility` | `{"action":"status"}` | Provider readiness before inspecting controls |
+| `window` | `{"operation":"get_active"}` | A stable window ID when the focused window can be identified |
+| `vision` | `{"action":"status"}` | Installed OCR languages on Windows |
+| `input_event` | `{"operation":"status"}` | Input readiness without sending a keystroke |
+| `computer_use` | `{"action":"inspect","max_items":40}` | Bounded list of semantic controls |
+| `vision_annotated_capture` | `{"capture":"window","max_marks":30,"ttl_seconds":45}` | A numbered image and a short-lived observation for the active window |
+| `ui_target_action` | `{"action":"read_value","observationId":"<returned ID>","markId":"1"}` | A previously observed control in the same session and window |
+
+Pass `expected_window_id` as a decimal string to guard Windows input. Unix providers that cannot enforce that precondition refuse the guarded operation. An expired mark, a changed target or a different foreground window requires a fresh observation. Select any installed Windows OCR language with `language` on `vision` action `ocr`. Use `image_base64` to read a supplied image without taking a screenshot. Available operations depend on the provider and OS permissions.
+
+Run `workspace_index` before querying saved code relationships. `import_graph` lists direct specifiers and resolved paths. `dependency_graph` walks the reverse edges by minimum distance. `module_graph` summarizes imports by top-level directory. `trace_symbol` reports declarations and candidate importing files. `symbol_context` and `context_ranking` report match reasons. `discover_tests` lists test files and `test_context` follows dependencies to tests. The resolver only follows relative imports in the saved index. Refresh the index after edits and use `nextOffset` for another page. A missing edge cannot establish that a file is unaffected.
+
 Desktop readiness is a separate presentation contract built from the same live definitions. Main-process requirement probes are read-only, timeout-bounded, cached, and shared by the Tools catalog and structured Doctor report. Readiness never grants permission or bypasses workspace/command policy. External MCP descriptors remain a separate origin: a successful connection plus `tools/list` discovery establishes transport/catalog readiness only, while child-server permission/profile classification, cancellation, dry-run, and other semantics remain undeclared/unverified when the server does not publish them.
 
 **Effective exposure boundary (v4.54.0):** First-party tool exposure is resolved independently from readiness and permission using persisted per-tool intent plus canonical Settings/runtime eligibility and default exposure. Hard Settings/runtime prerequisites are authoritative: a persisted `enabled` override cannot bypass a disabled family gate, missing provider, unsupported platform, or other system-ineligible state. `codex_*` and `agent_swarm_run`, for example, remain effectively hidden until Codex Delegation and the required runtime/provider make that family eligible. `ToolRegistry.listAll()` always remains the recovery-safe canonical inventory; `ToolRegistry.list()`, new `invoke()` calls, `tool_batch` children, and tool discovery/ranking/describe surfaces apply `effectiveExposed`. Disabling a tool blocks new execution but does not cancel a call that already crossed the registry boundary. Long-lived MCP servers keep canonical SDK registrations and toggle `RegisteredTool.enable()/disable()` handles so `notifications/tools/list_changed` is emitted for meaningful list transitions. Desktop and direct stdio share persisted availability state, while external MCP child tools retain their own control plane.
@@ -688,3 +708,28 @@ Any tool contract change must include:
 
 Adding a compound tool is additive. Removing or narrowing a primitive tool is a
 breaking change and is outside this upgrade roadmap.
+
+### Native MCP input contract and stale client schemas
+
+Native v6 publishes input schemas generated from Rust request types. The native
+registry binds each published schema to the exact request type used at dispatch;
+a mismatched registration fails before the handler runs. This applies to core,
+workspace, engineering, process, discovery and optional-provider tools, not only
+`shell`. The TypeScript compatibility runtime has a different historical
+contract and is not the source of the native tool catalog.
+
+For a native `shell` call, use `command` and optional `timeoutMs`,
+`workspaceId`, `cwd` and `maxOutputBytes`. The old
+`executable` / `arguments` / `timeout_seconds` shape is not the native shell
+contract. Do not translate an old argument vector into a shell string.
+
+Compare `tool_describe` (including its per-tool SHA-256 and
+`schemaDiagnostic.catalogInputSchemaSha256`) with `tool_schema_list` and the
+current MCP `tools/list` response. The catalog fingerprint is a SHA-256 over
+canonical JSON keyed by visible tool name, with object keys sorted recursively.
+A different fingerprint can also indicate a change in tool availability. If
+ChatGPT rejects the native shape before the call reaches lnwjud, refresh the
+plugin's actions if available, or reconnect it, then start a new chat and verify
+the exposed input schema again. The runtime cannot observe or forcibly
+invalidate a client-side cached validator; do not report a cache refresh as
+successful without verifying it in that client.

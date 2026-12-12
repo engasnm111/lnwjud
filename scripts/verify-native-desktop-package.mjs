@@ -11,7 +11,7 @@ import ts from 'typescript';
 
 const rendererEntry = 'apps/desktop/src/renderer/main.tsx';
 const removedIpc = new Set(['getPonytailPolicyContext', 'setWorkspacePonytailMode', 'setGoalPonytailMode']);
-const removedTools = new Set(['ponytail_session', 'read_many_files']);
+const removedTools = new Set(['ponytail_session']);
 const sha256Pattern = /^[0-9a-f]{64}$/;
 
 function requireCondition(condition, message) {
@@ -38,12 +38,18 @@ function requiredRendererIpc(contractText) {
   return names.filter((name) => !removedIpc.has(name));
 }
 
-function requiredPublicMcp(contractText, nativeCatalog) {
+function requiredPublicMcp(contractText, nativeCatalog, target, listed) {
   if (nativeCatalog) {
     requireCondition(nativeCatalog?.schemaVersion === 1 && Array.isArray(nativeCatalog.tools),
       'The native MCP catalog is invalid.');
+    // Windows embeds the provider. A Unix probe can run before its separate
+    // helper is staged. A provider must always expose the complete group.
+    const desktop = target?.startsWith('win32-') || nativeCatalog.tools.some(
+      tool => tool.scope === 'desktop' && Array.isArray(listed) && listed.includes(tool.name),
+    );
     return nativeCatalog.tools
-      .filter((tool) => tool?.scope === 'default')
+      .filter((tool) => (tool?.scope === 'default' || (tool?.scope === 'desktop' && desktop))
+        && (!tool.platforms || tool.platforms.some(platform => target?.startsWith(platform + '-'))))
       .map((tool) => tool.name)
       .filter((name) => typeof name === 'string' && !name.startsWith('ecc_') && !removedTools.has(name));
   }
@@ -70,7 +76,8 @@ export function verifyParityEvidence(evidence, buildInfo, { desktopSha256, runti
   'Release parity evidence does not match these desktop and runtime binaries.');
   requireCondition(evidence.releaseParity === true, 'Partial or unverified parity evidence cannot authorize a release package.');
   verifyCoverage(evidence.rendererIpc, requiredRendererIpc(contracts.ipc), 'renderer IPC');
-  verifyCoverage(evidence.publicMcp, requiredPublicMcp(contracts.mcp, contracts.nativeCatalog), 'public MCP');
+  verifyCoverage(evidence.publicMcp, requiredPublicMcp(contracts.mcp, contracts.nativeCatalog, evidence.target,
+    evidence.publicMcp?.required), 'public MCP');
 }
 
 async function digest(file) {

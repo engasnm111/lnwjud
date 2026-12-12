@@ -1,0 +1,45 @@
+{
+  "version": "6.0.8",
+  "entries": {
+    "desktopTools": {
+      "th": {
+        "title": "กลับมาควบคุมหน้าต่างและอ่านหน้าจอได้อีกครั้ง",
+        "description": "เมื่อระบบรองรับ ให้ใช้ computer_use ตรวจรายการบนหน้าจอ หรือเลือกหมายเลขจากภาพเพื่อสั่งงาน ระบบตรวจหน้าต่างและเป้าหมายซ้ำก่อนคลิก บน Windows เลือกภาษาที่ติดตั้งไว้เพื่ออ่านตัวอักษรจากภาพได้"
+      },
+      "en": {
+        "title": "Inspect windows and act on numbered targets",
+        "description": "On supported desktops, use computer_use to inspect controls or select a numbered mark in a screenshot. The runtime checks the original window and target again before clicking. On Windows, choose an installed OCR language to read text from an image."
+      }
+    },
+    "preview": {
+      "th": {
+        "title": "ตรวจคำขอก่อนสั่งงาน",
+        "description": "ใช้ dry_run ตรวจรูปแบบข้อมูล สิทธิ์ และความพร้อมของเครื่องมือ โดยไม่สั่งงานจริง หากคำสั่งบน macOS หรือ Linux มีโปรเซสลูกเปิดช่องส่งผลลัพธ์ค้างไว้ ระบบจะยังตรวจเวลาที่กำหนดไว้"
+      },
+      "en": {
+        "title": "Preview tool requests before running them",
+        "description": "Use dry_run to check the request format, permissions and tool availability without running the action. On macOS and Linux, shell timeouts now cover output streams kept open by child processes."
+      }
+    },
+    "dependencySecurity": {
+      "th": {
+        "title": "อัปเดตความปลอดภัยของ Native Runtime",
+        "description": "อัปเดต serde_json เป็น 1.0.157 ใน Runtime, Desktop, Desktop Preview และ Linux Host เพื่อแก้ช่องโหว่ RUSTSEC-2026-0649, RUSTSEC-2026-0650 และ RUSTSEC-2026-0659 โดยคงการตรวจสอบสิทธิ์และความสมบูรณ์ของแพ็กเกจเดิม"
+      },
+      "en": {
+        "title": "Native dependency security update",
+        "description": "Update serde_json to 1.0.157 across Runtime, Desktop, Desktop Preview and Linux Host to address RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 while retaining existing permission and package-integrity checks."
+      }
+    },
+    "mcpContract": {
+      "th": {
+        "title": "ป้องกัน MCP Tool Schema ไม่ตรงกับ Runtime",
+        "description": "ผูก schema ที่ประกาศกับชนิดคำขอของ handler ทุก native tool ตรวจจับ contract ที่ไม่ตรงกันก่อนประมวลผล และแสดงข้อมูล schema fingerprint กับคำแนะนำให้รีเฟรชการเชื่อมต่อเมื่อ client ยังใช้ schema รุ่นเก่า"
+      },
+      "en": {
+        "title": "Guard native MCP tool contracts against schema drift",
+        "description": "Bind published schemas to native handler input types, reject mismatches before execution, expose a catalog schema fingerprint, and guide clients with stale action schemas to refresh their connection."
+      }
+    }
+  }
+}

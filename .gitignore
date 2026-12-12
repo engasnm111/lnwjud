@@ -77,6 +77,7 @@ credentials.json
 lnwjud-*-logs.txt
 logs/
 diagnostics/
+!native/runtime/src/mcp/diagnostics/
 
 # Scratch & Codebase Dumps
 # Local agent handoffs, screenshots and reproduction evidence (never release source).
@@ -116,6 +117,7 @@ docs/development/*
 !docs/development/OPENAI_TUNNEL_LOCAL_CONTINUITY.md
 !docs/development/PACKAGING_WINDOWS.md
 !docs/development/RELEASE_PROCESS.md
+!docs/development/lnwjud-6.0.8-test-prompt-th.txt
 !docs/development/RELEASE_CHECKLIST.md
 !docs/development/WINDOWS_DEFENDER_FALSE_POSITIVE.md
 !docs/development/SCHEDULED_CONTINUATION_CAPABILITY_EVIDENCE.md

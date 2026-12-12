@@ -91,11 +91,11 @@ describe('cross-platform desktop packaging', () => {
     }
   });
 
-  it('pins Electron 45 alpha.7 and exposes the Windows WER helper in the installed runtime', async () => {
+  it('pins stable Electron 45 and exposes the Windows WER helper in the installed runtime', async () => {
     const desktopPackage = JSON.parse(await readFile(path.join(desktopRoot, 'package.json'), 'utf8')) as {
       devDependencies?: Record<string, string>;
     };
-    expect(desktopPackage.devDependencies?.electron).toBe('45.0.0-alpha.7');
+    expect(desktopPackage.devDependencies?.electron).toBe('45.7.0');
     if (process.platform === 'win32') {
       await access(path.join(desktopRoot, 'node_modules', 'electron', 'dist', 'electron_wer.dll'));
     }

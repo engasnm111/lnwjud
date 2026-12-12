@@ -22,6 +22,8 @@ use crate::{
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const ACTION: &str = "write_file";
 
+pub(crate) mod operations;
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct WriteFile {
@@ -265,6 +267,23 @@ pub(crate) fn write(
     actor: &str,
     request: WriteFile,
 ) -> Result<WrittenFile> {
+    write_checked(store, files, actor, request, WriteAuthority::Single)
+}
+
+enum WriteAuthority {
+    Single,
+    // Only constructed after checking the entire operation, including each
+    // file's old and new hash. No expected hash means the file must be absent.
+    ApprovedSet,
+}
+
+fn write_checked(
+    store: &Store,
+    files: &WorkspaceFiles,
+    actor: &str,
+    request: WriteFile,
+    authority: WriteAuthority,
+) -> Result<WrittenFile> {
     if request.content.len() > MAX_BYTES {
         return Err(RuntimeError::Limit(
             "The file exceeds the text write limit".to_owned(),
@@ -306,6 +325,10 @@ pub(crate) fn write(
         .ok_or_else(|| RuntimeError::Input("Choose a file path".to_owned()))?;
     let directory = files.directory().open_dir(parent)?;
     let observed = current(&directory, Path::new(leaf))?;
+    if matches!(authority, WriteAuthority::ApprovedSet) && expected.is_none() && observed.is_some()
+    {
+        return Err(RuntimeError::Conflict("Destination already exists".into()));
+    }
     if let Some(expected) = expected
         && observed
             .as_ref()
@@ -328,7 +351,8 @@ pub(crate) fn write(
         )
         .optional()?;
     let bypass = crate::store::full_bypass_enabled(&tx, actor)?;
-    if !bypass
+    if matches!(authority, WriteAuthority::Single)
+        && !bypass
         && (request.require_approval
             || protected_path(label)
             || !matches!(profile.as_deref(), Some("balanced" | "full")))

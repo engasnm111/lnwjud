@@ -66,7 +66,7 @@ pub enum RuntimeError {
     NotFound(String),
     #[error("{0}")]
     Denied(String),
-    #[error("Approve this file write in lnwjud and retry with its approval ID")]
+    #[error("Approve this action in lnwjud and retry with its approval ID")]
     ApprovalRequired(String),
     #[error("{0}")]
     Conflict(String),

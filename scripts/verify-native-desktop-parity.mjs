@@ -6,13 +6,14 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { runtimeCatalog, verifyBehavioralCoverage } from './verify-native-evidence.mjs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
 
 const removedIpc = new Set(['getPonytailPolicyContext', 'setWorkspacePonytailMode', 'setGoalPonytailMode']);
-const removedTools = new Set(['ponytail_session', 'read_many_files']);
+const removedTools = new Set(['ponytail_session']);
 
 async function digest(file) {
   const hash = createHash('sha256');
@@ -225,8 +226,7 @@ if (info.version !== version || info.host !== 'tauri' || info.renderer !== 'orig
   throw new Error('The desktop is not the matching native candidate.');
 }
 const ipc = rendererIpcNames(await readFile(new URL('../packages/ipc-contracts/src/index.ts', import.meta.url), 'utf8'));
-const catalog = JSON.parse(await readFile(new URL('../config/native-tool-catalog.json', import.meta.url), 'utf8'));
-const catalogNames = catalog.tools.filter((tool) => tool.scope === 'default' && !removedTools.has(tool.name)).map((tool) => tool.name).sort();
+const catalogNames = runtimeCatalog(runtime).filter(tool => !removedTools.has(tool.name)).map(tool => tool.name).sort();
 const mcp = await runtimeTools(runtime);
 if (JSON.stringify(mcp.names) !== JSON.stringify(catalogNames)) {
   throw new Error('config/native-tool-catalog.json does not match the runtime tools/list contract.');
@@ -257,6 +257,13 @@ if (production) {
   if (desktopResult.functional.length !== desktopResult.invoked.length || mcp.functional.length !== mcp.invoked.length) {
     throw new Error('All live runtime IPC and MCP smoke probes must succeed for production parity.');
   }
+  const directory = dirname(resolve(values.output));
+  const coverage = await verifyBehavioralCoverage(directory, runtime);
+  assert.deepEqual(coverage, JSON.parse(await readFile(join(directory, 'mcp-coverage.json'), 'utf8')));
+  assert.deepEqual(coverage.passed, catalogNames);
+  assert.equal(coverage.sourceCommit, sourceCommit);
+  assert.equal(coverage.runtimeSha256, runtimeSha256);
+  assert.equal(coverage.sourceDirty, false);
   const evidence = {
     schemaVersion: 1,
     releaseParity: true,
@@ -279,7 +286,9 @@ if (production) {
     publicMcp: {
       required: catalogNames,
       schemaCovered: catalogNames,
-      verified: catalogNames,
+      verified: Object.keys(coverage.coverage).sort(),
+      behavioralReports: coverage.reports,
+      limitations: coverage.limitations,
       invoked: mcp.invoked,
       respondedWithoutError: mcp.functional,
     },

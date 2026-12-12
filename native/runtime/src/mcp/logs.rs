@@ -1,10 +1,10 @@
-use rmcp::model::Tool;
+use crate::mcp::ToolContract;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{Empty, McpHost, decode, schema_tool};
+use super::{Empty, McpHost, decode_tool, schema_tool};
 use crate::{Result, RuntimeError};
 
 #[derive(Deserialize, JsonSchema)]
@@ -21,7 +21,7 @@ struct Query {
     result_code: Option<String>,
 }
 
-pub(super) fn tools() -> [Tool; 2] {
+pub(super) fn tools() -> [ToolContract; 2] {
     [
         schema_tool::<Empty>(
             "live_logs_status",
@@ -63,7 +63,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
     }
     events.sort_unstable_by_key(|(timestamp, _)| *timestamp);
     if name == "live_logs_status" {
-        let _: Empty = decode(arguments)?;
+        let _: Empty = decode_tool(name, arguments)?;
         let bytes = events
             .iter()
             .map(|(_, event)| event.to_string().len() + 1)
@@ -75,7 +75,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             "boundedReadBytes": 4 * 1024 * 1024, "truncatedByTailWindow": truncated,
         }));
     }
-    let input: Query = decode(arguments)?;
+    let input: Query = decode_tool(name, arguments)?;
     host.check_workspace(input.workspace_id.as_deref())?;
     let tool = input.tool_name.or(input.tool);
     let correlation = input.correlation_id.or(input.call_id).or(input.trace_id);

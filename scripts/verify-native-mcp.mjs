@@ -133,6 +133,18 @@ try {
           assert.notEqual(restored.checkpointId, edited.checkpointId);
           assert.equal(await readFile(join(workspace, 'approved.md'), 'utf8'), args.content);
           observeTools('write_file', 'edit_file', 'list_checkpoints', 'restore_checkpoint');
+          await verifyFileOperations(call, desktopRequest, project.id, workspace, accepted.structuredContent.operationId);
+          const repair = await call('self_heal_plan',{workspaceId:project.id});
+          assert.equal(repair.action,'workspace_index',JSON.stringify(repair));
+          const repairArgs = {workspaceId:project.id,planSha256:repair.planSha256,userConfirmed:true};
+          const repairPending = await call('self_heal_apply',repairArgs);
+          assert.equal(repairPending.error.code,'APPROVAL_REQUIRED');
+          const repairApproval = repairPending.error.approvalId;
+          await desktopRequest('decideApproval',{approvalId:repairApproval,allow:true});
+          const fixed = await call('self_heal_apply',{...repairArgs,approvalId:repairApproval});
+          assert.equal(fixed.repaired,true,JSON.stringify(fixed));
+          assert.equal((await call('self_heal_plan',{workspaceId:project.id})).action,'none');
+          observeTools('self_heal_plan','self_heal_apply');
           if (verifyWindowsEngineering) {
             disconnectedJob = await verifyContainedJob(send, desktopProfile, workspace, project.id);
           }
@@ -626,7 +638,7 @@ async function verifyTools(request) {
   const listing = await request('tools/list', {});
   assert.ok(listing.tools.some((tool) => tool.name === 'read_file'));
   assert.ok(listing.tools.some((tool) => tool.name === 'read_files'));
-  assert.ok(!listing.tools.some((tool) => tool.name === 'read_many_files'));
+  assert.equal(listing.tools.find(tool => tool.name==='read_many_files').inputSchema.properties.files.maxItems,500);
   const workspaces = await request('tools/call', { name: 'workspace_list', arguments: {} });
   assert.equal(workspaces.isError, false, JSON.stringify(workspaces));
   assert.ok(workspaces.structuredContent, JSON.stringify(workspaces));
@@ -694,6 +706,7 @@ async function verifyTools(request) {
   assert.equal(compatibility.structuredContent.completeness, 'partial');
   assert.equal(compatibility.structuredContent.totalFiles, 2);
   assert.equal(compatibility.structuredContent.failedFiles, 1);
+  observeTools('read_many_files');
   assert.equal(compatibility.structuredContent.observations[0].state, 'complete');
   const strict = await request('tools/call', {
     name: 'read_files',
@@ -714,9 +727,15 @@ async function verifyTools(request) {
       assert.equal(result.isError, false, JSON.stringify(result));
       return result.structuredContent;
     });
-  assert.ok(!listing.tools.some(tool => tool.name.startsWith('workspace_writer_lease_')));
-  for (const name of ['write_file', 'edit_file', 'restore_checkpoint']) {
-    assert.equal(Object.hasOwn(listing.tools.find(tool => tool.name === name).inputSchema.properties, 'writerLease'), false);
+  for (const tool of listing.tools) {
+    assert.doesNotMatch(tool.name, /writer_lease/);
+    assert.doesNotMatch(JSON.stringify(tool.inputSchema), /"(?:writerLease|writer_lease|leaseToken|leaseId)"/i, tool.name);
+  }
+  for (const operation of ['acquire','renew','status','release']) {
+    const name = 'workspace_writer_lease_' + operation;
+    assert.equal((await observe('dry_run', {tool:name,input:{workspaceId:workspace.id}})).decision, 'deny');
+    const missing = await request('tools/call', {name, arguments:{workspaceId:workspace.id}});
+    assert.equal(missing.isError, true, name);
   }
   const available = await observe('tool_search', { query: 'read_file', topK: 3, reranker: 'local' });
   assert.equal(available.rankedCandidates[0].name, 'read_file');
@@ -729,6 +748,40 @@ async function verifyTools(request) {
   const permission = await observe('permission_check', { tool: 'read_file', input: { path: 'fixture.txt' } });
   assert.equal(permission.decision, 'allow');
   assert.equal(permission.sideEffectsStarted, false);
+  const preview = await observe('dry_run', { tool: 'read_file', input: { path: 'fixture.txt' } });
+  assert.equal(preview.validInput, true);
+  assert.equal(preview.decision, 'allow');
+  assert.equal(preview.sideEffectsStarted, false);
+  const invalid = await observe('dry_run', { tool: 'read_file', input: {} });
+  assert.equal(invalid.validInput, false);
+  assert.equal(invalid.decision, 'deny');
+  observeTools('dry_run');
+  // Exercise the actual decoder for each available desktop action without
+  // taking screenshots, synthesizing input or changing the focused window.
+  for (const [name, args] of Object.entries({
+    accessibility: { action: 'find_element' },
+    input_event: { operation: 'status', expected_window_id: '0' },
+    vision: { action: 'capture_region', region: { x: 0, y: 0, width: -1, height: 1 } },
+    window: { operation: 'get_active', timeout_seconds: -1 },
+    computer_use: { action: 'inspect', max_items: 0 },
+    vision_annotated_capture: { max_marks: 0 },
+    ui_target_action: { action: 'read_value' },
+    capture_screenshot: { window_id: '0' },
+    capture_ui_state: { window_id: '0' },
+    visual_context: { window_id: '0' },
+    layout_metadata: { window_id: '0' },
+    form_context: { window_id: '0' },
+    debug_ui: { window_id: '0' },
+  })) {
+    if (!listing.tools.some(tool => tool.name === name)) continue;
+    const check = await observe('dry_run', { tool: name, input: args });
+    assert.equal(check.validInput, false, name);
+    assert.equal(check.decision, 'deny', name);
+    const refused = await search(name, args);
+    assert.equal(refused.isError, true, name);
+    assert.equal(refused.structuredContent.error.code, 'INVALID_INPUT', name);
+    observeTools(name);
+  }
   const failedRead = await observe('live_logs_query', {
     workspaceId: workspace.id, toolName: 'read_file', phase: 'completed',
     resultCode: 'PATH_OUTSIDE_WORKSPACE', limit: 10,
@@ -747,6 +800,48 @@ async function verifyTools(request) {
     'git_status', 'git_diff', 'git_log', 'engineering_prepare_task', 'read_files',
     'tool_search', 'tool_describe', 'permission_check', 'permission_profile', 'live_logs_query',
     'read_file_page', 'read_file_page_continue');
+}
+
+async function verifyFileOperations(call, desktopRequest, workspaceId, workspace, operationId) {
+  const read = async (name, args = {}) => {
+    const value = await call(name, {workspaceId, ...args});
+    assert.ok(!value.error, JSON.stringify(value.error));
+    observeTools(name);
+    return value;
+  };
+  const approve = async (name, args) => {
+    const pending = await call(name, {workspaceId, ...args});
+    assert.equal(pending.error?.code, 'APPROVAL_REQUIRED', JSON.stringify(pending));
+    const approvalId = pending.error.approvalId;
+    await desktopRequest('decideApproval', {approvalId, allow: true});
+    if (name === 'apply_patch') {
+      const changed = await call(name, {workspaceId, files: [{path:'copy.md',content:'changed'}], approvalId});
+      assert.equal(changed.error.code, 'PERMISSION_DENIED');
+      await assert.rejects(readFile(join(workspace,'copy.md')), {code:'ENOENT'});
+    }
+    return read(name, {...args, approvalId});
+  };
+  assert.equal((await read('write_file_status', {operationId})).resultCode, 'SUCCESS');
+  assert.equal((await read('workspace_path_preflight', {path:'approved.md'})).kind, 'file');
+  const patched = await approve('apply_patch', {files: [
+    {path:'patch-a.md',content:'ตัวอย่าง'}, {path:'patch-b.md',content:'test'}
+  ]});
+  assert.equal(patched.files.length, 2);
+  await approve('copy_file', {sourcePath:'patch-a.md',destinationPath:'copy.md'});
+  await approve('move_file', {sourcePath:'copy.md',destinationPath:'moved.md'});
+  await assert.rejects(readFile(join(workspace,'copy.md')), {code:'ENOENT'});
+  assert.equal(await readFile(join(workspace,'moved.md'),'utf8'), 'ตัวอย่าง');
+  const {recoveryId} = await approve('delete_file', {path:'moved.md',userConfirmed:true});
+  await assert.rejects(readFile(join(workspace,'moved.md')), {code:'ENOENT'});
+  assert.ok((await read('list_recovery_items')).items.some(item=>item.recoveryId===recoveryId));
+  assert.equal((await read('recovery_status')).items.find(item=>item.recoveryId===recoveryId).status,'restorable');
+  await approve('restore_deleted_file', {recoveryId,userConfirmed:true});
+  assert.equal(await readFile(join(workspace,'moved.md'),'utf8'), 'ตัวอย่าง');
+  const refused = await call('restore_deleted_file',{workspaceId,recoveryId,userConfirmed:true});
+  assert.equal(refused.error.code,'CONFLICT');
+  for (const path of ['../outside.txt','.env','.git/config']) {
+    assert.ok((await call('delete_file',{workspaceId,path,userConfirmed:true})).error);
+  }
 }
 
 async function verifyGoal(request, workspaceId) {

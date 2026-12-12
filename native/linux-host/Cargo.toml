@@ -8,7 +8,7 @@ description = "Bounded protocol host for lnwjud Linux native providers"
 [dependencies]
 base64 = "0.22.1"
 png = "0.17.16"
-serde_json = "1.0.145"
+serde_json = "1.0.157"
 x11rb = { version = "0.14.0", default-features = false, features = ["xtest"] }
 
 [[bin]]

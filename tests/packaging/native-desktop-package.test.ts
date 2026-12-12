@@ -39,12 +39,27 @@ const proof = {
     verified: ['getToolCatalog', 'getDashboard'],
   },
   publicMcp: {
-    required: ['workspace_info', 'codex_fixture'],
-    verified: ['workspace_info', 'codex_fixture'],
+    required: ['workspace_info', 'read_many_files', 'codex_fixture'],
+    verified: ['workspace_info', 'read_many_files', 'codex_fixture'],
   },
 };
 
 describe('native desktop packaging gate', () => {
+  it('requires the embedded Windows tools even on a non-Windows collector and rejects partial provider groups', () => {
+    const native = { ...contracts, nativeCatalog: { schemaVersion: 1, tools: [
+      { name: 'workspace_info', scope: 'default' },
+      { name: 'vision', scope: 'desktop' },
+      { name: 'window', scope: 'desktop' },
+    ] } };
+    const check = (target: string, ...names: string[]): (() => void) => () => verifyParityEvidence({
+      ...proof, target, publicMcp: { required: names, verified: names },
+    }, buildInfo, binaries, native);
+    expect(check('win32-x64', 'workspace_info')).toThrow('full retained public MCP');
+    expect(check('linux-x64', 'workspace_info', 'window')).toThrow('full retained public MCP');
+    expect(check('linux-x64', 'workspace_info')).not.toThrow();
+    expect(check('win32-x64', 'workspace_info', 'vision', 'window')).not.toThrow();
+  });
+
   it('reserves packages with incomplete parity for isolated fixtures', () => {
     const partial = { ...buildInfo, releaseReady: false };
     expect(() => verifyBuildInfo(partial, partial.version)).toThrow('has not passed release parity');

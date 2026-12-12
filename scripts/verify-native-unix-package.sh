@@ -45,6 +45,31 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$work/packages" "$work/extracted"
 
+verify_desktop_helper() {
+    node --input-type=module - "$1" "$2" <<'EOF'
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {lstatSync, readFileSync} from 'node:fs';
+const [helper, manifest] = process.argv.slice(2);
+for (const path of [helper, manifest]) {
+    const stat = lstatSync(path);
+    assert(stat.isFile() && !(stat.mode & 0o6022));
+}
+const expected = readFileSync(manifest, 'utf8');
+const actual = createHash('sha256').update(readFileSync(helper)).digest('hex');
+assert.equal(expected, actual + '\n');
+const id = 'packaged-window-status';
+const input = JSON.stringify({id, operation: 'window', input: {operation: 'status'}}) + '\n';
+const probe = spawnSync(helper, [], {input, encoding: 'utf8', timeout: 15000, maxBuffer: 65536});
+assert.equal(probe.status, 0);
+const reply = JSON.parse(probe.stdout);
+assert.equal(reply.id, id);
+assert.equal(reply.ok, true);
+assert.equal(typeof reply.value.available, 'boolean');
+EOF
+}
+
 fetch_legacy_package() {
     local name=$1
     local release="$work/legacy-release.json"
@@ -105,6 +130,7 @@ case "$(uname -s)" in
         install="$work/extracted/opt/lnwjud"
         cmp "$runtime" "$install/lnwjud-runtime"
         cmp "$desktop" "$install/lnwjud"
+        verify_desktop_helper "$install/lnwjud-linux-host" "$install/lnwjud-linux-host.sha256"
         test "$(readlink "$work/extracted/usr/bin/lnwjud")" = /opt/lnwjud/lnwjud
         test "$(readlink "$work/extracted/usr/bin/lnwjud-runtime")" = /opt/lnwjud/lnwjud-runtime
         test "$(readlink "$work/extracted/usr/bin/lnwjud-mcp-stdio")" = /opt/lnwjud/lnwjud-mcp-stdio
@@ -174,6 +200,7 @@ case "$(uname -s)" in
         appdir="$work/appimage/squashfs-root"
         cmp "$runtime" "$appdir/usr/bin/lnwjud-runtime"
         cmp "$desktop" "$appdir/usr/bin/lnwjud"
+        verify_desktop_helper "$appdir/usr/bin/lnwjud-linux-host" "$appdir/usr/bin/lnwjud-linux-host.sha256"
         test -s "$appdir/usr/share/licenses/lnwjud/LICENSE-lnwjud.txt"
         test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$image" --mcp-stdio --version)" = "lnwjud-runtime $version"
         APPIMAGE_EXTRACT_AND_RUN=1 dbus-run-session -- xvfb-run -a node "$project/scripts/verify-native-desktop-candidate.mjs" \
@@ -192,6 +219,8 @@ case "$(uname -s)" in
         codesign --verify --deep --strict "$app"
         codesign -dv "$app" 2>&1 | grep -Eq 'flags=[^ ]*\([^)]*runtime[^)]*\)'
         codesign -dv "$app/Contents/MacOS/lnwjud-runtime" 2>&1 | grep -Eq 'flags=[^ ]*\([^)]*runtime[^)]*\)'
+        codesign -dv "$app/Contents/MacOS/lnwjud-macos-host" 2>&1 | grep -Eq 'flags=[^ ]*\([^)]*runtime[^)]*\)'
+        verify_desktop_helper "$app/Contents/MacOS/lnwjud-macos-host" "$app/Contents/Resources/lnwjud-macos-host.sha256"
         test "$("$app/Contents/Resources/lnwjud-mcp-stdio" --version)" = "lnwjud-runtime $version"
         test -s "$app/Contents/Resources/LICENSE-lnwjud.txt"
         mkdir "$work/mount"
@@ -202,6 +231,8 @@ case "$(uname -s)" in
         cmp "$app/Contents/Info.plist" "$mountedApp/Contents/Info.plist"
         cmp "$app/Contents/MacOS/lnwjud" "$mountedApp/Contents/MacOS/lnwjud"
         cmp "$app/Contents/MacOS/lnwjud-runtime" "$mountedApp/Contents/MacOS/lnwjud-runtime"
+        cmp "$app/Contents/MacOS/lnwjud-macos-host" "$mountedApp/Contents/MacOS/lnwjud-macos-host"
+        cmp "$app/Contents/Resources/lnwjud-macos-host.sha256" "$mountedApp/Contents/Resources/lnwjud-macos-host.sha256"
         mkdir "$work/Applications"
         installedApp="$work/Applications/lnwjud.app"
         if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
