@@ -1,6 +1,6 @@
 # lnwjud — สรุปความสามารถทั้งหมด
 
-เอกสารนี้อธิบายความสามารถของรุ่น 5.x ที่เผยแพร่แล้วและชุดอ้างอิง TypeScript ใน source `v6.0.7` สำหรับตรวจความเข้ากันได้ ชุดอ้างอิงมีทั้งหมด 285 definitions; advertise 273 tools โดยปริยายก่อนใช้ per-tool override และครบ 285 tools เมื่อเปิด Codex delegation กับ Agent Swarm
+เอกสารนี้อธิบายความสามารถของรุ่น 5.x ที่เผยแพร่แล้วและชุดอ้างอิง TypeScript ใน source `v6.0.8` สำหรับตรวจความเข้ากันได้ ชุดอ้างอิงมีทั้งหมด 285 definitions; advertise 273 tools โดยปริยายก่อนใช้ per-tool override และครบ 285 tools เมื่อเปิด Codex delegation กับ Agent Swarm
 ขอบเขต: ความสามารถของ gateway, MCP tools, การเชื่อมต่อ AI, สิทธิ์, Live Logs และข้อจำกัดในการใช้งาน
 เอกสารนี้ถูกติดตามใน repository และต้องสอดคล้องกับ source, runtime contract และ release ปัจจุบัน
 

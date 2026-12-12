@@ -54,7 +54,7 @@ and returns the response without opening a public inbound port on the host.
 
 ## Current published version: v6.0.7
 
-## Current source version: v6.0.7
+## Current source version: v6.0.8
 
 The Rust desktop uses Tauri and the original React renderer. Desktop and direct STDIO open the same Rust-managed profile. The native runtime advertises 76 core MCP tools; the 285-tool TypeScript compatibility inventory later in this document reflects the current source after removing ECC/Ponytail and Workspace Writer Lease; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows installs verified clean startup, 5.x profile staging, the Rust MCP launcher, and restoration of the previous launchers on rollback. The Rust runtime keeps manual dependency paths and verifies downloads for tunnel dependencies selected in Auto mode. Production Setup requires verified coverage of the retained desktop and MCP behavior. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 
@@ -389,8 +389,8 @@ With Full Bypass OFF, the **AI Destructive Actions** setting is deliberately nar
 The canonical `scripts/package-windows.ps1` wrapper for the current native Windows source writes these files by default:
 
 ```text
-apps/desktop/dist/installers/lnwjud-Setup-6.0.7.exe
-apps/desktop/dist/installers/lnwjud-Portable-6.0.7.exe
+apps/desktop/dist/installers/lnwjud-Setup-6.0.8.exe
+apps/desktop/dist/installers/lnwjud-Portable-6.0.8.exe
 ```
 
 See [Windows packaging](docs/development/PACKAGING_WINDOWS.md) for prerequisites and the supported production and local-development commands.
