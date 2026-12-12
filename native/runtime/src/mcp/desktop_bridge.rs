@@ -250,16 +250,13 @@ fn exchange(
             // leader unreaped until this signal, so its ID cannot be reused.
             // SAFETY: this child was spawned as leader of its own process group.
             let signalled = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-            if signalled < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            if signalled < 0
+                && crate::shell::check_signal_error(&mut child, std::io::Error::last_os_error())
+                    .is_err()
             {
-                // The last process may have exited after producing the final
-                // byte. A dead group can no longer receive a signal on Darwin.
-                // Do not replace the protocol error if exit is already proven.
-                if child.try_wait()?.is_none() {
-                    let _ = child.kill();
-                    child.wait()?;
-                    return Err(RuntimeError::Unavailable);
-                }
+                let _ = child.kill();
+                child.wait()?;
+                return Err(RuntimeError::Unavailable);
             }
         }
         child.wait()?;

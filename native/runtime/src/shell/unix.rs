@@ -134,6 +134,26 @@ fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitSta
     }
 }
 
+// Darwin excludes zombies when signalling a process group. If only the
+// unreaped leader remains, killpg can return EPERM. Accept that case only
+// with independent proof that the child exited and the group is now absent.
+pub(crate) fn check_signal_error(child: &mut Child, error: io::Error) -> io::Result<()> {
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => return Ok(()),
+        Some(libc::EPERM) if child.try_wait()?.is_some() => {
+            // SAFETY: signal 0 checks existence only. The PID can be reused
+            // after try_wait, so never send a real signal here or afterwards.
+            if unsafe { libc::killpg(child.id() as libc::pid_t, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    Err(error)
+}
+
 fn stop_group(child: &mut Child) -> io::Result<()> {
     let pid = child.id() as libc::pid_t;
     if pid <= 1 {
@@ -148,10 +168,7 @@ fn stop_group(child: &mut Child) -> io::Result<()> {
     }
     // SAFETY: setsid made this unreaped child the private group leader.
     if unsafe { libc::killpg(pid, libc::SIGKILL) } == -1 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
-        }
+        check_signal_error(child, io::Error::last_os_error())?;
     }
     if wait_until(child, Instant::now() + Duration::from_millis(500))?.is_none() {
         return Err(io::Error::new(
@@ -160,4 +177,46 @@ fn stop_group(child: &mut Child) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exited_group_leader_is_reaped_before_checking_for_remaining_members() -> io::Result<()> {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .process_group(0)
+            .spawn()?;
+        // SAFETY: wait for this child's exit without releasing its process ID.
+        let mut info = MaybeUninit::<libc::siginfo_t>::uninit();
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        } == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        check_signal_error(&mut child, io::Error::from_raw_os_error(libc::EPERM))?;
+        assert_eq!(child.wait()?.code(), Some(7));
+        Ok(())
+    }
+
+    #[test]
+    fn permission_errors_never_hide_an_active_group() -> io::Result<()> {
+        let mut child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let result = check_signal_error(&mut child, io::Error::from_raw_os_error(libc::EPERM));
+        drop(child.stdin.take());
+        child.wait()?;
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        Ok(())
+    }
 }

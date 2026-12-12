@@ -17,6 +17,8 @@ use crate::{Result, RuntimeError, files::WorkspaceFiles};
 
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+pub(crate) use unix::check_signal_error;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 14_400_000;
