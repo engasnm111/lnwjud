@@ -170,6 +170,7 @@ internal static class WindowsContainmentServiceInstaller
         var installRoot = ValidateImagePath(imagePath, programFiles);
         EnsureNoReparsePoints(imagePath);
         VerifyProtectedAncestors(installRoot, programFiles);
+        WindowsContainmentService.PreflightStore(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
         SecureInstalledImage(installRoot, imagePath);
         VerifyPackageManifest(imagePath);
 

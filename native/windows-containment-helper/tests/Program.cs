@@ -514,6 +514,51 @@ internal static class NativeTests
             || Program.ServiceSetupFailureReason("service-install-v6", new IOException("SERVICE_INSTALL_BAD;C:\\private\\secret")) != "SERVICE_INSTALL_UNEXPECTED"
             || Program.ServiceSetupFailureReason("service", new IOException("SERVICE_INSTALL_ACL_UNTRUSTED")) is not null)
             throw new Exception("Versioned service diagnostic contract is invalid");
+        TestServiceStorePreflight();
+    }
+
+    private static void TestServiceStorePreflight()
+    {
+        var security = new DirectorySecurity();
+        security.SetSecurityDescriptorSddlForm("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        var trusted = security.GetSecurityDescriptorBinaryForm();
+        WindowsContainmentService.EnsureStoreAcl(security);
+        if (!trusted.AsSpan().SequenceEqual(security.GetSecurityDescriptorBinaryForm()))
+            throw new Exception("Validation changed a protected store descriptor");
+        var user = WindowsIdentity.GetCurrent().User ?? throw new Exception("Missing interactive user SID");
+        security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        ExpectFailure<IOException>(() => WindowsContainmentService.EnsureStoreAcl(security), "SERVICE_STORE_WRITE_ACL_REFUSED");
+
+        var root = Directory.CreateTempSubdirectory("lnwjud-store-preflight-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "lnwjud-containment");
+            WindowsContainmentService.PreflightStore(root.FullName);
+            if (Directory.Exists(path)) throw new Exception("Preflight created the service store");
+            var store = Directory.CreateDirectory(path);
+            var marker = Path.Combine(path, "attempts.json");
+            File.WriteAllText(marker, "untrusted fixture data");
+            var acl = store.GetAccessControl();
+            acl.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow));
+            store.SetAccessControl(acl);
+            var before = store.GetAccessControl().GetSecurityDescriptorBinaryForm();
+            try
+            {
+                WindowsContainmentService.PreflightStore(root.FullName);
+                throw new Exception("Preflight accepted a user-writable store");
+            }
+            catch (IOException failure)
+            {
+                foreach (var verb in new[] { "service-install", "service-install-v6" })
+                    if (Program.ServiceSetupFailureReason(verb, failure) != "SERVICE_INSTALL_STORE_UNSAFE")
+                        throw new Exception("Store refusal lost its installer diagnostic");
+            }
+            if (!before.AsSpan().SequenceEqual(store.GetAccessControl().GetSecurityDescriptorBinaryForm())
+                || File.ReadAllText(marker) != "untrusted fixture data")
+                throw new Exception("Preflight changed the existing store");
+        }
+        finally { root.Delete(true); }
     }
 
     private static void TestServiceStoreCreation(string root)

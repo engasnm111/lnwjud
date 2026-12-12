@@ -1,6 +1,9 @@
 ; Included only by real Desktop Setup. A shared service belongs to the machine,
 ; independently of every per-user app and its user-writable rollback receipt.
 !include "WordFunc.nsh"
+!include "StrFunc.nsh"
+${StrStr}
+!define SERVICE_STORE_UNSAFE 1336 ; ERROR_INVALID_ACL, also returned by the elevated child
 !define SHARED_SERVICE_KEY "SOFTWARE\lnwjud\SharedContainment"
 !define SERVICE_REGISTRATION "SYSTEM\CurrentControlSet\Services\LnwjudContainment"
 !define INSTALL_SHARED "/S /install-shared-containment"
@@ -9,6 +12,14 @@ Var ServiceAction
 Var SharedRoot
 Var MachinePrograms
 Var ServiceStage
+
+Function ClassifyServiceFailure
+  StrCpy $ServiceResult "5"
+  ${StrStr} $2 $1 "(SERVICE_INSTALL_STORE_UNSAFE)"
+  ${If} $2 != ""
+    StrCpy $ServiceResult "${SERVICE_STORE_UNSAFE}"
+  ${EndIf}
+FunctionEnd
 
 Function SelectContainmentMode
   StrCpy $ServiceMode "none"
@@ -171,7 +182,10 @@ Function ConfigureSharedService
     nsExec::ExecToStack '"$ServiceStage\lnwjud-runtime.exe" --install-windows-containment "$SharedRoot" --containment-source "$ServiceStage"'
     Pop $0
     Pop $1
-    StrCmp $0 "0" 0 cleanup
+    ${If} $0 != "0"
+      Call ClassifyServiceFailure
+      Goto cleanup
+    ${EndIf}
     ClearErrors
     WriteRegStr HKLM "${SHARED_SERVICE_KEY}" "Version" "${WIN_VERSION}"
     IfErrors cleanup
