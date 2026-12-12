@@ -76,9 +76,9 @@ describe('Windows Setup uninstall', () => {
     // already gone, leaving no way to close the application and retry.
     ordered(uninstall, [
       '--check-windows-install-idle',
+      '--prune-windows-release',
       '--restore-windows-stdio',
       '--remove-windows-desktop-payload',
-      '--prune-windows-release',
       'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "lnwjud"',
       '!insertmacro Rollback',
     ]);

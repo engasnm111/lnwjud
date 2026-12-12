@@ -63,7 +63,7 @@ function Run-Installer([string] $Executable, [string] $Arguments = '/S') {
 }
 
 
-function Run-Uninstaller {
+function Run-Uninstaller([int] $ExpectedExitCode = 0) {
     # NSIS normally starts a temporary copy and the initial process can report
     # success before that copy fails. Use our own fixture-local copy plus _?=
     # to wait for the actual uninstall and observe its real exit code.
@@ -74,7 +74,7 @@ function Run-Uninstaller {
     try {
         # _?= must be last and unquoted, including a fixture path with spaces.
         $run = Start-Process -FilePath $copy -WindowStyle Hidden -ArgumentList "/S _?=$install" -Wait -PassThru
-        Require ($run.ExitCode -eq 0) "Uninstaller exited $($run.ExitCode): $original"
+        Require ($run.ExitCode -eq $ExpectedExitCode) "Uninstaller exited $($run.ExitCode), expected ${ExpectedExitCode}: $original"
     } finally {
         if ($run) { $run.Dispose() }
         Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
@@ -216,6 +216,22 @@ function Verify-InstalledPayload($Package, [string] $Release) {
     }
 }
 
+function New-SupersededReleaseFixture([string] $Release, [string] $ReleaseId) {
+    $slot = Join-Path (Split-Path -Parent $Release) $ReleaseId
+    New-Item -ItemType Directory -Path $slot | Out-Null
+    Copy-Item -LiteralPath (Join-Path $Release 'desktop-manifest.json') -Destination $slot
+    Copy-Item -LiteralPath (Join-Path $Release 'desktop') -Destination $slot -Recurse
+    Require (Test-Path -LiteralPath (Join-Path $slot 'desktop/lnwjud.exe') -PathType Leaf) 'Missing superseded desktop fixture.'
+    Set-Content -LiteralPath (Join-Path $slot 'desktop/local-user-note.txt') -Value 'Keep this note' -Encoding ascii
+    return $slot
+}
+
+function Assert-SupersededReleaseCleanup([string] $Slot) {
+    Require (-not (Test-Path -LiteralPath (Join-Path $Slot 'desktop/lnwjud.exe'))) "Superseded desktop executable survived in $Slot."
+    Require (-not (Test-Path -LiteralPath (Join-Path $Slot 'desktop-manifest.json'))) "Superseded manifest survived in $Slot."
+    Require ((Get-Content -LiteralPath (Join-Path $Slot 'desktop/local-user-note.txt')) -ceq 'Keep this note') "Cleanup changed a user file in $Slot."
+}
+
 function Verify-RunningInstallationGuard([string] $Setup, [switch] $Late) {
     $heldRuntime = Join-Path $install 'lnwjud-mcp-stdio.exe'
     $guardProfile = Join-Path $evidence 'running guard profile'
@@ -346,7 +362,11 @@ try {
 
         # The same installer must preserve an explicit opt-out on later silent
         # updates, even when an earlier interrupted attempt left staging links.
+        if ($DesktopDirectory) {
+            $upgradeSlot = New-SupersededReleaseFixture $release '6.0.6-111111111111-222222222222'
+        }
         Run-Installer $package.setup '/S /desktopshortcut=0 /startmenushortcut=0'
+        if ($DesktopDirectory) { Assert-SupersededReleaseCleanup $upgradeSlot }
         Require (-not (Test-Path -LiteralPath $desktopShortcut)) 'Desktop opt-out did not remove its installed shortcut.'
         Require (-not (Test-Path -LiteralPath $shortcut)) 'Start Menu opt-out did not remove its installed shortcut.'
         Set-Content -LiteralPath (Join-Path $desktopFolder 'lnwjud-native-pending.lnk') -Value 'stale Setup staging link' -Encoding ascii
@@ -403,7 +423,26 @@ process.stdout.write(result.stdout);
         Require ($LASTEXITCODE -eq 0 -and $snapshot.value.version -ceq $package.version) 'The clean runtime version does not match.'
         Require ($snapshot.value.workspaces.Count -eq 0) 'A clean launch imported a workspace without selecting a profile.'
         Require (@($snapshot.value.optionalProviders | Where-Object enabled).Count -eq 0) 'Fresh setup enabled an optional provider.'
+        if ($DesktopDirectory) {
+            $uninstallSlot = New-SupersededReleaseFixture $release '6.0.7-333333333333-444444444444'
+            $lock = [IO.File]::OpenRead((Join-Path $uninstallSlot 'desktop/lnwjud.exe'))
+            try {
+                Run-Uninstaller -ExpectedExitCode 5
+                Verify-InstalledPayload $package $release
+                Require (Test-Path -LiteralPath (Join-Path $uninstallSlot 'desktop-manifest.json') -PathType Leaf) 'Blocked uninstall lost the inventory required for retry.'
+                Require (Test-Path -LiteralPath $stdioLauncher) 'Blocked uninstall removed the active MCP launcher.'
+                $registered = $registry.OpenSubKey($uninstallKey)
+                Require ($null -ne $registered) 'Blocked uninstall removed the Windows registration.'
+                $registered.Dispose()
+            } finally {
+                $lock.Dispose()
+            }
+        }
         Run-Uninstaller
+        if ($DesktopDirectory) {
+            Assert-SupersededReleaseCleanup $upgradeSlot
+            Assert-SupersededReleaseCleanup $uninstallSlot
+        }
         $staleRegistration = $registry.OpenSubKey($uninstallKey)
         Require ($null -eq $staleRegistration) 'Clean uninstall left a Windows registration.'
         Require (-not (Test-Path -LiteralPath $stdioLauncher)) 'Clean uninstall left the MCP launcher.'

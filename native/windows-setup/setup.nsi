@@ -1137,11 +1137,11 @@ Section "Install lnwjud"
       ; a user kept in `desktop\` alone. A locked file only postpones the
       ; cleanup: the listing below still removes what it owns, and the next
       ; activation retries the payload.
-      nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --prune-windows-release "$INSTDIR" --release-id $5'
+      IfFileExists "$INSTDIR\native\releases\$5\desktop-manifest.json" 0 prune_slots_pruned
+      nsExec::ExecToLog '"$PLUGINSDIR\payload\lnwjud-runtime.exe" --prune-windows-release "$INSTDIR" --release-id "$5"'
       Pop $0
-      Pop $1
       StrCmp $0 "0" prune_slots_pruned
-        !insertmacro SetupTrace "prune-windows-release $5 exit code $0: $1"
+        !insertmacro SetupTrace "prune-windows-release $5 exit code $0"
       prune_slots_pruned:
       !insertmacro RemoveSlotPayload "$INSTDIR\native\releases\$5"
       prune_slots_next:
@@ -1267,6 +1267,26 @@ Section "Uninstall"
   nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --check-windows-install-idle "$INSTDIR"'
   Pop $0
   StrCmp $0 "0" 0 rollback_failed
+  !ifdef DESKTOP_PAYLOAD
+    ; A locked old release must leave the active desktop, launcher and service usable.
+    FindFirst $4 $5 "$INSTDIR\native\releases\*.*"
+    desktop_cleanup_slots:
+      StrCmp $5 "" desktop_cleanup_slots_done
+      StrCmp $5 "." desktop_cleanup_slots_next
+      StrCmp $5 ".." desktop_cleanup_slots_next
+      StrCmp $5 "${RELEASE_ID}" desktop_cleanup_slots_next
+      IfFileExists "$INSTDIR\native\releases\$5\desktop-manifest.json" 0 desktop_cleanup_slots_next
+      nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --prune-windows-release "$INSTDIR" --release-id "$5"'
+      Pop $0
+      StrCmp $0 "0" desktop_cleanup_slots_next
+      FindClose $4
+      Goto rollback_failed
+      desktop_cleanup_slots_next:
+      FindNext $4 $5
+      Goto desktop_cleanup_slots
+    desktop_cleanup_slots_done:
+    FindClose $4
+  !endif
   nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --restore-windows-stdio "$INSTDIR"'
   Pop $0
   StrCmp $0 "0" 0 rollback_failed
@@ -1300,25 +1320,6 @@ Section "Uninstall"
     Pop $0
     StrCmp $0 "0" 0 rollback_failed
     desktop_cleanup_done:
-    ; Superseded slots keep their own payload manifests, and the active runtime
-    ; is still on disk, so each one is verified before the sweep deletes that
-    ; runtime image. A locked file aborts here, while Apps & Features still
-    ; lists the product and the user can close the application and retry.
-    FindFirst $4 $5 "$INSTDIR\native\releases\*.*"
-    desktop_cleanup_slots:
-      StrCmp $5 "" desktop_cleanup_slots_done
-      StrCmp $5 "." desktop_cleanup_slots_next
-      StrCmp $5 ".." desktop_cleanup_slots_next
-      StrCmp $5 "${RELEASE_ID}" desktop_cleanup_slots_next
-      nsExec::ExecToLog '"$INSTDIR\${RELEASE_SUBDIR}\lnwjud-runtime.exe" --prune-windows-release "$INSTDIR" --release-id $5'
-      Pop $0
-      Pop $1
-      StrCmp $0 "0" 0 rollback_failed
-      desktop_cleanup_slots_next:
-      FindNext $4 $5
-      Goto desktop_cleanup_slots
-    desktop_cleanup_slots_done:
-    FindClose $4
   !else
     Delete "$INSTDIR\${RELEASE_SUBDIR}\lnwjud-native.exe"
   !endif
