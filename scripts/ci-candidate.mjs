@@ -35,16 +35,24 @@ const github = {
   list(path, field) {
     const endpoint = `repos/${repository}/${path}${path.includes('?') ? '&' : '?'}per_page=100`;
     const pages = JSON.parse(execute('gh', ['api', '--paginate', '--slurp', endpoint]));
-    assert.ok(Array.isArray(pages) && pages.length > 0, 'Missing GitHub pages');
-    const rows = pages.flatMap(page => {
-      const items = field ? page[field] : page;
-      assert.ok(Array.isArray(items), 'Invalid GitHub page');
-      return items;
-    });
-    if (field) assert.equal(rows.length, pages[0].total_count, 'Incomplete GitHub listing');
-    return rows;
+    return listedItems(pages, field);
   },
 };
+
+export function listedItems(pages, field) {
+  assert.ok(Array.isArray(pages) && pages.length > 0, 'Missing GitHub pages');
+  const rows = pages.flatMap(page => {
+    const items = field ? page[field] : page;
+    assert.ok(Array.isArray(items), 'Invalid GitHub page');
+    return items;
+  });
+  // GitHub can count a queued run just before it starts and omit it from
+  // that search. Reconciliation re-reads each run before cancelling it.
+  if (field && field !== 'workflow_runs') {
+    assert.equal(rows.length, pages[0].total_count, 'Incomplete GitHub listing');
+  }
+  return rows;
+}
 
 export function assertContext(command, env, version) {
   assert.equal(env.GITHUB_ACTIONS, 'true');
@@ -257,7 +265,15 @@ export function reconcile(api, env, changes = changedPaths, history = mainHistor
         || !active.includes(latest.status) || latest.conclusion !== null) continue;
       const statuses = api.list(`commits/${run.head_sha}/statuses`);
       if (statuses.some(entry => entry.context.startsWith(`${prefix}${run.id}/`))) continue;
-      api.post(`actions/runs/${run.id}/cancel`);
+      try {
+        api.post(`actions/runs/${run.id}/cancel`);
+      } catch (error) {
+        const final = api.get(`actions/runs/${run.id}`);
+        checkRun(final, ci, 'push');
+        if (final.id !== latest.id || final.head_sha !== latest.head_sha || final.run_attempt !== latest.run_attempt ||
+            final.status !== 'completed' || !final.conclusion) throw error;
+        continue;
+      }
       cancelled.push(run.id);
     }
   }
