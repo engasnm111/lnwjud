@@ -123,7 +123,7 @@ describe('MVP release verification gate', () => {
     const script = await readFile(path.join(repositoryRoot, 'scripts', 'verify-release.ps1'), 'utf8');
     const workflow = await readFile(path.join(repositoryRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
 
-    expect(workflow).toContain('uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4');
+    expect(workflow).toContain('uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1');
     expect(workflow).toContain('version: 10.15.0');
     expect(workflow).not.toContain('corepack prepare pnpm@10.15.0 --activate');
     expect(script).toContain('[switch]$SkipWindowsPackaging');

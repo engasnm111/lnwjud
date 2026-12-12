@@ -43,7 +43,7 @@ jobs:
           for crate in native/runtime native/desktop native/linux-host; do
             cargo metadata --locked --no-deps --format-version 1 --manifest-path "$crate/Cargo.toml" >/dev/null
           done
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: steps.changes.outputs.workspace == 'true'
         with:
           version: '10.15.0'
