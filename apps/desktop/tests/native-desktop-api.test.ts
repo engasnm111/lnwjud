@@ -59,6 +59,31 @@ const snapshot: NativeDesktopSnapshot = {
 };
 
 describe('the original renderer on the Rust desktop host', () => {
+  it('changes only the requested provider or ECC preference and returns the new catalog state', async () => {
+    const calls: unknown[] = [];
+    const toolGroup = { id: 'office', supported: true, enabled: true, requiresOptIn: true };
+    const { api } = createNativeDesktopApi(async <T>(command: string, fields?: unknown) => {
+      calls.push([command, fields]);
+      return (command === 'getNativeToolCatalog' ? { items: [{ name: 'office', toolGroup }] } : true) as T;
+    });
+    expect(api.setToolGroupEnabled).toBeTypeOf('function');
+    for (const group of ['office', 'browser', 'codex', 'wsl', 'ecc'] as const) {
+      for (const enabled of [true, false]) {
+        await api.setToolGroupEnabled!({ group, enabled });
+        expect(calls.pop()).toEqual(group === 'ecc'
+          ? ['setUserSettings', { settings: { eccEnabled: enabled } }]
+          : ['setOptionalProvider', { provider: group, enabled }]);
+      }
+    }
+    expect(calls).toEqual([]);
+    expect((await api.getToolCatalog({ locale: 'th' })).items[0]?.toolGroup).toEqual(toolGroup);
+  });
+
+  it('propagates provider setup failures instead of reporting success', async () => {
+    const { api } = createNativeDesktopApi(async () => { throw new Error('Unsupported platform'); });
+    await expect(api.setToolGroupEnabled!({ group: 'wsl', enabled: true })).rejects.toThrow('Unsupported platform');
+  });
+
   it.each(['windows', 'linux'] as const)('separates update discovery from confirmed %s installation and deduplicates both', async (platform) => {
     let progress: (event: { payload: { version: string; percent: number } }) => void = () => {
       throw new Error('The progress listener must be registered before the download begins');

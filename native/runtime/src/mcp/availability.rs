@@ -51,16 +51,16 @@ impl Preferences {
 
     fn effective(&self, database: &Connection, name: &str) -> Result<Availability> {
         let preference = self.preference(name);
-        let (eligible, default_enabled) = if !cfg!(windows)
+        let group = ToolGroup::for_tool(database, name)?;
+        let (eligible, default_enabled) = if let Some(group) = &group {
+            (
+                group.supported && (!group.requires_opt_in || group.enabled),
+                group.enabled,
+            )
+        } else if !cfg!(windows)
             && matches!(name, "audio" | "file_dialog" | "clipboard" | "notification")
         {
             (false, false)
-        } else if name.starts_with("ecc_") {
-            let enabled = setting_from(database, "ecc_enabled")?
-                .as_deref()
-                .and_then(crate::store::parse_flag)
-                .unwrap_or(false);
-            (enabled, enabled)
         } else if name == "compare_screenshot" {
             (true, true)
         } else if cfg!(target_os = "linux")
@@ -82,14 +82,6 @@ impl Preferences {
                     .get_or_init(super::desktop_bridge::available),
                 true,
             )
-        } else if let Some(provider) = optional_tools::provider(name) {
-            let enabled = optional_tools::enabled_from(database, provider)?;
-            let requires_opt_in = provider == optional_tools::Provider::Codex
-                || optional_tools::browser_inspect::handles(name)
-                || super::wsl::permission(name).is_some()
-                || super::documents::permission(name).is_some();
-            let eligible = provider.supported() && (!requires_opt_in || enabled);
-            (eligible, enabled)
         } else {
             (true, true)
         };
@@ -103,6 +95,7 @@ impl Preferences {
             preference,
             eligible,
             exposed,
+            group,
         })
     }
 }
@@ -111,6 +104,45 @@ struct Availability {
     preference: &'static str,
     eligible: bool,
     exposed: bool,
+    group: Option<ToolGroup>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolGroup {
+    id: &'static str,
+    enabled: bool,
+    supported: bool,
+    requires_opt_in: bool,
+}
+
+impl ToolGroup {
+    fn for_tool(database: &Connection, name: &str) -> Result<Option<Self>> {
+        if name.starts_with("ecc_") {
+            let enabled = setting_from(database, "ecc_enabled")?
+                .as_deref()
+                .and_then(crate::store::parse_flag)
+                .unwrap_or(false);
+            return Ok(Some(Self {
+                id: "ecc",
+                enabled,
+                supported: true,
+                requires_opt_in: true,
+            }));
+        }
+        let Some(provider) = optional_tools::provider(name) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id: provider.key(),
+            enabled: optional_tools::enabled_from(database, provider)?,
+            supported: provider.supported(),
+            requires_opt_in: provider == optional_tools::Provider::Codex
+                || optional_tools::browser_inspect::handles(name)
+                || super::wsl::permission(name).is_some()
+                || super::documents::permission(name).is_some(),
+        }))
+    }
 }
 
 pub(super) fn tools(database: &Connection) -> Result<Vec<Tool>> {
@@ -198,10 +230,12 @@ fn desktop_item(
     let permission = policy::classification(name, &Map::new());
     let decision = permission.map(|permission| policy.profile_decision(permission));
     let is_desktop = super::desktop::handles(name);
-    let delivery = if is_desktop && !state.eligible {
-        "dependency_gated"
-    } else if provider.is_some_and(|provider| !provider.supported()) {
+    let unsupported = state.group.as_ref().is_some_and(|group| !group.supported);
+    let needs_setup = state.group.is_some() && !state.eligible && !unsupported;
+    let delivery = if unsupported {
         "unsupported"
+    } else if needs_setup || (is_desktop && !state.eligible) {
+        "dependency_gated"
     } else if !state.exposed {
         if provider.is_some() && state.preference == "default" {
             "dependency_gated"
@@ -221,12 +255,14 @@ fn desktop_item(
     // (`systemEligible && readiness === 'ready'`) false, which locked the tool's
     // own switch with "Setup first" and left "Use default" as the only way back —
     // a control that does not exist for eligible default-off optional tools.
-    let (readiness, readiness_reason) = if provider.is_some_and(|provider| !provider.supported()) {
+    let (readiness, readiness_reason) = if unsupported {
         ("unsupported", Some("unsupported_platform"))
-    } else if !state.eligible {
-        ("disabled", Some("feature_disabled"))
     } else if decision == Some("DENY") {
         ("blocked", Some("permission_denied"))
+    } else if needs_setup {
+        ("needs_setup", Some("setup_required"))
+    } else if !state.eligible {
+        ("disabled", Some("feature_disabled"))
     } else {
         ("ready", None)
     };
@@ -259,6 +295,9 @@ fn desktop_item(
         "inputSchema": tool.input_schema.as_ref(),
         "searchText": [name, description],
     });
+    if let Some(group) = state.group {
+        item["toolGroup"] = json!(group);
+    }
     // Omitted rather than null: the renderer only treats a present value as a
     // reason and validates the string against a fixed set.
     if let Some(reason) = readiness_reason {
@@ -270,6 +309,95 @@ fn desktop_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row<'a>(catalog: &'a Value, name: &str) -> &'a Value {
+        catalog["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    }
+
+    #[test]
+    fn catalog_distinguishes_group_setup_from_individual_opt_in() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let catalog = desktop_catalog(&store)?;
+        assert!(row(&catalog, "read_file").get("toolGroup").is_none());
+        for (name, id) in [
+            ("codex_status", "codex"),
+            ("agent_swarm_run", "codex"),
+            ("browser_debug_context", "browser"),
+            ("office_status", "office"),
+            ("wsl_exec", "wsl"),
+            ("ecc_status", "ecc"),
+        ] {
+            let item = row(&catalog, name);
+            let supported = id != "wsl" || cfg!(windows);
+            assert_eq!(
+                item["toolGroup"],
+                json!({"id":id, "enabled":false, "supported":supported, "requiresOptIn":true}),
+                "{name}"
+            );
+            assert_eq!(item["effectiveExposed"], false, "{name}");
+            assert_eq!(item["systemEligible"], false, "{name}");
+            if supported {
+                assert_eq!(item["readiness"], "needs_setup", "{name}");
+                assert_eq!(item["readinessReason"], "setup_required", "{name}");
+            } else {
+                assert_eq!(item["readiness"], "unsupported");
+                assert_eq!(item["readinessReason"], "unsupported_platform");
+            }
+        }
+        assert!(set_preference(&store, "codex_status", Some(true)).is_err());
+        let response = set_preference(&store, "browser_open_url", Some(true))?;
+        let browser = &response["item"];
+        assert_eq!(browser["effectiveExposed"], true);
+        assert_eq!(
+            browser["toolGroup"],
+            json!({"id":"browser", "enabled":false, "supported":true, "requiresOptIn":false})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn group_changes_preserve_tool_overrides_and_permission_denials() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let codex = optional_tools::Provider::Codex;
+        optional_tools::set_enabled(&store, codex, true)?;
+        let off = set_preference(&store, "codex_status", Some(false))?;
+        assert_eq!(off["item"]["toolGroup"]["enabled"], true);
+        assert_eq!(off["item"]["readiness"], "ready");
+        optional_tools::set_enabled(&store, codex, false)?;
+        let catalog = desktop_catalog(&store)?;
+        assert_eq!(row(&catalog, "codex_status")["readiness"], "needs_setup");
+        optional_tools::set_enabled(&store, codex, true)?;
+        {
+            let database = store.connection()?;
+            write_setting(&database, "permission_profile", "custom")?;
+            write_setting(
+                &database,
+                "custom_permission_profile",
+                r#"{"execute":"DENY"}"#,
+            )?;
+            write_setting(&database, "ecc_enabled", "true")?;
+        }
+        let catalog = desktop_catalog(&store)?;
+        let status = row(&catalog, "codex_status");
+        assert_eq!(status["userPreference"], "disabled");
+        assert_eq!(status["effectiveExposed"], false);
+        assert_eq!(status["toolGroup"]["enabled"], true);
+        assert_eq!(row(&catalog, "codex_run")["readiness"], "blocked");
+        assert_eq!(
+            row(&catalog, "codex_run")["readinessReason"],
+            "permission_denied"
+        );
+        assert_eq!(row(&catalog, "ecc_status")["toolGroup"]["enabled"], true);
+        assert_eq!(row(&catalog, "ecc_status")["effectiveExposed"], true);
+        Ok(())
+    }
 
     /// Readiness used to encode the user's exposure choice, so switching a tool
     /// off reported `disabled` readiness. The renderer's own switch gate
@@ -305,7 +433,10 @@ mod tests {
         for item in items {
             let readiness = item["readiness"].as_str().expect("readiness");
             assert!(
-                matches!(readiness, "ready" | "disabled" | "blocked" | "unsupported"),
+                matches!(
+                    readiness,
+                    "ready" | "needs_setup" | "disabled" | "blocked" | "unsupported"
+                ),
                 "unexpected readiness {readiness}"
             );
             assert_eq!(

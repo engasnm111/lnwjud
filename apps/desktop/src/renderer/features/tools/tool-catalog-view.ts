@@ -1,4 +1,4 @@
-import type { ToolCatalogItem, ToolCategory, ToolDeclaredPermission, ToolOrigin, ToolProfileDecision, ToolReadinessStatus } from '@lnwjud/ipc-contracts';
+import type { ToolCatalogItem, ToolCategory, ToolDeclaredPermission, ToolGroupId, ToolOrigin, ToolProfileDecision, ToolReadinessStatus } from '@lnwjud/ipc-contracts';
 
 export interface ToolCatalogFilters {
   readonly origin: ToolOrigin;
@@ -39,6 +39,38 @@ export function toolControlEnabled(item: ToolCatalogItem): boolean {
 
 export function toolControlCanEnable(item: ToolCatalogItem): boolean {
   return item.systemEligible && item.readiness === 'ready';
+}
+
+export interface ToolGroupSummary {
+  readonly id: ToolGroupId;
+  readonly enabled: boolean;
+  readonly canEnable: boolean;
+  readonly size: number;
+  readonly affected: number;
+}
+
+export function catalogGroups(items: readonly ToolCatalogItem[]): ReadonlyMap<ToolGroupId, ToolGroupSummary> {
+  const groups = new Map<ToolGroupId, ToolGroupSummary>();
+  for (const item of items) {
+    const group = item.toolGroup;
+    if (item.origin !== 'lnwjud' || !group?.supported || item.readiness === 'unsupported') continue;
+    const previous = groups.get(group.id);
+    const followsGroup = item.userPreference === 'default' || (group.requiresOptIn && item.userPreference === 'enabled');
+    groups.set(group.id, {
+      id: group.id,
+      enabled: group.enabled,
+      canEnable: previous?.canEnable === true || (item.profileDecision !== 'DENY' && item.readiness !== 'blocked'),
+      size: (previous?.size ?? 0) + 1,
+      affected: (previous?.affected ?? 0) + Number(followsGroup),
+    });
+  }
+  return groups;
+}
+
+export function needsGroupSetup(item: ToolCatalogItem): boolean {
+  const group = item.toolGroup;
+  return item.origin === 'lnwjud' && group?.supported === true && group.requiresOptIn && !group.enabled
+    && item.profileDecision !== 'DENY' && item.readiness === 'needs_setup' && item.readinessReason === 'setup_required';
 }
 
 export function catalogStatusCounts(items: readonly ToolCatalogItem[]): Readonly<Record<ToolReadinessStatus, number>> {

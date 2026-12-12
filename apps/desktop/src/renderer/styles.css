@@ -2431,6 +2431,15 @@ button.titlebar-whats-new {
 .tool-status-strip span { font-size: 11px; text-transform: uppercase; color: var(--muted); }
 .tool-status-strip button.active span { color: currentColor; }
 .tool-status-strip button.active strong { color: currentColor; }
+.tool-groups { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 12px; }
+.tool-groups > strong { margin-right: 5px; font-variant-numeric: tabular-nums; color: var(--gold-primary); }
+.tool-groups > span { color: var(--muted); margin-right: 2px; }
+.tool-groups .tool-group-button { display: inline-flex; gap: 7px; align-items: center; padding: 6px 10px; min-height: 34px; font-size: 12px; }
+.tool-groups .tool-group-button strong { font-size: 11px; color: var(--muted); }
+.tool-groups .tool-group-button.is-on { border-color: rgba(230,184,74,.46); background: rgba(230,184,74,.07); }
+.tool-groups .tool-group-button.is-on strong { color: var(--gold-primary); }
+.tool-card-availability .tool-group-button, .tool-availability-panel .tool-group-button { color: var(--gold-primary); border-color: rgba(230,184,74,.38); min-height: 36px; white-space: normal; }
+.tool-group-button:focus-visible { outline: 2px solid var(--gold-bright); outline-offset: 2px; }
 .tool-filters input { flex: 1 1 260px; min-width: 180px; }
 .tool-filters select { min-width: 150px; }
 .tool-card-list { display: grid; gap: 8px; }

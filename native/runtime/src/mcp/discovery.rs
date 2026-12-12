@@ -575,6 +575,20 @@ fn route(normalized: &str) -> Intent {
             "medium",
             &["release", "tag", "publish", "deploy"][..],
         ),
+        (
+            "test",
+            "project/tests",
+            "high",
+            &[
+                "tests",
+                "ทดสอบ",
+                "ทดสอบโปรเจกต์",
+                "รันทดสอบ",
+                "รันทดสอบโปรเจกต์",
+                "รันเทส",
+                "รันเทสต์",
+            ][..],
+        ),
     ];
     let mut selected = Intent {
         name: "workspace",
@@ -586,7 +600,16 @@ fn route(normalized: &str) -> Intent {
     for (name, domain, confidence, terms) in rules {
         let matches: Vec<_> = terms
             .iter()
-            .filter(|term| text.contains(&format!(" {term} ")))
+            .filter(|term| {
+                if **term == "test" {
+                    // "Test workspace" is an action. In "read a file in the test
+                    // workspace" the same word only describes the workspace.
+                    return text.match_indices(" test ").any(|(offset, _)| {
+                        offset == 0 || !text[offset..].starts_with(" test workspace ")
+                    });
+                }
+                text.contains(&format!(" {term} "))
+            })
             .collect();
         if matches.len() > high_score {
             high_score = matches.len();
@@ -615,9 +638,51 @@ fn route(normalized: &str) -> Intent {
 
 fn normalize(value: &str) -> String {
     value
-        .split(|character: char| !character.is_alphanumeric())
+        .split(|c: char| {
+            !c.is_alphanumeric()
+                && !matches!(c, '\u{e31}' | '\u{e34}'..='\u{e3a}' | '\u{e47}'..='\u{e4e}')
+        })
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_project_test_requests() {
+        for prompt in [
+            "Run project tests",
+            "Run the tests!",
+            "Test the project",
+            "Test workspace",
+            "Run vitest in the test workspace",
+            "ทดสอบโปรเจกต์",
+            "รันทดสอบโปรเจกต์",
+            "รันเทสต์",
+        ] {
+            let intent = route(&normalize(prompt));
+            assert_eq!(intent.name, "test", "{prompt}");
+            assert_eq!(intent.domain, "project/tests");
+            assert_eq!(intent.confidence, "high");
+            assert!(!intent.reasons.is_empty());
+        }
+    }
+
+    #[test]
+    fn distinguishes_test_requests_from_context_and_other_actions() {
+        for (prompt, expected) in [
+            ("read note.txt in local test workspace", "workspace"),
+            ("open the latest contest results", "workspace"),
+            ("เปิดไฟล์ทดสอบ", "workspace"),
+            ("Review the tests", "review"),
+            ("Publish release after tests", "release"),
+            ("debug tests", "debug"),
+        ] {
+            assert_eq!(route(&normalize(prompt)).name, expected, "{prompt}");
+        }
+    }
 }

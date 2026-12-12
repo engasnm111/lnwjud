@@ -559,6 +559,13 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       return { copied: true as const };
     },
     setToolAvailability: ({ name, enabled }) => request('setNativeToolAvailability', { name, enabled }),
+    setToolGroupEnabled: async ({ group, enabled }) => {
+      if (group === 'ecc') {
+        await request('setUserSettings', { settings: { eccEnabled: enabled } });
+      } else {
+        await request('setOptionalProvider', { provider: group, enabled });
+      }
+    },
     resetToolAvailability: ({ name }) => request('setNativeToolAvailability', { name }),
     runDoctor: doctor,
     recheckToolCatalog: async ({ locale }) => {

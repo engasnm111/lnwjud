@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { verifyBuildInfo, verifyParityEvidence } from '../../scripts/verify-native-desktop-package.mjs';
@@ -45,6 +47,18 @@ const proof = {
 };
 
 describe('native desktop packaging gate', () => {
+  it.each([
+    ['--production'], ['--ci-run-id', '1'], ['--ci-run-attempt', '1'], ['--target', 'wrong-platform'],
+  ])('rejects mixed or foreign local release evidence before running a binary (%s)', (...extra) => {
+    const verifier = fileURLToPath(new URL('../../scripts/verify-native-desktop-parity.mjs', import.meta.url));
+    const result = spawnSync(process.execPath, [verifier, '--desktop', 'missing', '--runtime', 'missing',
+      '--output', 'missing', '--local-release', ...extra], {
+      encoding: 'utf8', env: { ...process.env, GITHUB_ACTIONS: 'false' },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Local release parity requires the current platform and no CI identity');
+  });
+
   it('requires the embedded Windows tools even on a non-Windows collector and rejects partial provider groups', () => {
     const native = { ...contracts, nativeCatalog: { schemaVersion: 1, tools: [
       { name: 'workspace_info', scope: 'default' },

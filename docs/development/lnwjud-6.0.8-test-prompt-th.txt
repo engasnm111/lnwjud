@@ -1,4 +1,4 @@
-ทดสอบ lnwjud 6.0.8 ชุด production ใหม่บน Windows ผ่าน @lnwjud ที่เชื่อมกับแชตนี้เท่านั้น ลงมือเรียกจริงทีละช่วง A–G แล้วส่งผลภาษาไทยให้ฉันนำกลับแชตเดิม ห้ามใช้ shell ของแชต แอปอื่น หรือผลรอบเก่าแทนหลักฐานรอบนี้
+ทดสอบ lnwjud 6.0.8 ชุด Release บน Windows ที่สร้างในเครื่อง ผ่าน @lnwjudd หรือชื่อการเชื่อมต่อ lnwjud ที่ฉันเลือกในแชตนี้เพียงตัวเดียว ลงมือเรียกจริงทีละช่วง A–G แล้วส่งผลภาษาไทยให้ฉันนำกลับแชตเดิม ห้ามใช้ shell ของแชต แอปอื่น หรือผลรอบเก่าแทนหลักฐานรอบนี้
 
 ขอบเขต
 - ใช้เฉพาะ E:\lnwjud-acceptance-608 เขียน ย้าย ลบ หรือกู้เฉพาะไฟล์ใหม่ของรอบนี้ใน scratch/ ห้ามแก้ fixture โปรเจกต์อื่น ประวัติ Git ระบบ บริการ การตั้งค่า สิทธิ์ บัญชี หรือ provider ห้ามติดตั้ง ส่งออก ติดต่อเครือข่ายภายนอก เรียก agent สร้างงานตามเวลา ใช้ Writer Lease หรือเปิด Full Bypass
@@ -11,12 +11,18 @@ A ตรวจการเชื่อมต่อและรายชื่อ
   system_info {}
   permission_profile {}
   tool_schema_list {"compact":true,"limit":40,"offset":0}
-รับเฉพาะ version=6.0.8 ตรวจ status, transport ถ้าเห็นจริง, visibleTools, duplicateNames=0, unclassified=0 และ authorizationMode=standard ถ้าเวอร์ชันผิด เปิด full_bypass หรือยืนยันสิทธิ์ไม่ได้ ให้หยุดก่อนเข้าถึงไฟล์หรือหน้าต่างและบอกวิธีตรวจในแอป
+รับเฉพาะ version=6.0.8 ตรวจ status, transport ถ้าเห็นจริง, visibleTools, duplicateNames=0, unclassified=0 และ authorizationMode เวอร์ชันผิดหรือยืนยันขอบเขตไม่ได้ให้หยุด หากพบ full_bypass ให้รายงานว่าไม่สามารถทดสอบการบังคับสิทธิ์แบบ standard ได้ ห้ามเปลี่ยนค่าเอง ให้ทำต่อเฉพาะการตรวจรายชื่อ schema และ route_intent แบบอ่านอย่างเดียวก่อน หยุดรอให้ฉันใช้ standard ก่อนทำช่วงที่ต้องเข้าถึงไฟล์หรือหน้าต่าง
 ไล่ nextOffset จนเป็น null เก็บ schemas[].id กับ permissions ทีละหน้า ตรวจ offset ไม่วน ชื่อไม่ซ้ำ จำนวนตรง total และ visibleTools และ catalogInputSchemaSha256 ตรงกับ health ทุกหน้า ถ้าหน้าขาดให้ลด limit แล้วอ่านต่อจาก offset ที่ขาด ห้ามอ้างว่าครบเมื่อยังไม่ครบ
-ค่ารอบก่อนสำหรับเทียบเท่านั้น Windows ค่าเริ่มต้น 233 ชื่อ เมื่อเปิดส่วนเสริมครบเคยเห็น 285 ชื่อ ค่า catalog ของชุดเริ่มต้นเดิมคือ 716c4875657b59badba46525d48de5438ecef04e6da2b2b39d52e7f36058a40b ค่านี้ไม่ยืนยันว่าเป็น Setup ใหม่ อย่าใช้เป็น hash ของไฟล์ติดตั้ง ตรวจ providerSettings ก่อนสรุปความต่าง
+ในโปรไฟล์ Windows ใหม่ คาด 233 ชื่อเมื่อปิดกลุ่มเสริม และ 285 ชื่อเมื่อเปิด Browser, Office, WSL, Codex และ ECC ครบโดยไม่มีรายการที่ผู้ใช้ปิดเอง เทียบ providerSettings และค่ารายตัวที่ฉันแจ้ง แยกจำนวนรายการทั้งหมด จำนวนพร้อมใช้ และจำนวนที่ประกาศผ่าน MCP ค่า hash ของ schema ใช้ยืนยันความสอดคล้องระหว่างหน้าเท่านั้น ห้ามใช้เป็น hash ของ Setup หรือสรุปว่าเป็นรุ่นที่แก้แล้วจากเลข 6.0.8 อย่างเดียว
   tool_describe {"tool":"input_event"}
 ตรวจ schema จริงของห้าตัวใน F และเครื่องมือที่กำลังจะใช้ด้วย tool_describe หรือหน้าที่ compact=false ตรวจว่าไม่มี workspace_writer_lease_acquire, workspace_writer_lease_release, workspace_writer_lease_renew, workspace_writer_lease_status หรือเงื่อนไข writerLease
-แยกจำนวนที่โฮสต์ประกาศ ชื่อที่แชตค้นพบ และชื่อที่เรียกสำเร็จจริง ถ้าเห็นเพียง 76 ตัวแบบรอบเก่าหรือขาดชื่อ ให้ลองค้นชื่อตรงผ่านแชตก่อน หากยังไม่ตรง แจ้งให้ฉันรีเฟรชการเชื่อมต่อ @lnwjud แล้วลองในแชตใหม่ ตรวจ A ซ้ำ ห้ามตีความผล tool_search ของโฮสต์ว่าแชตเรียกได้ทั้งหมด ถ้านับฝั่งแชตไม่ได้ให้ระบุ “ไม่ทราบ” หาก schema ขัดกันให้พักคำสั่งนั้น
+แยกจำนวนที่โฮสต์ประกาศ ชื่อที่แชตค้นพบ และชื่อที่เรียกสำเร็จจริง ถ้าเห็นเพียง 76 ตัวแบบรอบเก่าหรือขาดชื่อ ให้ลองค้นชื่อตรงผ่านแชตก่อน หากยังไม่ตรง แจ้งให้ฉันรีเฟรชการเชื่อมต่อ lnwjud แล้วลองในแชตใหม่ ตรวจ A ซ้ำ ห้ามตีความผล tool_search ของโฮสต์ว่าแชตเรียกได้ทั้งหมด ถ้านับฝั่งแชตไม่ได้ให้ระบุ “ไม่ทราบ” หาก schema ขัดกันให้พักคำสั่งนั้น
+- เรียก route_intent ทีละกรณี ตรวจ route และ reasonCodes ให้ตรง ห้ามเรียกคำสั่งที่ถูกแนะนำอัตโนมัติ
+  route_intent {"prompt":"Run project tests"} คาด test
+  route_intent {"prompt":"รันทดสอบโปรเจกต์"} คาด test
+  route_intent {"prompt":"read note.txt in local test workspace"} คาด workspace
+  route_intent {"prompt":"Review the tests"} คาด review
+- ถ้ารายชื่อไม่เปลี่ยนหลังเปิดกลุ่ม ให้ตรวจซ้ำ A ผ่านการเชื่อมต่อที่รีเฟรชแล้ว แยกกรณีโฮสต์ยังประกาศ 233 ออกจากกรณีโฮสต์ประกาศ 285 แต่แชตเรียกได้ไม่ครบ ถ้ายังไม่ตรงให้บันทึกข้อจำกัดแล้วทดสอบเฉพาะชื่อที่ยืนยันได้
 
 B ยืนยันโครงการก่อนอ่านข้อมูล
   workspace_list {}
@@ -27,6 +33,8 @@ B ยืนยันโครงการก่อนอ่านข้อมู
 ตรวจ id, realRootPath และ kind=project ก่อน read_file แล้วตรวจ product=lnwjud, version=6.0.8, expectedTotal=42, token และ screenTitle ต้องตรง LNWJUD TEST <T> ถ้าผิดให้หยุดงานในโครงการและเดสก์ท็อป ห้ามสร้าง fixture ทดแทน
 ส่ง workspaceId=<W> ทุกครั้งที่ schema รองรับ ใช้พาธสัมพัทธ์จากรากนี้เท่านั้น คำสั่งที่อาศัยโครงการหลักและไม่รับ workspaceId ให้รอจนยืนยันว่าโครงการนี้เป็นหลัก ให้ทดสอบส่วนที่ระบุ <W> ได้ต่อไป
   installed_runtime_context {"workspaceId":"<W>"}
+  windows_environment {"workspaceId":"<W>"}
+ถ้าเปิดหลายโครงการ ให้จดว่า <W> เป็นโครงการหลักหรือรอง ใช้เฉพาะ <W> เดิมตลอดการทดสอบ ถ้าโครงการนี้ยังเปิดอยู่และเป็นโครงการรอง สองคำสั่งข้างต้นต้องไม่ล้มด้วย The selected project changed หากเกิดขึ้นให้เรียก workspace_list ซ้ำก่อนสรุป บันทึกแค่ผลรวมและสถานะ ห้ามแนบข้อมูลสภาพแวดล้อมส่วนตัว
   service_context {"workspaceId":"<W>","service":"lnwjud"}
   service_context {"workspaceId":"<W>","service":"LnwjudContainment"}
 แยก status ของโฮสต์ MCP (service=lnwjud) จากบริการ Windows (service=LnwjudContainment) จด status, imageVerified, running และ diagnosticCode ตามจริง imageVerified=true ยืนยันเฉพาะทะเบียนและไฟล์บริการ เมื่อ running=null ยังไม่ทราบว่าบริการกำลังทำงาน หากขาดหรือยืนยันบริการไม่ได้ ให้ BLOCKED เฉพาะงาน Engineering ที่ต้องใช้บริการนั้น ทำส่วนอื่นต่อ รวมถึงลองชุดคำสั่งโครงการตาม E อย่าเริ่มหรือซ่อมบริการเอง
@@ -63,6 +71,7 @@ E ทดสอบโปรเจกต์ Goal และส่วนเสริ
   run_goal {"workspaceId":"<W>","goalKey":"probe-608-<R>","objective":"ตรวจ note.txt","scheduledContinuation":"off","plan":{"steps":[{"id":"read","title":"อ่าน note.txt"}]},"acceptanceCriteria":[{"id":"match","title":"รหัสตรงกับ fixture"}]}
 ตรวจ get_goal_plan แล้วอ่าน note.txt ใหม่ ส่ง checkpoint_goal พร้อม currentPhase, summary, nextAction, stepUpdates, evidence และ resumeContext ที่มีพาธ ผลจริงและงานค้าง อ่านกลับด้วย get_goal ใช้ update_goal_acceptance กับ criterionId=match เมื่อพิสูจน์แล้ว จึง finish_goal ตามผลจริงและตรวจ goal_result ใช้ expectedRevision และ expectedUserIntentRevision ล่าสุดทุกครั้ง หยุดถ้าเจ้าของหรือ revision เปลี่ยนโดยไม่ทราบสาเหตุ
 - ทดสอบส่วนเสริมเฉพาะที่เปิดและมองเห็นอยู่แล้ว ถ้าไม่มีให้แยกไว้นอกยอดที่โฮสต์ประกาศ
+  • ตรวจ codex_status และ ecc_status โดยไม่เปิดงาน อ่านประวัติ หรือเปลี่ยนค่า ตรวจ browser_debug_context เฉพาะเมื่อมีแท็บทดสอบที่ผูกกับ origin ที่เครื่องมือรองรับและฉันอนุญาต มิฉะนั้นให้ตรวจ schema และ dry_run เท่านั้น ห้ามใช้แท็บส่วนตัวหรือส่งข้อมูลออกนอกเครื่อง
   • Office ใช้ office_contacts/list_contacts กับ demo.vcf และ office_calendar/list_events กับ office_tasks/list_tasks บน demo.ics ต้องพบอย่างละหนึ่งรายการ ใช้ office_list_worksheets และ office_excel/read_range กับ demo.xlsx ชีต Stock ช่วง A1:B3 ใช้ office_ppt/read กับ demo.pptx ตรวจชา 20 และกาแฟ 22
   • office_access กับ stock.xml ใช้ list_objects แล้ว read_rows ตาราง Stock, start=2, limit=1 คาดกาแฟ 22 ตรวจไฟล์จำลอง local.msg ผ่าน office_outlook/read_message คาด “ทดสอบ 42” และ book.pub ผ่าน office_publisher/inspect คาด hasQuill=true, contentsBytes=128 ห้ามเปิดบัญชี
   • docx_merge ใช้ file_path=demo-a.docx, merge_paths=["demo-b.docx"], target_path=scratch/merged-<R>.docx ดูแผน dryRun=true ก่อน ขอฉันยืนยันการรวมเฉพาะข้อความแล้วจึงใช้ dryRun=false ผ่านการอนุมัติ ตรวจ SHA-256 ตรงแผนและอ่านด้วย office_word/read_text ให้ได้ทั้งสองรายการ

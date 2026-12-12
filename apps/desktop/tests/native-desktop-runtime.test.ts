@@ -96,6 +96,46 @@ async function connectMcp(endpoint: { url: string; accessToken: string }): Promi
 }
 
 describe.skipIf(!executable)('renderer contract through the real native desktop runtime', () => {
+  it('activates optional tool groups and preserves a disabled tool after restart', async () => {
+    const profile = await mkdtemp(join(await realpath(tmpdir()), 'lnwjud-renderer-groups-'));
+    let host = await startFixture(resolve(executable!), profile);
+    try {
+      const { api } = host;
+      const setGroup = api.setToolGroupEnabled;
+      if (!setGroup) throw new Error('Missing native group controls');
+      const catalog = async () => (await host.api.getToolCatalog({ locale: 'th' })).items;
+      const initial = await catalog();
+      for (const group of ['browser', 'office', 'codex', 'wsl', 'ecc'] as const) {
+        const tools = initial.filter(item => item.toolGroup?.id === group);
+        if (!tools.some(item => item.toolGroup?.supported)) {
+          expect(tools.every(item => item.readiness === 'unsupported')).toBe(true);
+          continue;
+        }
+        expect(tools.every(item => !item.toolGroup?.enabled && !item.effectiveExposed)).toBe(true);
+        await setGroup({ group, enabled: true });
+        const enabled = (await catalog()).filter(item => item.toolGroup?.id === group);
+        expect(enabled).toHaveLength(tools.length);
+        expect(enabled.every(item => item.toolGroup?.enabled && item.effectiveExposed)).toBe(true);
+      }
+      if (process.platform === 'win32') {
+        expect(initial.filter(item => item.effectiveExposed)).toHaveLength(233);
+        expect((await catalog()).filter(item => item.effectiveExposed)).toHaveLength(285);
+      }
+      await api.setToolAvailability({ name: 'codex_status', locale: 'th', enabled: false });
+      await setGroup({ group: 'codex', enabled: false });
+      expect((await catalog()).find(item => item.name === 'codex_run')).toMatchObject({ effectiveExposed: false });
+      await setGroup({ group: 'codex', enabled: true });
+      await host.close();
+      host = await startFixture(resolve(executable!), profile);
+      const saved = await catalog();
+      expect(saved.find(item => item.name === 'codex_status')).toMatchObject({ userPreference: 'disabled', effectiveExposed: false });
+      expect(saved.find(item => item.name === 'codex_run')).toMatchObject({ effectiveExposed: true });
+    } finally {
+      await host.close();
+      await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 60_000);
+
   it('retains settings, active projects, backups, Git previews, workflow inputs and local MCP lifecycle across restart', async () => {
     const root = await mkdtemp(join(await realpath(tmpdir()), 'lnwjud-renderer-native-'));
     const profile = join(root, 'profile');

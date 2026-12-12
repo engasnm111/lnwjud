@@ -7,6 +7,7 @@ import type {
   DestructiveDeletePolicy,
   DoctorReport,
   ToolCatalogSnapshot,
+  ToolGroupId,
   ResolvedRemediation,
   LogLine,
   LogSessionSummary,
@@ -1092,6 +1093,22 @@ export function App(): ReactElement {
     });
   }
 
+  async function setToolGroup(group: ToolGroupId, enabled: boolean): Promise<void> {
+    const apply = window.lnwjud.setToolGroupEnabled;
+    if (!apply) throw new Error(t('app.toolAvailabilityChangeError'));
+    clearError();
+    setToolHostSyncNotice(null);
+    setToolCatalogLoading(true);
+    try {
+      await apply({ group, enabled });
+      const [catalog] = await Promise.all([window.lnwjud.getToolCatalog({ locale }), refresh()]);
+      setToolCatalog(catalog);
+      setToolHostSyncNotice(t('app.toolGroupChanged'));
+    } finally {
+      setToolCatalogLoading(false);
+    }
+  }
+
   async function setToolAvailability(name: string, enabled: boolean): Promise<void> {
     clearError();
     try {
@@ -1288,6 +1305,7 @@ export function App(): ReactElement {
           onRefresh={() => loadToolCatalog([])}
           onRemediation={handleToolRemediation}
           onSetAvailability={setToolAvailability}
+          {...(window.lnwjud.setToolGroupEnabled ? { onSetToolGroup: setToolGroup } : {})}
           onResetAvailability={resetToolAvailability}
         />
       ) : null}
