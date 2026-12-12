@@ -453,3 +453,37 @@ async fn serve_http(
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn prune_windows_release_is_a_standalone_operation() {
+        let root = r"C:\Program Files\lnwjud";
+        let release = "6.0.7-cf79fb8db5fe-74c8965af782";
+        let command = [
+            "lnwjud-runtime.exe",
+            "--prune-windows-release",
+            root,
+            "--release-id",
+            release,
+        ];
+        let args = Args::try_parse_from(command).unwrap();
+        assert_eq!(args.prune_windows_release, Some(PathBuf::from(root)));
+        assert_eq!(args.release_id.as_deref(), Some(release));
+
+        assert!(
+            Args::try_parse_from(&command[..3])
+                .is_err_and(|err| err.kind() == ErrorKind::MissingRequiredArgument)
+        );
+        let conflicting = command
+            .into_iter()
+            .chain(["--discover-windows-installations"]);
+        assert!(
+            Args::try_parse_from(conflicting)
+                .is_err_and(|err| err.kind() == ErrorKind::ArgumentConflict)
+        );
+    }
+}
