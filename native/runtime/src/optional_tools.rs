@@ -24,8 +24,8 @@ use crate::{
 const SETTING_PREFIX: &str = "native_provider_enabled_";
 const OUTPUT_LIMIT: u64 = 64 * 1024;
 
-mod delegation;
 pub(crate) mod browser_inspect;
+mod delegation;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]

@@ -12,13 +12,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    Router,
-    extract::State,
-    http::StatusCode,
-    middleware,
-    routing::post,
-};
+use axum::{Router, extract::State, http::StatusCode, middleware, routing::post};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -31,7 +25,11 @@ use tokio::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{Result, RuntimeError, mcp_http::{authorize, token_digest}, profiles::is_regular};
+use crate::{
+    Result, RuntimeError,
+    mcp_http::{authorize, token_digest},
+    profiles::is_regular,
+};
 
 use super::{seal_token, unseal_token};
 
@@ -282,7 +280,10 @@ mod tests {
         assert!(primary.take_receiver().is_none());
 
         let secondary = acquire_or_activate_desktop(dir.path()).await?;
-        assert!(matches!(secondary, DesktopInstanceOutcome::ActivatedExisting));
+        assert!(matches!(
+            secondary,
+            DesktopInstanceOutcome::ActivatedExisting
+        ));
         assert!(primary.take_pending_activation());
         assert!(!primary.take_pending_activation());
         tokio::time::timeout(Duration::from_secs(2), rx.recv())

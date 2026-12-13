@@ -1,15 +1,16 @@
-use super::{
-    ActiveProfile, POINTER, PROFILE_HOST_LOCK, invalid_pointer, lock_profile_host,
-    lock_profile_preparation, read_active, validate_active,
-};
 #[cfg(any(windows, target_os = "linux"))]
 use super::POINTER_LIMIT;
 #[cfg(any(windows, test))]
 use super::read_portable_active;
+use super::{
+    ActiveProfile, POINTER, PROFILE_HOST_LOCK, invalid_pointer, lock_profile_host,
+    lock_profile_preparation, read_active, validate_active,
+};
 #[cfg(any(windows, test))]
 use super::{PortableMigrationStatus, PortableProfileImportResult};
 use crate::{
-    Result, RuntimeError, migration, profile_ipc::RUNTIME_MARKER,
+    Result, RuntimeError, migration,
+    profile_ipc::RUNTIME_MARKER,
     profiles::{self, ProfileFlavor, is_regular},
     store::{DATABASE_NAME, Store},
 };
@@ -139,8 +140,7 @@ fn verify_portable_root(root: &Path) -> Result<PathBuf> {
     #[cfg(not(windows))]
     let valid_layout = {
         let marker = root.join("portable-layout.txt");
-        is_regular(&fs::symlink_metadata(&marker)?)
-            && fs::read(&marker)? == b"lnwjud-portable-v1"
+        is_regular(&fs::symlink_metadata(&marker)?) && fs::read(&marker)? == b"lnwjud-portable-v1"
     };
     if !valid_layout {
         return Err(invalid_pointer());
@@ -172,7 +172,10 @@ fn read_portable_migration_record(profiles: &Path) -> Result<PortableMigrationRe
 }
 
 #[cfg(any(windows, test))]
-fn write_portable_migration_record(profiles: &Path, record: &PortableMigrationRecord) -> Result<()> {
+fn write_portable_migration_record(
+    profiles: &Path,
+    record: &PortableMigrationRecord,
+) -> Result<()> {
     let mut staged = NamedTempFile::new_in(profiles)?;
     serde_json::to_writer(staged.as_file_mut(), record).map_err(|_| invalid_pointer())?;
     staged.as_file_mut().write_all(b"\n")?;
@@ -253,10 +256,14 @@ pub(crate) fn portable_migration_status_with(
     let profiles_dir = root.join("profiles");
     let active = read_portable_active(&profiles_dir)?.ok_or_else(invalid_pointer)?;
     let record = read_portable_migration_record(&profiles_dir)?;
-    let current = profiles::inspect_profile_summary(&active.data_path, ProfileFlavor::NativeSetup, true)?
-        .ok_or_else(invalid_pointer)?;
-    let candidates =
-        profiles::discover_existing_installed_profiles_with(&root, native_setup_root, search_paths)?;
+    let current =
+        profiles::inspect_profile_summary(&active.data_path, ProfileFlavor::NativeSetup, true)?
+            .ok_or_else(invalid_pointer)?;
+    let candidates = profiles::discover_existing_installed_profiles_with(
+        &root,
+        native_setup_root,
+        search_paths,
+    )?;
     Ok(PortableMigrationStatus {
         is_portable: true,
         prompt_dismissed: record.prompt_dismissed,
@@ -407,13 +414,11 @@ pub(crate) fn stage_portable_profile_import_with(
             copy_database(&backup, &prepared)?;
             let store = Store::open(&prepared)?;
             let workspace_count = store.list_workspaces()?.len();
-            let settings_count: usize = usize::try_from(
-                store
-                    .connection()?
-                    .query_row("SELECT count(*) FROM settings", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?,
-            )
+            let settings_count: usize = usize::try_from(store.connection()?.query_row(
+                "SELECT count(*) FROM settings",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
             .unwrap_or(0);
             drop(store);
 
@@ -772,9 +777,8 @@ mod tests {
     fn a_generation_copy_preserves_unix_modes_and_skips_links() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        let mode = |path: &Path| -> Result<u32> {
-            Ok(fs::metadata(path)?.permissions().mode() & 0o777)
-        };
+        let mode =
+            |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
 
         let sandbox = tempfile::tempdir()?;
         let root = dunce::canonicalize(sandbox.path())?;
@@ -1103,12 +1107,16 @@ mod tests {
     }
 
     #[test]
-    fn portable_first_launch_isolates_profile_surfaces_existing_setup_and_imports_safely() -> Result<()> {
+    fn portable_first_launch_isolates_profile_surfaces_existing_setup_and_imports_safely()
+    -> Result<()> {
         let sandbox = tempfile::tempdir()?;
         let base = dunce::canonicalize(sandbox.path())?;
         let portable_root = base.join("lnwjud-portable");
         fs::create_dir_all(portable_root.join("data"))?;
-        fs::write(portable_root.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
+        fs::write(
+            portable_root.join("portable-layout.txt"),
+            b"lnwjud-portable-v1",
+        )?;
 
         // 1. Existing 5.x Setup profile with workspace and custom setting.
         let legacy_setup = base.join("appdata-lnwjud");
@@ -1142,8 +1150,11 @@ mod tests {
         assert_eq!(active.upgrade_receipt, None);
         assert_eq!(Store::open(&active.data_path)?.list_workspaces()?.len(), 0);
 
-        let status =
-            portable_migration_status_with(&portable_root, None, std::slice::from_ref(&legacy_setup))?;
+        let status = portable_migration_status_with(
+            &portable_root,
+            None,
+            std::slice::from_ref(&legacy_setup),
+        )?;
         assert!(status.is_portable);
         assert!(!status.prompt_dismissed);
         assert!(!status.already_imported);
@@ -1157,8 +1168,11 @@ mod tests {
 
         // 3. Declining import persists dismissal while keeping original untouched.
         assert!(dismiss_portable_migration_prompt(&portable_root)?);
-        let dismissed =
-            portable_migration_status_with(&portable_root, None, std::slice::from_ref(&legacy_setup))?;
+        let dismissed = portable_migration_status_with(
+            &portable_root,
+            None,
+            std::slice::from_ref(&legacy_setup),
+        )?;
         assert!(dismissed.prompt_dismissed);
         assert!(!dismissed.already_imported);
         assert_eq!(fs::read(legacy_setup.join(DATABASE_NAME))?, original_bytes);
@@ -1168,15 +1182,21 @@ mod tests {
         fs::create_dir_all(&corrupt)?;
         fs::write(corrupt.join(DATABASE_NAME), b"not-a-sqlite-database")?;
         assert!(stage_portable_profile_import_with(&portable_root, &corrupt, None).is_err());
-        assert_eq!(read_active(&portable_root.join("profiles"))?, Some(active.clone()));
+        assert_eq!(
+            read_active(&portable_root.join("profiles"))?,
+            Some(active.clone())
+        );
 
         // 5. Explicit import stages verified copy + backup and swaps atomically without modifying source.
         let staged = stage_portable_profile_import_with(&portable_root, &legacy_setup, None)?;
         let imported = staged.commit()?;
         assert!(imported.imported);
         assert_eq!(imported.workspace_count, 1);
-        let after_import =
-            portable_migration_status_with(&portable_root, None, std::slice::from_ref(&legacy_setup))?;
+        let after_import = portable_migration_status_with(
+            &portable_root,
+            None,
+            std::slice::from_ref(&legacy_setup),
+        )?;
         assert!(after_import.already_imported);
         assert_eq!(after_import.current_workspace_count, 1);
         assert_eq!(fs::read(legacy_setup.join(DATABASE_NAME))?, original_bytes);
@@ -1202,7 +1222,10 @@ mod tests {
         let base = dunce::canonicalize(sandbox.path())?;
         let portable_root = base.join("lnwjud-portable");
         fs::create_dir_all(portable_root.join("data"))?;
-        fs::write(portable_root.join("portable-layout.txt"), b"lnwjud-portable-v1")?;
+        fs::write(
+            portable_root.join("portable-layout.txt"),
+            b"lnwjud-portable-v1",
+        )?;
         initialize_windows_portable(&portable_root)?;
 
         let native_setup_root = base.join("lnwjud-native");

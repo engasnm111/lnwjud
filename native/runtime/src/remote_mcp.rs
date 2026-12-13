@@ -480,7 +480,8 @@ impl RemoteMcp {
         };
         // Wake an older attempt that is still waiting on provider I/O. This
         // attempt subscribes afterwards, so the notification cannot cancel it.
-        self.cancel.send_modify(|value| *value = value.wrapping_add(1));
+        self.cancel
+            .send_modify(|value| *value = value.wrapping_add(1));
         let mut cancelled = self.cancel.subscribe();
 
         // The resources stay in this frame rather than inside the timed future,
@@ -618,9 +619,11 @@ impl RemoteMcp {
             let (mut logged, log) = spawn_ngrok_log(&mut process);
             established.ngrok = Some(process);
             established.ngrok_log = Some(log);
-            let child = established.ngrok.as_mut().ok_or(RuntimeError::Unavailable)?;
-            let reported =
-                wait_ngrok_origin(child, &local_url, &mut logged, cancelled).await?;
+            let child = established
+                .ngrok
+                .as_mut()
+                .ok_or(RuntimeError::Unavailable)?;
+            let reported = wait_ngrok_origin(child, &local_url, &mut logged, cancelled).await?;
             if origin
                 .as_ref()
                 .is_some_and(|configured| configured != &reported)
@@ -752,7 +755,8 @@ impl RemoteMcp {
             inner.close().await;
             inner.state = Some("stopped");
         }
-        self.cancel.send_modify(|value| *value = value.wrapping_add(1));
+        self.cancel
+            .send_modify(|value| *value = value.wrapping_add(1));
     }
 
     pub(crate) async fn stop(&self, store: &Store, local_mcp_url: Option<String>) -> Result<Value> {

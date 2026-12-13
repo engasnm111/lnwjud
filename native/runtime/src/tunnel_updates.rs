@@ -669,7 +669,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rolled_back_start_reports_the_release_that_actually_passed_readiness() -> Result<()> {
+    async fn a_rolled_back_start_reports_the_release_that_actually_passed_readiness() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let mut updates = TunnelUpdates::open(dir.path(), Provider::TunnelClient)?;
         let mut runtime = FixtureRuntime::new();
