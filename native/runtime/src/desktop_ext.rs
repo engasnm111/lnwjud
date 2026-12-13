@@ -1270,9 +1270,7 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
             "Restoring a Recovery Trash item requires explicit user confirmation".to_owned(),
         ));
     }
-    let encrypted = args
-        .recovery_id
-        .strip_prefix(crate::file_checkpoints::TRASH_PREFIX);
+    let encrypted = crate::file_checkpoints::encrypted_recovery_id(&args.recovery_id);
     if (encrypted.is_none() && !valid_recovery_id(&args.recovery_id))
         || !valid_recovery_id(&args.workspace_id)
     {
@@ -1300,8 +1298,6 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
         .ok_or_else(|| RuntimeError::NotFound("Workspace was not found".to_owned()))?;
     let files = crate::files::WorkspaceFiles::open(workspace)?;
     if let Some(id) = encrypted {
-        let id = uuid::Uuid::parse_str(id)
-            .map_err(|_| RuntimeError::Input("Invalid recovery ID".into()))?;
         let written = crate::file_edit::restore_deleted_confirmed(store, &files, id)?;
         let cleanup_pending =
             crate::file_checkpoints::remove_restored(store, &args.workspace_id, id).is_err();

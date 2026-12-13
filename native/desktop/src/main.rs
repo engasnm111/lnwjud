@@ -297,7 +297,16 @@ impl ShellCommand {
                             })
                     })
                 };
-                if request.len() != 3 || !valid_id("workspaceId") || !valid_id(id_key) {
+                let encrypted_trash = id_key == "recoveryId"
+                    && request
+                        .get(id_key)
+                        .and_then(Value::as_str)
+                        .and_then(lnwjud_runtime::profile_ipc::encrypted_recovery_id)
+                        .is_some();
+                if request.len() != 3
+                    || !valid_id("workspaceId")
+                    || !(valid_id(id_key) || encrypted_trash)
+                {
                     return Err(invalid());
                 }
                 return Ok(Some(Self::RestoreRecovery(request.clone())));
@@ -1587,6 +1596,40 @@ mod tests {
             request.insert("userConfirmed".to_owned(), Value::Bool(true));
             assert!(ShellCommand::from_request(command, &request).is_err());
         }
+    }
+
+    #[test]
+    fn encrypted_trash_ids_are_only_valid_for_recovering_deleted_files() {
+        let id = "encrypted:d01c9a14-c26b-47d2-abf0-8f7ec3adaf56";
+        let restore = |workspace: &str, item: &str| {
+            let request =
+                json!({"command":"restoreRecoveryItem","workspaceId":workspace,"recoveryId":item});
+            ShellCommand::from_request("restoreRecoveryItem", request.as_object().unwrap())
+        };
+        assert!(matches!(
+            restore("workspace-1", id),
+            Ok(Some(ShellCommand::RestoreRecovery(_)))
+        ));
+        assert!(restore(id, "item-1").is_err());
+        for invalid in [
+            "encrypted:",
+            "encrypted:../item",
+            "encrypted:encrypted:d01c9a14-c26b-47d2-abf0-8f7ec3adaf56",
+            "other:d01c9a14-c26b-47d2-abf0-8f7ec3adaf56",
+            "encrypted:d01c9a14c26b47d2abf08f7ec3adaf56",
+        ] {
+            assert!(restore("workspace-1", invalid).is_err());
+        }
+        let checkpoint =
+            json!({"command":"restoreCheckpoint","workspaceId":"workspace-1","checkpointId":id});
+        assert!(
+            ShellCommand::from_request("restoreCheckpoint", checkpoint.as_object().unwrap())
+                .is_err()
+        );
+        let bypass = json!({"command":"restoreRecoveryItem","workspaceId":"workspace-1","recoveryId":id,"userConfirmed":true});
+        assert!(
+            ShellCommand::from_request("restoreRecoveryItem", bypass.as_object().unwrap()).is_err()
+        );
     }
 
     #[test]

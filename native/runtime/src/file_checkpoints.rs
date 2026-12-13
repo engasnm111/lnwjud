@@ -154,6 +154,13 @@ pub(crate) const REMOVED: &str = "deleted";
 // disjoint namespace so a missing record can never fall back to the other store.
 pub(crate) const TRASH_PREFIX: &str = "encrypted:";
 
+/// Match the exact IDs emitted by desktop_trash. Legacy IDs never contain a colon.
+pub fn encrypted_recovery_id(value: &str) -> Option<Uuid> {
+    let suffix = value.strip_prefix(TRASH_PREFIX)?;
+    let id = Uuid::parse_str(suffix).ok()?;
+    (id.to_string() == suffix).then_some(id)
+}
+
 pub(crate) fn desktop_trash(store: &Store, workspace: &str) -> Result<Vec<serde_json::Value>> {
     let deleted = listing(store, workspace, Some(100), true)?;
     Ok(deleted.checkpoints.into_iter().map(|item|serde_json::json!({
