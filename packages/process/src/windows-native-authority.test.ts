@@ -65,6 +65,18 @@ describe('native receipt issuer boundary', () => {
 });
 
 describe.skipIf(process.platform !== 'win32')('authenticated native authority', () => {
+  // These checks span multiple authenticated helper processes. Verify the
+  // service decision and the watcher's exit independently of host startup speed.
+  async function connectAfterCancellation(launch: Awaited<ReturnType<WindowsNativeAuthority['prepare']>>): Promise<void> {
+    const child = spawn(launch.executable, [...launch.args], { env: launch.environment });
+    child.stdout.resume();
+    child.stderr.resume();
+    const closed = once(child, 'close');
+    const [observation, exit] = await Promise.all([launch.connect(child), closed]);
+    expect(observation).toMatchObject({ state: 'launch_not_started' });
+    expect(exit).toEqual([125, null]);
+  }
+
   it('attests cancellation received before dispatch without publishing a started acknowledgement', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'native pending cancel '));
     try {
@@ -73,15 +85,13 @@ describe.skipIf(process.platform !== 'win32')('authenticated native authority', 
       const marker = path.join(root, 'target-wrote');
       const launch = await authority.prepare({ directory, binding, executable: process.execPath, args: ['-e', 'require("fs").writeFileSync(process.argv[1],"ran")', marker], cwd: root, timeoutMs: 10000 });
       expect(await launch.cancel()).toMatchObject({ state: 'launch_not_started' });
-      const child = spawn(launch.executable, [...launch.args], { env: launch.environment });
-      child.stdout.resume(); child.stderr.resume(); const closed = once(child, 'close');
-      await launch.connect(child); await closed;
+      await connectAfterCancellation(launch);
       // An attempt cancelled before dispatch is proven never-started, not terminal.
       expect(await launch.inspect()).toMatchObject({ state: 'launch_not_started' });
       await expect(readFile(path.join(directory, 'containment.started.json'))).rejects.toMatchObject({ code: 'ENOENT' });
       await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally { await rm(root, { recursive: true, force: true }); }
-  });
+  }, 60_000);
 
   it('pins the executable and ancestors before hashing until authenticated start, refusing overwrite, delete and swap', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'native pinned image '));
@@ -148,13 +158,14 @@ describe.skipIf(process.platform !== 'win32')('authenticated native authority', 
       const request = { directory, binding, executable: process.execPath, args: ['-e', 'require("fs").writeFileSync(process.argv[1],"ran")', marker], cwd: root, timeoutMs: 10000 };
       const launch = await authority.prepare(request);
       expect(await launch.abortBeforeLaunch()).toMatchObject({ state: 'launch_not_started' });
-      const child = spawn(launch.executable, [...launch.args], { env: launch.environment }); child.stdout.resume(); child.stderr.resume(); const closed = once(child, 'close');
-      await launch.connect(child); await closed;
+      await connectAfterCancellation(launch);
       expect(await authority.inspect({ directory, binding })).toMatchObject({ state: 'launch_not_started' });
       await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
       await expect(authority.prepare(request)).rejects.toThrow('NATIVE_SERVICE_PREPARE_UNVERIFIED');
+      expect(await authority.inspect({ directory, binding })).toMatchObject({ state: 'launch_not_started', binding });
+      await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally { await rm(root, { recursive: true, force: true }); }
-  });
+  }, 60_000);
 
   it('records abort before preparation, while an already dispatched target never becomes launch_not_started', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'native dispatch '));
