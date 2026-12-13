@@ -69,6 +69,11 @@ pub(crate) fn sample(child: Option<&Child>) -> Option<Sample> {
 }
 
 #[cfg(target_os = "linux")]
+fn statm_resident_pages(statm: &str) -> Option<u64> {
+    statm.split_ascii_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn sample(child: Option<&Child>) -> Option<Sample> {
     let pid = child.map(Child::id).unwrap_or_else(std::process::id);
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -90,8 +95,14 @@ pub(crate) fn sample(child: Option<&Child>) -> Option<Sample> {
     if ticks <= 0 || page <= 0 {
         return None;
     }
+    let mut resident = number(24)?;
+    if child.is_none() && resident == 0 {
+        // User-mode emulation can leave the runtime's own stat RSS field empty.
+        // Read only self here so we never resample a potentially recycled child PID.
+        resident = statm_resident_pages(&std::fs::read_to_string("/proc/self/statm").ok()?)?;
+    }
     Some(Sample::new(
-        number(24)?.checked_mul(page as u64)?,
+        resident.checked_mul(page as u64)?,
         (number(14)? + number(15)?) as f64 / ticks as f64,
         uptime - number(22)? as f64 / ticks as f64,
     ))
@@ -137,6 +148,19 @@ pub(crate) fn sample(_: Option<&Child>) -> Option<Sample> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn statm_reports_resident_pages_not_virtual_or_shared_pages() {
+        use super::statm_resident_pages;
+        assert_eq!(
+            statm_resident_pages("37907 2117 1128 1173 0 35655 0\n"),
+            Some(2117)
+        );
+        assert_eq!(statm_resident_pages("10\t0 0"), Some(0));
+        assert_eq!(statm_resident_pages("100"), None);
+        assert_eq!(statm_resident_pages("100 -1"), None);
+    }
+
     #[test]
     fn runtime_has_observed_memory() {
         let sample = super::sample(None).expect("native runtime RSS");

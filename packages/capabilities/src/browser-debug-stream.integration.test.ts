@@ -49,8 +49,11 @@ describe('installed browser retained observations', () => {
       attestedTabId = first.id;
       const firstId = streamId(await backend.execute(start(first.id)));
       const secondId = streamId(await backend.execute(start(second.id)));
-      await protocol.request(first.id, 'Page.navigate', { url: `http://127.0.0.1:${httpPort}/a` });
-      await protocol.request(second.id, 'Page.navigate', { url: `http://127.0.0.1:${httpPort}/b` });
+      for (const [tab, route] of [[first, 'a'], [second, 'b']] as const) {
+        const navigation = await protocol.request(tab.id, 'Page.navigate', { url: `http://127.0.0.1:${httpPort}/${route}` });
+        expect(navigation).toMatchObject({ result: { frameId: expect.any(String) } });
+        expect(navigation).not.toHaveProperty('result.errorText');
+      }
       await until(async () => JSON.stringify(await backend.execute(read(firstId))).includes('tab-a request complete'));
       await until(async () => JSON.stringify(await backend.execute(read(secondId))).includes('tab-b request complete'));
       const firstPage = success(await backend.execute(read(firstId)));
@@ -130,15 +133,16 @@ function closeServer(server: Server): Promise<void> { server.closeAllConnections
 async function until(predicate: () => Promise<boolean>): Promise<void> { const deadline = Date.now() + 20_000; while (!await predicate()) { if (Date.now() > deadline) throw new Error('Real browser observation timed out'); await new Promise((resolve) => setTimeout(resolve, 25)); } }
 async function stopBrowser(browser: ChildProcess, protocol: NodeBrowserCdpProtocol, attestedTabId: string | null): Promise<void> {
   if (attestedTabId !== null) {
-    let gracefulReceipt = false;
     try {
-      const response = await protocol.request(attestedTabId, 'Browser.close', {});
-      gracefulReceipt = isRecord(response) && isRecord(response.result) && response.error === undefined;
-    } catch { gracefulReceipt = false; }
-    if (gracefulReceipt) {
-      const deadline = Date.now() + 2000;
-      while (browser.exitCode === null && browser.signalCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-      if (browser.exitCode !== null || browser.signalCode !== null) return;
+      await protocol.request(attestedTabId, 'Browser.close', {});
+    } catch {
+      // Chromium may close the debugger socket before sending the response.
+    }
+    const deadline = Date.now() + 2000;
+    while (browser.exitCode === null && browser.signalCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    if (browser.exitCode !== null || browser.signalCode !== null) {
+      if (browser.exitCode !== 0 || (await protocol.status()).ready) throw new Error('Clean browser fixture exit was not confirmed');
+      return;
     }
   }
   if (browser.pid !== undefined) await createProcessTreeTerminator().stop(browser, browser.pid);

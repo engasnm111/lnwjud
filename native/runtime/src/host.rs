@@ -3890,6 +3890,27 @@ mod tests {
         Ok(())
     }
 
+    async fn pending_provider_gateway(host: &ProfileHost) -> Result<u16> {
+        let port: u16 = host
+            .state
+            .setting(crate::remote_mcp::GATEWAY_PORT)?
+            .ok_or(RuntimeError::Unavailable)?
+            .parse()
+            .map_err(|_| RuntimeError::Unavailable)?;
+        assert_ne!(
+            port, 0,
+            "the pending gateway did not publish its bound port"
+        );
+        assert_eq!(
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        Ok(port)
+    }
+
     #[tokio::test]
     async fn provider_readiness_never_holds_the_desktop_lock() -> Result<()> {
         // The maintenance tick and every IPC request share `desktop.host`.
@@ -3908,24 +3929,23 @@ mod tests {
         // through its own client timeout.
         let hanging = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let origin = format!("http://{}", hanging.local_addr()?);
+        let (probed, mut probed_seen) = tokio::sync::watch::channel(false);
         let leftovers = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((socket, _)) = hanging.accept().await {
                 held.push(socket);
+                probed.send_replace(true);
             }
             std::future::pending::<()>().await;
         });
         host.remote_mcp
             .set_transport(&host.state, None, "cloudflare")
             .await?;
-        let gateway_port: u16 = host
-            .state
-            .setting(crate::remote_mcp::GATEWAY_PORT)?
-            .ok_or(RuntimeError::Unavailable)?
-            .parse()
-            .map_err(|_| RuntimeError::Unavailable)?;
         {
             let connection = host.state.connection()?;
+            // Allocate at bind time so concurrent tests cannot take a port
+            // between transport selection and the actual gateway startup.
+            crate::store::write_setting(&connection, crate::remote_mcp::GATEWAY_PORT, "0")?;
             crate::store::write_setting(&connection, crate::remote_mcp::EXTERNAL_ORIGIN, &origin)?;
             crate::store::write_setting(&connection, crate::remote_mcp::DESIRED, "true")?;
         }
@@ -3944,19 +3964,11 @@ mod tests {
         // `Work` owns everything it needs, which is what lets a caller run it
         // detached from the desktop lock.
         let running = tokio::spawn(work.run());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while host
-            .remote_mcp
-            .status(&host.state, host.active_mcp_url())
-            .await?["state"]
-            != "starting"
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Remote MCP never reported a starting state"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), probed_seen.wait_for(|seen| *seen))
+            .await
+            .map_err(|_| RuntimeError::Unavailable)?
+            .map_err(|_| RuntimeError::Unavailable)?;
+        let gateway_port = pending_provider_gateway(&host).await?;
         let polled = tokio::time::Instant::now();
         assert_eq!(
             host.remote_mcp
@@ -4026,14 +4038,9 @@ mod tests {
         host.remote_mcp
             .set_transport(&host.state, None, "cloudflare")
             .await?;
-        let gateway_port: u16 = host
-            .state
-            .setting(crate::remote_mcp::GATEWAY_PORT)?
-            .ok_or(RuntimeError::Unavailable)?
-            .parse()
-            .map_err(|_| RuntimeError::Unavailable)?;
         {
             let connection = host.state.connection()?;
+            crate::store::write_setting(&connection, crate::remote_mcp::GATEWAY_PORT, "0")?;
             crate::store::write_setting(&connection, crate::remote_mcp::EXTERNAL_ORIGIN, &origin)?;
             crate::store::write_setting(&connection, crate::remote_mcp::DESIRED, "true")?;
         }
@@ -4054,6 +4061,7 @@ mod tests {
         .await
         .map_err(|_| RuntimeError::Unavailable)?
         .map_err(|_| RuntimeError::Unavailable)?;
+        let gateway_port = pending_provider_gateway(&host).await?;
         assert_eq!(
             host.remote_mcp
                 .status(&host.state, host.active_mcp_url())
