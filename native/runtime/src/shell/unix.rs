@@ -10,12 +10,7 @@ use std::{
 use super::{CapturedOutput, ShellOutput};
 use crate::{Result, RuntimeError};
 
-pub(super) fn run(
-    command: &mut Command,
-    deadline: Instant,
-    limit: usize,
-    job: &crate::process_activity::ShellJob<'_>,
-) -> Result<ShellOutput> {
+pub(crate) fn isolate_process_group(command: &mut Command) {
     // SAFETY: only async-signal-safe operations run between fork and exec.
     // A private session prevents unrelated processes from joining the shell group.
     unsafe {
@@ -26,6 +21,15 @@ pub(super) fn run(
             Ok(())
         });
     }
+}
+
+pub(super) fn run(
+    command: &mut Command,
+    deadline: Instant,
+    limit: usize,
+    job: &crate::process_activity::ShellJob<'_>,
+) -> Result<ShellOutput> {
+    isolate_process_group(command);
     let mut child = command.spawn().map_err(|error| {
         RuntimeError::Input(format!("The shell command could not be started: {error}"))
     })?;
@@ -175,21 +179,29 @@ pub(crate) fn check_signal_error(child: &mut Child, error: io::Error) -> io::Res
     Err(error)
 }
 
-fn stop_group(child: &mut Child) -> io::Result<()> {
-    let pid = child.id() as libc::pid_t;
+// Call only while exclusively holding the unreaped child spawned in its own session.
+pub(crate) fn signal_process_group(child_id: u32) -> io::Result<()> {
+    let pid = child_id as libc::pid_t;
     if pid <= 1 {
-        return Err(io::Error::other("Invalid shell process group"));
+        return Err(io::Error::other("Invalid process group"));
     }
     // SAFETY: waitid writes to siginfo without reaping. If the child is no
     // longer ours, never signal a group by its potentially recycled number.
     let mut info = MaybeUninit::<libc::siginfo_t>::uninit();
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-    if unsafe { libc::waitid(libc::P_PID, child.id(), info.as_mut_ptr(), flags) } == -1 {
+    if unsafe { libc::waitid(libc::P_PID, child_id, info.as_mut_ptr(), flags) } == -1 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: setsid made this unreaped child the private group leader.
     if unsafe { libc::killpg(pid, libc::SIGKILL) } == -1 {
-        check_signal_error(child, io::Error::last_os_error())?;
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn stop_group(child: &mut Child) -> io::Result<()> {
+    if let Err(error) = signal_process_group(child.id()) {
+        check_signal_error(child, error)?;
     }
     if wait_until(
         child,

@@ -354,6 +354,8 @@ impl Processes {
             crate::windows_process_tree::spawn(&mut command).map_err(|error| {
                 RuntimeError::Input(format!("Contained process could not be started: {error}"))
             })?;
+        #[cfg(unix)]
+        shell::isolate_process_group(&mut command);
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|error| {
             RuntimeError::Input(format!("Process could not be started: {error}"))
@@ -542,21 +544,18 @@ impl Processes {
         }
         {
             #[cfg(windows)]
-            if let Err(error) = entry.tree.terminate() {
+            let termination = entry.tree.terminate();
+            #[cfg(unix)]
+            let termination = shell::signal_process_group(entry.child.id())
+                .or_else(|error| shell::check_signal_error(&mut entry.child, error));
+            #[cfg(not(any(windows, unix)))]
+            let termination = entry.child.kill();
+            if let Err(error) = termination {
                 if entry.state != "termination_unverified" {
                     entry.activity.record("termination_unverified", None);
                 }
                 entry.state = "termination_unverified";
                 return Err(error.into());
-            }
-            #[cfg(not(windows))]
-            match entry.child.kill() {
-                Ok(()) => {}
-                Err(error) => {
-                    if entry.child.try_wait()?.is_none() {
-                        return Err(error.into());
-                    }
-                }
             }
             entry.child.wait()?;
             entry.state = "stopped";

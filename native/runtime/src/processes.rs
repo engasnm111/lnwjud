@@ -151,6 +151,8 @@ impl ManagedProcesses {
             .map_err(|error| {
                 RuntimeError::Input(format!("Contained process could not be started: {error}"))
             })?;
+        #[cfg(unix)]
+        crate::shell::isolate_process_group(command.as_std_mut());
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|error| {
             RuntimeError::Input(format!("Process could not be started: {error}"))
@@ -263,18 +265,21 @@ impl ManagedProcesses {
         }
         {
             #[cfg(windows)]
-            if let Err(error) = entry.tree.terminate() {
+            let termination = entry.tree.terminate();
+            #[cfg(unix)]
+            let termination = entry
+                .child
+                .id()
+                .ok_or_else(|| std::io::Error::other("Process already reaped"))
+                .and_then(crate::shell::signal_process_group);
+            #[cfg(not(any(windows, unix)))]
+            let termination = entry.child.start_kill();
+            if let Err(error) = termination {
                 if entry.state != "termination_unverified" {
                     entry.activity.record("termination_unverified", None);
                 }
                 entry.state = "termination_unverified";
                 return Err(error.into());
-            }
-            #[cfg(not(windows))]
-            if let Err(error) = entry.child.start_kill() {
-                if entry.child.try_wait()?.is_none() {
-                    return Err(error.into());
-                }
             }
             match tokio::time::timeout(std::time::Duration::from_secs(3), entry.child.wait()).await
             {
@@ -437,6 +442,97 @@ fn project_dev_command(root: &Path) -> Result<(String, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stops_the_managed_process_group() -> Result<()> {
+        use std::io::{ErrorKind, Read};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::time::Duration;
+
+        async fn wait_for_pipe(reader: &mut std::fs::File, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match reader.read(&mut [0]) {
+                        Ok(bytes) if bytes == expected => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                        Err(error) => panic!("{error}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("expected a ready child before Stop and EOF afterwards");
+        }
+
+        for desktop in [true, false] {
+            let profile = tempfile::tempdir()?;
+            let project = tempfile::tempdir()?;
+            let store = Arc::new(Store::open(profile.path())?);
+            let workspace = store.register_workspace(project.path())?;
+            let root = &workspace.real_root_path;
+            // Only the grandchild holds the writer. EOF proves it exited even on
+            // hosts where a zombie still answers a signal-0 probe.
+            let pipe = root.join("child.pipe");
+            assert!(Command::new("mkfifo").arg(&pipe).status().await?.success());
+            let mut reader = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe)?;
+            let fixture = root.join("fixture");
+            std::fs::write(
+                &fixture,
+                "#!/bin/sh\n(printf x; exec /bin/sleep 30) > child.pipe &\nwait\n",
+            )?;
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700))?;
+            let host = crate::mcp::McpHost::new(
+                crate::files::WorkspaceFiles::open(workspace.clone())?,
+                store.clone(),
+                "desktop-mcp-http",
+            );
+            let db = store.connection()?;
+            crate::store::write_setting(&db, "permission_profile", "full")?;
+            crate::store::write_setting(&db, "desktop_full_bypass_all", "true")?;
+            drop(db);
+            let call = |name: &str, args: Value| {
+                host.invoke(name.to_owned(), args.as_object().unwrap().clone())
+            };
+            let started = if desktop {
+                let mut command = Command::new(&fixture);
+                command.current_dir(root);
+                store
+                    .desktop_processes
+                    .spawn(
+                        store.mutation_gate.enter(&workspace.id)?,
+                        &workspace.id,
+                        root,
+                        "fixture",
+                        &[],
+                        command,
+                    )
+                    .await?
+            } else {
+                call("process_start", json!({"executable":fixture}))
+                    .await
+                    .structured_content
+                    .unwrap()
+            };
+            let id = started["processId"].as_str().unwrap();
+            wait_for_pipe(&mut reader, 1).await;
+            let stopped = if desktop {
+                store.desktop_processes.stop(id).await?
+            } else {
+                call("process_stop", json!({"processId":id}))
+                    .await
+                    .structured_content
+                    .unwrap()
+            };
+            assert_eq!(stopped["stopped"], true);
+            wait_for_pipe(&mut reader, 0).await;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn desktop_process_fences_mcp_mutations_until_verified_stop() -> Result<()> {
