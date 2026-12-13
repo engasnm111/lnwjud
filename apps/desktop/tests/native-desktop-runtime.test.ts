@@ -116,6 +116,11 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
         const row = (await api.listProcesses()).find(item => item.id === processId);
         expect(row).toMatchObject({ workspaceId, sessionId: expect.any(String), state: 'running', args: [], logSummary: '' });
         const scope = { source: 'process' as const, workspaceId, sessionId: row!.sessionId };
+        // The running event precedes Node's first write. A later output event
+        // belongs in the live log even if we already cleared the running line.
+        await expect.poll(async () => (await api.getLogSnapshot()).lines.some(line =>
+          line.source === 'process' && line.sessionId === row!.sessionId &&
+          line.text.includes(processId) && line.text.includes('output received'))).toBe(true);
         const snapshot = await api.getLogSnapshot();
         const lines = snapshot.lines.filter(line => line.source === 'process' && line.sessionId === row!.sessionId);
         expect(lines.some(line => line.text.includes(processId) && line.text.includes('running'))).toBe(true);
