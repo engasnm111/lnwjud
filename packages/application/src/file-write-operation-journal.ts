@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Result } from '@lnwjud/domain';
 import type { FileActor, WriteFileRequest, WriteFileResult } from './file-service.js';
 
@@ -19,6 +20,24 @@ const operationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9
 
 export function validFileWriteOperationId(value: string): boolean {
   return operationIdPattern.test(value);
+}
+
+// Windows may deny replacement while a status reader has the pending file open.
+// Hold new readers briefly and retry only the rename of the flushed receipt.
+const publications = new Map<string, Promise<void>>();
+
+async function publishReceipt(temporary: string, destination: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(temporary, destination);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== 'win32' || attempt >= 5 ||
+        (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error;
+      await delay(15 * (attempt + 1));
+    }
+  }
 }
 
 /**
@@ -44,9 +63,13 @@ export class FileWriteOperationJournal {
   }
 
   private async load(operationId: string): Promise<FileWriteOperationReceipt | undefined> {
+    const file = this.receiptPath(operationId);
+    // If publication failed, the pending admission on disk still prevents replay.
+    const publishing = publications.get(file);
+    if (publishing) await publishing.catch(() => undefined);
     let raw: string;
     try {
-      raw = await readFile(this.receiptPath(operationId), 'utf8');
+      raw = await readFile(file, 'utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
@@ -101,7 +124,14 @@ export class FileWriteOperationJournal {
     const temporary = path.join(this.directory, `${receipt.operationId}.${process.pid}.${Date.now()}.tmp`);
     try {
       await writeFile(temporary, JSON.stringify(terminal), { encoding: 'utf8', flag: 'wx', mode: 0o600, flush: true });
-      await rename(temporary, this.receiptPath(receipt.operationId));
+      const file = this.receiptPath(receipt.operationId);
+      const publishing = publishReceipt(temporary, file);
+      publications.set(file, publishing);
+      try {
+        await publishing;
+      } finally {
+        if (publications.get(file) === publishing) publications.delete(file);
+      }
     } finally {
       await rm(temporary, { force: true }).catch(() => undefined);
     }
