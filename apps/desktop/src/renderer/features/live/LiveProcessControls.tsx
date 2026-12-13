@@ -33,7 +33,7 @@ export function useProcessInventory(enabled: boolean): { inventory: Inventory; r
       if (!disposed) timer = window.setTimeout(() => { void poll(); }, document.hidden ? 5_000 : 1_500);
     }
     void poll();
-    return () => {
+    return (): void => {
       disposed = true;
       window.clearTimeout(timer);
     };

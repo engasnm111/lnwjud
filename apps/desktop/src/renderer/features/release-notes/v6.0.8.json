@@ -1,6 +1,26 @@
 {
   "version": "6.0.8",
   "entries": {
+    "liveProcesses": {
+      "th": {
+        "title": "ดูและหยุดงานจาก Live Logs",
+        "description": "เปิดแท็บ Processes ในหน้าหลักหรือหน้าต่างแยกเพื่อดูสถานะและรหัสจบงาน รวมถึงคำสั่ง WSL เลือกหยุดงานแล้วยืนยันเพื่อหยุดงานนั้นพร้อมโปรเซสลูก ส่วนปุ่มพักบันทึกจะพักเฉพาะการแสดงผล"
+      },
+      "en": {
+        "title": "View and stop jobs in Live Logs",
+        "description": "Open Processes in the main or detached window to see job status and exit codes, including WSL commands. Confirm Stop to end the selected job and its child processes. Pausing the log leaves jobs running."
+      }
+    },
+    "projectTools": {
+      "th": {
+        "title": "บันทึกความคืบหน้าของ Goal ในโปรเจกต์รองได้",
+        "description": "เมื่อเปิดหลายโปรเจกต์ ระบบเลือกโปรเจกต์ของ Goal ให้เมื่อส่งเพียงรหัส Goal การค้นหาเครื่องมือให้ความสำคัญกับคำสั่งที่ตรงกับชื่อไฟล์ และตรวจการเปลี่ยนแปลงของสัญลักษณ์ในไฟล์หน้าถัดไปได้"
+      },
+      "en": {
+        "title": "Save progress on goals in other active projects",
+        "description": "When you supply only a goal ID, updates follow the goal to its active project. Tool search prioritizes file operations for requests such as “read note.txt”. You can also page through changed files to find declarations."
+      }
+    },
     "desktopTools": {
       "th": {
         "title": "กลับมาควบคุมหน้าต่างและอ่านหน้าจอได้อีกครั้ง",

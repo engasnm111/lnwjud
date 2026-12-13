@@ -4,6 +4,12 @@ Release history is maintained here for release authoring; the [README](README.md
 
 ### What's new in v6.0.8
 
+- Track jobs and WSL exit codes in Live Logs → Processes. Stop a selected job and its child processes from the main window or the detached viewer. Pausing or clearing the log leaves jobs running.
+
+- Save progress on goals in secondary active projects. When a client omits the project ID, goal updates use the owning project. File requests such as `read note.txt` rank `read_file` first. Use `fileOffset` in `changed_symbols` to scan later files.
+
+- Compare screenshots without sending both images back to the host. Set `referenceOnly` when capturing each image and use the two IDs in the same session and project before they expire.
+
 - Read batches with per-file errors using `read_many_files`, register a subproject without switching the active project, and recover deleted files from project checkpoints. Compare PDF pages, read local Office files, and query SQLite data in the active project.
 
 - Inspect a managed browser tab by its exact ID and origin. Console and network samples return event counts without request bodies or headers. Use `web_fetch` for a bounded public HTTPS read.

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { ToolCatalogItem } from '@lnwjud/ipc-contracts';
 import { describe, expect, it } from 'vitest';
 import { createNativeDesktopApi, type NativeDesktopRequest } from '../src/renderer/native-desktop-api.js';
 
@@ -142,7 +143,7 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
       const { api } = host;
       const setGroup = api.setToolGroupEnabled;
       if (!setGroup) throw new Error('Missing native group controls');
-      const catalog = async () => (await host.api.getToolCatalog({ locale: 'th' })).items;
+      const catalog = async (): Promise<readonly ToolCatalogItem[]> => (await host.api.getToolCatalog({ locale: 'th' })).items;
       const initial = await catalog();
       for (const group of ['browser', 'office', 'codex', 'wsl', 'ecc'] as const) {
         const tools = initial.filter(item => item.toolGroup?.id === group);

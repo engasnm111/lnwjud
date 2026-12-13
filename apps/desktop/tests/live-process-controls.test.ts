@@ -46,15 +46,15 @@ describe('Live Logs process controls', () => {
   it('refuses stale, terminal and reassigned job handles', async () => {
     const stopProcess = vi.fn();
     for (const update of [{ id: 'replacement' }, { sessionId: 'other' }, { workspaceId: 'other' }, { executable: 'other' }, { state: 'failed' as const }]) {
-      const listProcesses = async () => [{ ...job, ...update }];
+      const listProcesses = async (): Promise<ProcessSummary[]> => [{ ...job, ...update }];
       expect(await confirmProcessStop({ listProcesses, stopProcess }, job)).toBe('stale');
     }
     expect(stopProcess).not.toHaveBeenCalled();
   });
 
   it('distinguishes a missing target from an unverified stop and a disconnected listing', async () => {
-    const listProcesses = async () => [job];
-    const stopProcess = async () => ({ stopped: false });
+    const listProcesses = async (): Promise<ProcessSummary[]> => [job];
+    const stopProcess = async (): Promise<{ stopped: boolean }> => ({ stopped: false });
     expect(await confirmProcessStop({ listProcesses, stopProcess }, job)).toBe('stale');
     expect(await confirmProcessStop({ listProcesses, stopProcess: async () => { throw new Error(); } }, job)).toBe('unverified');
     expect(await confirmProcessStop({ listProcesses: async () => { throw new Error(); }, stopProcess }, job)).toBe('unavailable');
