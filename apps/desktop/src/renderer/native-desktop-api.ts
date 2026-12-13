@@ -201,7 +201,7 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
 
   async function toolCatalog(locale: UiLocale): Promise<ToolCatalogSnapshot> {
     const { items } = await request<{ readonly items: readonly ToolCatalogItem[] }>('getNativeToolCatalog');
-    const th = locale === 'th';
+    const t = createTranslator(locale);
     // Navigation offers a place to inspect the issue. Never change the policy,
     // enable an optional group or install a provider on the user's behalf.
     return {
@@ -215,22 +215,22 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       remediations: [
         {
           id: 'native_tunnel',
-          title: th ? 'ตรวจการเชื่อมต่อระยะไกล' : 'Review the remote connection',
-          explanation: th ? 'ดูสถานะตัวเชื่อมต่อและตำแหน่งไฟล์ในหน้าตั้งค่า หากใช้เฉพาะในเครื่องไม่จำเป็นต้องเปิด Tunnel' : 'Check the client status and path in settings. Local projects can run without a tunnel.',
+          title: t('doctor.tunnelReview'),
+          explanation: t('doctor.tunnelReviewDetail'),
           steps: [],
           actions: [{ kind: 'open_settings', target: 'tunnel' }],
         },
         {
           id: 'native_policy',
-          title: th ? 'ตรวจสิทธิ์ของเครื่องมือ' : 'Review tool permissions',
-          explanation: th ? 'โปรไฟล์ปัจจุบันจำกัดเครื่องมือนี้ ตรวจนโยบายก่อนเปลี่ยนสิทธิ์' : 'The current profile restricts this tool. Review the policy before making changes.',
+          title: t('doctor.toolPolicy'),
+          explanation: t('doctor.toolPolicyDetail'),
           steps: [],
           actions: [{ kind: 'open_settings', target: 'security' }, { kind: 'recheck', requirementIds: ['native_policy'] }],
         },
         {
           id: 'native_setup',
-          title: th ? 'ตรวจการตั้งค่าเครื่องมือ' : 'Review tool setup',
-          explanation: th ? 'ตรวจสถานะเครื่องมือในเครื่อง แล้วตรวจซ้ำเมื่อตั้งค่าเสร็จ' : 'Check the local tool settings and recheck after setup.',
+          title: t('doctor.toolSetup'),
+          explanation: t('doctor.toolSetupDetail'),
           steps: [],
           actions: [{ kind: 'open_settings', target: 'tools' }, { kind: 'recheck', requirementIds: ['native_setup'] }],
         },

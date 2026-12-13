@@ -1,3 +1,4 @@
+import { createTranslator } from '../../i18n/index.js';
 import type { GitDocumentPreview, UiLocale } from '@lnwjud/ipc-contracts';
 import type { ReactElement } from 'react';
 
@@ -11,21 +12,21 @@ export function DocumentPane({ preview, locale, label }: {
   readonly locale: UiLocale;
   readonly label: string;
 }): ReactElement {
-  const th = locale === 'th';
-  const empty = th ? 'ไม่พบข้อความที่อ่านได้' : 'No readable text found';
-  const partial = th ? 'แสดงเฉพาะส่วนแรกของไฟล์' : 'Showing only the first part of the file';
-  const cached = th ? 'แสดงค่าที่บันทึกไว้ โดยไม่คำนวณสูตรใหม่' : 'Saved values only. Formulas are not recalculated.';
+  const t = createTranslator(locale);
+  const empty = t('document.empty');
+  const partial = t('document.partial');
+  const cached = t('document.cached');
   if ('error' in preview) {
     const message = preview.error === 'too_large'
-      ? (th ? 'ไฟล์เกินขนาดที่แสดงตัวอย่างได้' : 'This document exceeds the preview limit.')
-      : (th ? 'อ่านตัวอย่างไม่ได้ โปรดตรวจสอบรูปแบบและการเข้ารหัสไฟล์' : 'Cannot read this document. Check the file format and encryption.');
+      ? t('document.tooLarge')
+      : t('document.unreadable');
     return <section className="git-document"><strong>{label}</strong><p>{message}</p></section>;
   }
   const title = { pdf: 'PDF', slides: 'PowerPoint', excel: 'Excel', word: 'Word' }[preview.kind];
-  const unit = preview.kind === 'slides' ? (th ? 'สไลด์' : 'Slide') : (th ? 'หน้า' : 'Page');
+  const unit = preview.kind === 'slides' ? t('document.slide') : t('document.page');
   return (
     <section className="git-document" aria-label={label}>
-      <header><strong>{label}</strong><span>{title} · {th ? 'ตัวอย่างเนื้อหา' : 'Content preview'}</span></header>
+      <header><strong>{label}</strong><span>{title} · {t('document.contentPreview')}</span></header>
       {preview.truncated && <p className="hint">{partial}</p>}
       {preview.kind === 'excel' ? <>
         <p className="hint">{cached}</p>
