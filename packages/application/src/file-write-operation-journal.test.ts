@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ok } from '@lnwjud/domain';
-import { FileWriteOperationJournal } from './file-write-operation-journal.js';
+import { FileWriteOperationJournal, type FileWriteOperationReceipt } from './file-write-operation-journal.js';
 
 vi.mock('node:fs/promises', { spy: true });
 
@@ -18,7 +18,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-async function startWrite() {
+async function startWrite(): Promise<{ journal: FileWriteOperationJournal; receipt: FileWriteOperationReceipt }> {
   root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-journal-'));
   const journal = new FileWriteOperationJournal(root);
   const { receipt } = await journal.begin(id, actor, 'workspace', request);
