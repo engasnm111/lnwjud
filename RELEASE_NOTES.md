@@ -12,7 +12,15 @@ Release history is maintained here for release authoring; the [README](README.md
 
 - Browse MCP call history in Doctor without repeated calls across pages. Review the source and time of diagnostic checks, inspect job evidence and confirm which owned task to stop.
 
-- Follow process output in Live Logs from the main or detached window. The MCP status bars now show whether the server is listening for requests.
+- Preview new files before staging them in Git. Read text, images, Word paragraphs, PDF text by page, Excel worksheets and PowerPoint slide text. Compare staged and unstaged edits separately.
+
+- Restore deleted files from encrypted trash or undo an edit from a checkpoint. Recovery shows checkpoint sizes and keeps the two cleanup actions separate.
+
+- Follow and stop an owned process from the main or detached Live Logs window. After a runtime restart, the viewer reads the new log stream.
+
+- Retry individual dashboard checks and open the relevant settings from Doctor. The MCP status bars show whether the server is listening for requests.
+
+- Recover a stopped Desktop worker after the profile becomes available. On Windows, simultaneous jobs retry lock acquisition without repeating a reservation.
 
 ### What's new in v6.0.8
 

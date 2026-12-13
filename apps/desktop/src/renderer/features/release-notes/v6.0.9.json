@@ -13,12 +13,12 @@
     },
     "projects": {
       "th": {
-        "title": "นำโปรเจกต์ออกได้โดยเก็บประวัติ",
-        "description": "ถอดทะเบียนโปรเจกต์ได้โดยเก็บโฟลเดอร์ ไฟล์ Git และประวัติงานไว้ หากมีงานค้าง แอปจะแจ้งให้จัดการก่อน หน้า Git เปิดดูข้อความ รูปภาพ และเนื้อหา Word, PDF, Excel กับ PowerPoint ได้ตั้งแต่ก่อนเพิ่มไฟล์เข้า Git"
+        "title": "ถอดทะเบียนโปรเจกต์โดยเก็บประวัติไว้",
+        "description": "แอปตรวจงานค้างและสำรองข้อมูลก่อนถอดทะเบียน ไฟล์ โฟลเดอร์ .git และประวัติงานยังอยู่ เมื่อเพิ่มโปรเจกต์กลับ คุณเลือกเชื่อมประวัติเดิมได้"
       },
       "en": {
         "title": "Remove a project and keep its history",
-        "description": "Unregister a project while keeping its files, Git repository and past jobs. The app explains when pending work prevents removal. The Git view now previews text, images and content from Word, PDF, Excel and PowerPoint files even before you stage them."
+        "description": "The app checks for unfinished work and backs up the project registration before removal. Files, Git history and completed jobs stay intact. When you add the project again, you can reconnect its history."
       }
     },
     "office": {
@@ -33,12 +33,12 @@
     },
     "doctor": {
       "th": {
-        "title": "ดูประวัติและหยุดงานจาก Doctor",
-        "description": "ดูคำขอ MCP โดยไม่ซ้ำระหว่างหน้า ตรวจหลักฐานของไฟล์ที่สร้าง และยืนยันก่อนหยุดงานที่ตรวจสอบเจ้าของได้ ติดตามสถานะใน Live Logs ได้ทั้งหน้าหลักและหน้าต่างแยก"
+        "title": "ตามหาคำขอและผลลัพธ์ใน Doctor",
+        "description": "เลื่อนดูประวัติ MCP โดยไม่ซ้ำระหว่างหน้า ตรวจแหล่งที่มาและเวลาที่ตรวจ เปิดผลลัพธ์ของงาน และไปยังหน้าตั้งค่าที่เกี่ยวข้องได้โดยตรง"
       },
       "en": {
-        "title": "Inspect history and stop jobs from Doctor",
-        "description": "Page through distinct MCP requests, verify generated files and confirm before stopping a job with a known owner. Follow the process in either Live Logs window."
+        "title": "Find calls and results in Doctor",
+        "description": "Page through MCP calls without duplicates. Check when and where a diagnostic ran, inspect job results and generated files, or jump to the relevant settings."
       }
     },
     "status": {
@@ -49,6 +49,46 @@
       "en": {
         "title": "See which information is unavailable",
         "description": "The dashboard identifies failed data sources and lets you retry. Both status bars show whether the local MCP listener is running."
+      }
+    },
+    "git": {
+      "th": {
+        "title": "ดูไฟล์ใหม่ในหน้า Git ได้ก่อน Stage",
+        "description": "เปิดข้อความ รูปภาพ เนื้อหา Word และ PowerPoint ข้อความ PDF แยกตามหน้า และตาราง Excel แยกตามชีตได้ทันที หากไฟล์มีทั้งส่วนที่ Stage แล้วและส่วนที่แก้เพิ่ม ให้สลับดูทั้งสองชุดได้"
+      },
+      "en": {
+        "title": "Preview new files before staging",
+        "description": "Open text, images, DOCX paragraphs, PDF text by page, XLSX sheets and PPTX slide text directly in Git. For files with both staged and unstaged edits, switch between HEAD, the index and the working tree."
+      }
+    },
+    "recovery": {
+      "th": {
+        "title": "กู้ไฟล์ที่ลบหรือย้อนกลับก่อนแก้ไข",
+        "description": "หน้า Recovery แสดงไฟล์ในถังขยะเข้ารหัสและขนาดจุดคืนค่า ตรวจสอบไฟล์ก่อนยืนยันกู้คืนได้ การล้างถังขยะและการล้างจุดคืนค่าแยกกัน"
+      },
+      "en": {
+        "title": "Restore deleted files or undo an edit",
+        "description": "Recovery lists files in encrypted trash and shows checkpoint sizes. Review and confirm a restore. You can clear the trash and edit checkpoints independently."
+      }
+    },
+    "logs": {
+      "th": {
+        "title": "หยุดงานจาก Doctor หรือ Live Logs",
+        "description": "เลือกงานที่ต้องการ ตรวจรายละเอียดและยืนยันก่อนหยุด ติดตามผลแบบสดจากหน้าหลักหรือหน้าต่างแยกได้ทั้งคู่ เมื่อ Runtime เริ่มใหม่ หน้าบันทึกจะเริ่มอ่านข้อมูลชุดใหม่"
+      },
+      "en": {
+        "title": "Stop a job from Doctor or Live Logs",
+        "description": "Review the selected job before confirming a stop. Follow output in the main or detached Live Logs window. After a runtime restart, the viewer reads from the new log stream."
+      }
+    },
+    "runtime": {
+      "th": {
+        "title": "เปิดแอปและจัดคิวงานได้เสถียรขึ้น",
+        "description": "เมื่อส่วนประมวลผลของแอปหยุดกะทันหัน แอปจะรอให้โปรไฟล์ว่างก่อนเริ่มใหม่ บน Windows แก้ปัญหางานที่เริ่มพร้อมกันแย่งสิทธิ์เขียนไฟล์ล็อก"
+      },
+      "en": {
+        "title": "Recover from interruptions and queue work reliably",
+        "description": "If a Desktop worker stops unexpectedly, its replacement waits for the profile to become available. On Windows, simultaneous jobs can retry a busy reservation lock without repeating a write."
       }
     }
   }

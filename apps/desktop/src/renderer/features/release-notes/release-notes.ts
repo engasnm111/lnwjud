@@ -110,11 +110,15 @@ const RELEASE_NOTES: readonly ReleaseNote[] = [
   { version: patch609Release.version, categories: [
     { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
       { id: 'native-workflows-609', titleKey: 'whatsNew.609.workflows.title', descriptionKey: 'whatsNew.609.workflows.description', badge: 'new' },
+      { id: 'native-git-609', titleKey: 'whatsNew.609.git.title', descriptionKey: 'whatsNew.609.git.description', badge: 'new' },
       { id: 'native-doctor-609', titleKey: 'whatsNew.609.doctor.title', descriptionKey: 'whatsNew.609.doctor.description', badge: 'improved' },
+      { id: 'native-logs-609', titleKey: 'whatsNew.609.logs.title', descriptionKey: 'whatsNew.609.logs.description', badge: 'improved' },
       { id: 'native-status-609', titleKey: 'whatsNew.609.status.title', descriptionKey: 'whatsNew.609.status.description', badge: 'fixed' },
     ] },
     { id: 'safety', titleKey: 'whatsNew.category.safety', items: [
       { id: 'native-projects-609', titleKey: 'whatsNew.609.projects.title', descriptionKey: 'whatsNew.609.projects.description', badge: 'fixed' },
+      { id: 'native-recovery-609', titleKey: 'whatsNew.609.recovery.title', descriptionKey: 'whatsNew.609.recovery.description', badge: 'fixed' },
+      { id: 'native-runtime-609', titleKey: 'whatsNew.609.runtime.title', descriptionKey: 'whatsNew.609.runtime.description', badge: 'fixed' },
     ] },
     { id: 'office', titleKey: 'whatsNew.category.office', items: [
       { id: 'native-office-609', titleKey: 'whatsNew.609.office.title', descriptionKey: 'whatsNew.609.office.description', badge: 'new' },
