@@ -89,6 +89,7 @@ export interface DurableShellTaskIndexOptions {
   readonly areWorkspacesDisjoint?: (leftId: string, rightId: string) => Promise<boolean>;
   readonly loadLaunchRecord?: (taskId: string) => Promise<DurableTaskLaunchRecord | undefined>;
   readonly now?: () => Date;
+  readonly openLockFile?: typeof open;
   readonly removeFile?: typeof rm;
   readonly listActiveFiles?: (directory: string) => Promise<readonly string[]>;
   /** Injectable only for deterministic proof tests; production defaults to ESRCH-only proof. */
@@ -653,25 +654,30 @@ export class DurableShellTaskIndex {
   private async withLock<T>(operation: () => Promise<T>): Promise<T> {
     const deadline = Date.now() + LOCK_ACQUIRE_TIMEOUT_MS;
     for (;;) {
+      let handle: Awaited<ReturnType<typeof open>>;
       try {
-        const handle = await open(this.lockPath, 'wx');
-        try {
-          await handle.writeFile(JSON.stringify({
-            version: 1,
-            pid: process.pid,
-            processStartedAt: currentProcessStartedAt(),
-            acquiredAt: this.now().toISOString(),
-          }), 'utf8');
-          return await operation();
-        } finally {
-          await handle.close();
-          await this.releaseLockFile();
-        }
+        handle = await (this.options.openLockFile ?? open)(this.lockPath, 'wx');
       } catch (error: unknown) {
-        if (!isAlreadyExists(error)) throw error;
-        await this.reclaimStaleLock();
+        // On Windows a concurrent unlink can briefly make exclusive creation
+        // fail with a sharing error. Only an existing lock can be reclaimed.
+        if (isAlreadyExists(error)) await this.reclaimStaleLock();
+        else if (!isTransientLockError(error)) throw error;
         if (Date.now() >= deadline) throw new Error('Durable task index lock is busy');
         await delay(LOCK_RETRY_MS);
+        continue;
+      }
+      // Never retry an operation that may already have written a reservation.
+      try {
+        await handle.writeFile(JSON.stringify({
+          version: 1,
+          pid: process.pid,
+          processStartedAt: currentProcessStartedAt(),
+          acquiredAt: this.now().toISOString(),
+        }), 'utf8');
+        return await operation();
+      } finally {
+        await handle.close();
+        await this.releaseLockFile();
       }
     }
   }
@@ -683,7 +689,7 @@ export class DurableShellTaskIndex {
         await this.removeFile(this.lockPath, { force: true });
         return;
       } catch (error: unknown) {
-        if (!isTransientLockReleaseError(error) || Date.now() >= deadline) throw error;
+        if (!isTransientLockError(error) || Date.now() >= deadline) throw error;
         await delay(LOCK_RETRY_MS);
       }
     }
@@ -907,7 +913,7 @@ function isAlreadyExists(error: unknown): boolean {
   return isRecord(error) && error.code === 'EEXIST';
 }
 
-function isTransientLockReleaseError(error: unknown): boolean {
+function isTransientLockError(error: unknown): boolean {
   return isRecord(error) && (error.code === 'EBUSY' || error.code === 'EPERM' || error.code === 'EACCES');
 }
 

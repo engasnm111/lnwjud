@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -492,6 +492,52 @@ describe('DurableShellTaskIndex', () => {
       ownerWorkspaceId: 'workspace-a',
     })).resolves.toMatchObject({ ok: true, value: { activeTasks: 1, created: true } });
     await replacement.release('next-task', 'b'.repeat(64));
+  });
+
+  it('retries exclusive creation during lock removal and still observes the winning reservation', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-index-acquire-'));
+    temporaryRoots.push(root);
+    const opts = { maxConcurrentTasks: 1, inspectTask: async () => 'active' as const };
+    const first = new DurableShellTaskIndex(root, opts);
+    const faults = ['EPERM', 'EACCES', 'EBUSY'];
+    const second = new DurableShellTaskIndex(root, {
+      ...opts,
+      openLockFile: async (filename, flags, mode): ReturnType<typeof open> => {
+        expect(flags).toBe('wx');
+        const code = faults.shift();
+        if (code) throw Object.assign(new Error('pending deletion'), { code });
+        return open(filename, flags, mode);
+      },
+    });
+    const owner = { taskId: 'owner', ownerClientId: 'local', requestDigest: 'a'.repeat(64) };
+    const contender = { ...owner, taskId: 'contender', requestDigest: 'b'.repeat(64) };
+    expect((await first.reserve(owner)).ok).toBe(true);
+    await expect(second.reserve(contender)).resolves.toMatchObject({
+      ok: false, error: { code: 'CONFLICT', recoverable: true },
+    });
+    expect(faults).toHaveLength(0);
+    expect(await second.hasReservation(contender.taskId, contender.requestDigest)).toBe(false);
+    await first.release(owner.taskId, owner.requestDigest);
+    expect((await second.reserve(contender)).ok).toBe(true);
+    await second.release(contender.taskId, contender.requestDigest);
+  });
+
+  it('does not replay a completed operation if lock cleanup reports EEXIST', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-index-once-'));
+    temporaryRoots.push(root);
+    let releases = 0;
+    const index = new DurableShellTaskIndex(root, {
+      maxConcurrentTasks: 1,
+      inspectTask: async (): Promise<'active'> => 'active',
+      removeFile: async (filename, options): Promise<void> => {
+        await rm(filename, options);
+        if (path.basename(filename.toString()) === 'index.lock' && ++releases === 1) {
+          throw Object.assign(new Error('cleanup failed'), { code: 'EEXIST' });
+        }
+      },
+    });
+    await expect(index.initialize()).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(releases).toBe(1);
   });
 
   it('serializes reservations across store instances so the active limit cannot be raced', async () => {
