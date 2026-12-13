@@ -318,7 +318,11 @@ impl Broker {
         loop {
             match Arc::try_unwrap(owner) {
                 Ok(lock) => {
-                    // Close synchronously before reporting shutdown success.
+                    // On Unix a concurrent child can inherit the descriptor until
+                    // exec. Closing our copy alone then leaves the profile locked.
+                    // Only the last real owner may release the shared file lock.
+                    #[cfg(unix)]
+                    lock.unlock()?;
                     drop(lock);
                     return Ok(());
                 }
@@ -1243,6 +1247,10 @@ mod adapter_tests {
         let data = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let profile = ProfileHost::open(data.path())?;
+        // Like a concurrent fork before exec, dup retains the same open file
+        // description without retaining a Rust owner of the profile.
+        #[cfg(unix)]
+        let inherited = profile.owner.try_clone()?;
         let workspace = profile.state.register_workspace(workspace.path())?;
         {
             let database = profile.state.connection()?;
@@ -1261,6 +1269,8 @@ mod adapter_tests {
 
         owner.stop().await?;
         let replacement = ProfileHost::open(data.path())?;
+        #[cfg(unix)]
+        drop(inherited);
         let owner = Broker::start(replacement, None, false).await?;
         let after = adapter
             .call("workspace_list".to_owned(), Map::new())
