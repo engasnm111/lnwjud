@@ -1120,6 +1120,9 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     {[3, 7, 14, 30, 60, 90, 180, 365].map((days) => <option key={days} value={days}>{days} {t('settingsPage.days')}</option>)}
                   </FormSelect>
                 </div>
+                {props.dashboard.unavailableSources?.includes('recovery') ? (
+                  <StatusMessage tone="warning" role="alert">{t('dashboard.unavailable', { sources: t('dashboard.recovery') })}</StatusMessage>
+                ) : <>
                 <div className="settings-mini-heading"><strong>{t('settingsPage.deletedBackups')}</strong><div className="inline-actions"><span>{props.dashboard.recovery.trashItems.length}</span><ActionButton type="button" disabled={purgeBusyCategory !== null || recoveryBusyId !== null} onClick={() => { void purgeRecoveryData('trash'); }}>{purgeBusyCategory === 'trash' ? t('settingsPage.deleting') : t('settingsPage.deleteAllTrash')}</ActionButton></div></div>
                 {props.dashboard.recovery.trashItems.length === 0 ? <EmptyState>{t('settingsPage.recoveryEmpty')}</EmptyState> : (
                   <div className="backup-list settings-backup-list recovery-scroll-list" onScroll={(event) => { if (nearScrollEnd(event)) setTrashVisibleCount((current) => Math.min(props.dashboard.recovery.trashItems.length, current + RECOVERY_PAGE_SIZE)); }}>{props.dashboard.recovery.trashItems.slice(0, trashVisibleCount).map((item) => (
@@ -1136,6 +1139,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     return <div key={checkpoint.id} className="backup-item"><div><strong>{formatDateTime(checkpoint.createdAt, '—', props.locale)}</strong><p className="hint">{paths.join(', ')} · {formatBytes(checkpoint.files.reduce((total, file) => total + file.size, 0))}</p></div><ActionButton type="button" disabled={recoveryBusyId !== null} onClick={() => { void restoreCheckpoint(checkpoint.workspaceId, checkpoint.id, paths); }}>{recoveryBusyId === checkpoint.id ? t('settingsPage.restoring') : t('settingsPage.restorePoint')}</ActionButton></div>;
                   })}</div>
                 )}
+                </>}
                 {recoveryError === null ? null : <StatusMessage tone="warning" role="alert" prefix="⚠️ ">{recoveryError}</StatusMessage>}
                 {recoveryMessage === null ? null : <StatusMessage tone="success" prefix="✓ ">{recoveryMessage}</StatusMessage>}
               </section>

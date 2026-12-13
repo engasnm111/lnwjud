@@ -1,6 +1,6 @@
 import { ActionButton, FormInput, FilterBar } from '../ui/UiPrimitives.js';
 import { useDeferredValue, useEffect, useMemo, useState, type ReactElement } from 'react';
-import type { DashboardSnapshot, GitImagePreview, GitStatusEntrySummary, UiLocale, WorkspaceSummary } from '@lnwjud/ipc-contracts';
+import type { DashboardSnapshot, GitDocumentPreview, GitImagePreview, GitStatusEntrySummary, UiLocale, WorkspaceSummary } from '@lnwjud/ipc-contracts';
 import { createTranslator } from '../../i18n/index.js';
 import { v580Strings } from '../../i18n/v580-copy.js';
 import { SplitDiffViewer } from './SplitDiffViewer.js';
@@ -80,6 +80,8 @@ export function GitPage({
     patch: string;
     oldContent?: string;
     newContent?: string;
+    oldDocument?: GitDocumentPreview;
+    newDocument?: GitDocumentPreview;
     oldImage?: GitImagePreview;
     newImage?: GitImagePreview;
     imagePreviewError?: 'too_large' | 'unsupported';
@@ -111,6 +113,8 @@ export function GitPage({
         ...(res.preview === undefined ? {} : { preview: res.preview }),
         ...(res.oldContent !== undefined ? { oldContent: res.oldContent } : {}),
         ...(res.newContent !== undefined ? { newContent: res.newContent } : {}),
+        ...(res.oldDocument === undefined ? {} : { oldDocument: res.oldDocument }),
+        ...(res.newDocument === undefined ? {} : { newDocument: res.newDocument }),
         ...(res.oldImage !== undefined ? { oldImage: res.oldImage } : {}),
         ...(res.newImage !== undefined ? { newImage: res.newImage } : {}),
         ...(res.imagePreviewError !== undefined ? { imagePreviewError: res.imagePreviewError } : {}),
@@ -217,6 +221,8 @@ export function GitPage({
                   patch={diffData?.patch ?? ''}
                   oldContent={diffData?.oldContent}
                   newContent={diffData?.newContent}
+                  oldDocument={diffData?.oldDocument}
+                  newDocument={diffData?.newDocument}
                   oldImage={diffData?.oldImage}
                   newImage={diffData?.newImage}
                   imagePreviewError={diffData?.imagePreviewError}

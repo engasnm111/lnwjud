@@ -21,6 +21,12 @@ const tokenSetting = 'watcher_access_token_v1';
 const instanceSetting = 'watcher_instance_id_v1';
 const fixtureInstance = 'df0c21b9-fc2b-4f42-975b-1fa0b22af842';
 
+export function assertWatcherRuntimeVersion(actual) {
+  const { version: expected } = createRequire(import.meta.url)('../package.json');
+  assert.ok(typeof expected === 'string' && expected.length > 0, 'Missing package version');
+  assert.equal(actual, expected, 'Watcher reported a different runtime version');
+}
+
 export async function makeLegacyWatcherFixture(profile, repository) {
   assert.equal(process.platform, 'win32', 'This fixture uses actual Windows Electron encryption');
   const require = createRequire(join(repository, 'apps/desktop/package.json'));
@@ -104,7 +110,7 @@ async function verifyHost(binary, data, workspace, fixture, HttpWatcherTransport
     const transport = new HttpWatcherTransport(watcher.endpoint, fixture.token);
     const status = await transport.getSnapshot();
     assert.equal(status.instance.id, fixture.instanceId);
-    assert.equal(status.runtime.version, '6.0.0');
+    assertWatcherRuntimeVersion(status.runtime.version);
     assert.deepEqual(status.workspaces.map(({ id }) => id), ['recorded-workspace']);
     if (!exercise) return;
 

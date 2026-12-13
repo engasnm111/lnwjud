@@ -118,7 +118,7 @@ fn test_outcomes_follow_process_exit_and_are_scoped_to_activity() -> Result<()> 
             None,
             &Map::new(),
             host.session_id(),
-            host.actor,
+            host.transport,
         )?;
         audit::finish(
             &host.store,

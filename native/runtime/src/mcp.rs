@@ -45,6 +45,7 @@ mod dev;
 pub(crate) use dev::Processes as ManagedMcpProcesses;
 mod discovery;
 mod git_tools;
+pub(crate) use documents::git_preview;
 mod logs;
 mod policy;
 mod workspace_files;
@@ -171,6 +172,7 @@ pub struct McpHost {
     files: Arc<WorkspaceFiles>,
     store: Arc<Store>,
     actor: &'static str,
+    transport: &'static str,
     active_calls: Arc<CallAdmission>,
     _profile_owner: Option<Arc<std::fs::File>>,
     scope: WorkspaceScope,
@@ -186,6 +188,25 @@ enum WorkspaceScope {
     ActiveProjects,
 }
 
+pub(crate) fn require_workflow_review(db: &rusqlite::Connection) -> Result<()> {
+    let policy = policy::Policy::read(db, "desktop-workflow")?;
+    for name in [
+        "delegate",
+        "codex_run",
+        "delegate_result",
+        "codex_task_status",
+        "codex_task_logs",
+    ] {
+        availability::require_available(db, name)?;
+        policy.admit(name, &Map::new())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn workflow_permissions(db: &rusqlite::Connection) -> Result<Value> {
+    Ok(policy::Policy::read(db, "desktop-workflow")?.summary())
+}
+
 impl McpHost {
     pub fn new(files: WorkspaceFiles, store: impl Into<Arc<Store>>, actor: &'static str) -> Self {
         let store = store.into();
@@ -195,6 +216,11 @@ impl McpHost {
             files: Arc::new(files),
             store,
             actor,
+            transport: if actor == profile_ipc::STDIO_ACTOR {
+                "local_stdio"
+            } else {
+                "unknown"
+            },
             active_calls: Arc::new(CallAdmission::new()),
             _profile_owner: None,
             scope: WorkspaceScope::Fixed,
@@ -202,6 +228,30 @@ impl McpHost {
             stateless_scope: None,
             processes,
         }
+    }
+
+    pub(crate) fn with_transport(mut self, transport: &'static str) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    fn begin_activity(
+        &self,
+        name: &str,
+        call_id: &str,
+    ) -> Result<crate::activity::ActivityCall<'_>> {
+        // Serialize the last scope check and publication with Desktop removal.
+        // A call admitted just before a removal must not start after commit.
+        let db = self.store.connection()?;
+        let workspace = self.files.workspace();
+        let registration = crate::store::workspace_registration(&db, &workspace.id)?;
+        if registration.archived_at.is_some() || registration.workspace != *workspace {
+            return Err(RuntimeError::Denied("Project registration changed".into()));
+        }
+        Ok(self
+            .store
+            .activity
+            .begin(&workspace.id, name, call_id, self.session_id()))
     }
 
     pub(crate) fn with_profile_owner(mut self, owner: Arc<std::fs::File>) -> Self {
@@ -230,6 +280,17 @@ impl McpHost {
     }
 
     fn check_active_project(&self) -> Result<()> {
+        if !matches!(self.scope, WorkspaceScope::ActiveProjects) {
+            let registered = crate::store::workspace_registration(
+                &*self.store.connection()?,
+                &self.files.workspace().id,
+            )?;
+            if registered.archived_at.is_some() || registered.workspace != *self.files.workspace() {
+                return Err(RuntimeError::Denied(
+                    "Project registration is no longer available".into(),
+                ));
+            }
+        }
         match self.scope {
             WorkspaceScope::Fixed => {}
             WorkspaceScope::FixedActiveProject => {
@@ -398,11 +459,10 @@ impl McpHost {
                 Err(error) => return tool_error(error),
             };
             let workspace = scoped.files.workspace().id.clone();
-            let activity =
-                scoped
-                    .store
-                    .activity
-                    .begin(&workspace, &name, &call_id, scoped.session_id());
+            let activity = match scoped.begin_activity(&name, &call_id) {
+                Ok(activity) => activity,
+                Err(error) => return tool_error(error),
+            };
             let observation = audit::begin(
                 &scoped.store,
                 &workspace,
@@ -411,7 +471,7 @@ impl McpHost {
                 goal_id.as_deref(),
                 &arguments,
                 scoped.session_id(),
-                scoped.actor,
+                scoped.transport,
             )
             .ok();
             let result = optional_tools::invoke(
@@ -457,11 +517,7 @@ impl McpHost {
             } else {
                 None
             };
-            let activity =
-                scoped
-                    .store
-                    .activity
-                    .begin(&workspace, &name, &call_id, scoped.session_id());
+            let activity = scoped.begin_activity(&name, &call_id)?;
             let observation = audit::begin(
                 &scoped.store,
                 &workspace,
@@ -470,7 +526,7 @@ impl McpHost {
                 goal_id.as_deref(),
                 &arguments,
                 scoped.session_id(),
-                scoped.actor,
+                scoped.transport,
             )
             .ok();
             let mut result = scoped.call(&name, arguments, &policy);
@@ -703,7 +759,15 @@ impl McpHost {
                 let request: ShellRequest = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 self.verify_development_mutation()?;
-                output(shell::invoke(&self.files, request, self.store.shell_jobs.start(&self.files.workspace().id, self.session_id(), "shell"))?)
+                output(shell::invoke(
+                    &self.files,
+                    request,
+                    self.store.shell_jobs.start(
+                        &self.files.workspace().id,
+                        self.session_id(),
+                        "shell",
+                    ),
+                )?)
             }
             "write_file" => {
                 let request: WriteFile = decode_tool(name, arguments)?;
@@ -807,7 +871,29 @@ impl McpHost {
             "checkpoint_goal" => {
                 let request: CheckpointGoal = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
-                self.store.checkpoint_goal(workspace, self.actor, request)
+                let saved = self.store.checkpoint_goal(workspace, self.actor, request)?;
+                if let Some(goal) = saved["goalId"].as_str() {
+                    for task in saved["trackedTasks"].as_array().into_iter().flatten() {
+                        let Some(id) = task["taskId"].as_str() else {
+                            continue;
+                        };
+                        match task["provider"].as_str() {
+                            Some("process") => self.store.mcp_processes.bind(
+                                workspace,
+                                self.session_id(),
+                                goal,
+                                id,
+                            ),
+                            Some("shell") => {
+                                self.store
+                                    .shell_jobs
+                                    .bind(workspace, self.session_id(), goal, id)
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                Ok(saved)
             }
             "update_goal_acceptance" => {
                 let request: UpdateAcceptance = decode_tool(name, arguments)?;

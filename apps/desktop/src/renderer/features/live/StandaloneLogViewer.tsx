@@ -18,6 +18,7 @@ export function StandaloneLogViewer(): ReactElement {
   const [tunnelLogPath, setTunnelLogPath] = useState<string | null>(null);
   const [tunnelLogExists, setTunnelLogExists] = useState(false);
   const [tunnelAuth, setTunnelAuth] = useState<TunnelAuthStatus | undefined>(undefined);
+  const [failure, setFailure] = useState<string | null>(null);
   const [tab, setTab] = useState<LogSource>('tunnel');
   const [epoch, setEpoch] = useState(0);
   const [workspaces, setWorkspaces] = useState<readonly WorkspaceSummary[]>([]);
@@ -103,13 +104,25 @@ export function StandaloneLogViewer(): ReactElement {
       ...(scope.workspaceId === null ? {} : { workspaceId: scope.workspaceId }),
       ...(scope.sessionId === null ? {} : { sessionId: scope.sessionId }),
     };
-    await window.lnwjud.clearLogBuffer(request).catch(() => undefined);
+    setFailure(null);
+    try {
+      await window.lnwjud.clearLogBuffer(request);
+    } catch {
+      setFailure(t('error.logBufferClear'));
+      return;
+    }
     pendingLogLines.current = pendingLogLines.current.filter((line) => line.source !== source || !lineMatchesScope(line, scope, workspaces));
     setLines((previous) => previous.filter((line) => line.source !== source || !lineMatchesScope(line, scope, workspaces)));
   }
 
   async function clearAll(): Promise<void> {
-    await Promise.all(sources.map((source) => window.lnwjud.clearLogBuffer({ source }).catch(() => undefined)));
+    setFailure(null);
+    try {
+      await Promise.all(sources.map((source) => window.lnwjud.clearLogBuffer({ source })));
+    } catch {
+      setFailure(t('error.logBufferClear'));
+      return;
+    }
     if (logFlushTimer.current !== null) {
       window.clearTimeout(logFlushTimer.current);
       logFlushTimer.current = null;
@@ -120,6 +133,7 @@ export function StandaloneLogViewer(): ReactElement {
   }
 
   async function exportLogs(source: LogSource, scope: LogScopeSelection, query: string, lines: readonly LiveLogExportReference[]): Promise<void> {
+    setFailure(null);
     await window.lnwjud.exportLogs({
       source,
       filePath: '',
@@ -128,7 +142,7 @@ export function StandaloneLogViewer(): ReactElement {
       ...(scope.sessionId === null ? {} : { sessionId: scope.sessionId }),
       ...(query.trim().length === 0 ? {} : { query: query.trim() }),
       lines,
-    }).catch(() => undefined);
+    }).catch(() => setFailure(t('error.logExport')));
   }
 
   return (
@@ -164,6 +178,7 @@ export function StandaloneLogViewer(): ReactElement {
           </div>
           <ActionButton type="button" className="clear-all-logs-button" onClick={() => { void clearAll(); }}>{t('live.clearAll')}</ActionButton>
         </div>
+        {failure && <p role="alert">{failure}</p>}
         <LogStreamPanel
           key={`${tab}-${epoch}`}
           locale={locale}

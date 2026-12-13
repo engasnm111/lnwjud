@@ -33,6 +33,7 @@ describe('workspace index races', () => {
     watcher.close = (): void => { watcher.emit('close'); };
     vi.mocked(watch).mockImplementation((_root, _options, callback) => { notify = callback; return watcher; });
     let saves = 0;
+    const updatePublished = Promise.withResolvers<void>();
     const store: WorkspaceIndexStore = {
       load: (workspaceId) => setup.store.load(workspaceId),
       withMutation: (workspaceId, mutation, signal) => setup.store.withMutation(workspaceId, (scope) => mutation({
@@ -42,6 +43,7 @@ describe('workspace index races', () => {
           if (saves > 4) throw new Error('Self-publication loop');
           await scope.save(snapshot);
           notify?.('change', null);
+          if (saves === 2) updatePublished.resolve();
         },
       }), signal),
     };
@@ -53,11 +55,17 @@ describe('workspace index races', () => {
       expect(saves).toBe(1);
       await writeFile(path.join(setup.root, 'a.ts'), 'export const updated = 2;');
       notify?.('change', null);
-      await vi.waitFor(async () => {
-        const status = await service.status(setup.workspace.id);
-        expect(status.ok && status.value.snapshot?.entries.find((entry) => entry.relativePath === 'a.ts')?.symbols).toContain('updated');
-        expect(status).toMatchObject({ ok: true, value: { freshness: 'watching_clean', watcher: { pendingEvents: 0, activeWorkers: 0, failedEvents: 0 } } });
-      }, { timeout: 10_000 });
+      // The native notification must publish the edit by itself. Only then
+      // drain its follow-up notification through the watched snapshot path.
+      await updatePublished.promise;
+      const refreshed = await service.indexWorkspace(setup.workspace.id);
+      expect(refreshed.ok).toBe(true);
+      const status = await service.status(setup.workspace.id);
+      expect(status.ok && status.value.snapshot?.entries.find((entry) => entry.relativePath === 'a.ts')?.symbols).toContain('updated');
+      expect(status).toMatchObject({ ok: true, value: {
+        freshness: 'watching_clean',
+        watcher: { enqueuedEvents: 3, completedEvents: 3, pendingEvents: 0, activeWorkers: 0, failedEvents: 0 },
+      } });
       expect(saves).toBe(2);
     } finally {
       await service.close();

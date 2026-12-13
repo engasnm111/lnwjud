@@ -113,18 +113,21 @@ pub(crate) fn invoke(
     #[cfg(unix)]
     let output = unix::run(&mut command, started + timeout, limit, &job)?;
     #[cfg(windows)]
-    let output = run_windows(&mut command, started, timeout, limit, || job.cancelled())?;
+    let output = run_windows(
+        &mut command,
+        started,
+        timeout,
+        limit,
+        Some(job.activity()),
+        || job.cancelled(),
+    )?;
     let state = match output.status {
         Some(status) if status.success() => "exited",
         Some(_) => "failed",
         None if output.timed_out => "timed_out",
         None => "stopped",
     };
-    job.finish(
-        state,
-        output.status.and_then(|s| s.code()),
-        !output.stdout.bytes.is_empty() || !output.stderr.bytes.is_empty(),
-    );
+    job.finish(state, output.status.and_then(|s| s.code()));
     Ok(json!({
         "command": request.command,
         "cwd": cwd.to_string_lossy(),
@@ -145,6 +148,7 @@ fn run_windows(
     started: Instant,
     timeout: Duration,
     limit: usize,
+    activity: Option<std::sync::Arc<crate::process_activity::Activity>>,
     cancelled: impl Fn() -> bool,
 ) -> Result<ShellOutput> {
     let (mut child, tree) = crate::windows_process_tree::spawn(command).map_err(|error| {
@@ -154,8 +158,9 @@ fn run_windows(
     })?;
     let stdout = child.stdout.take().ok_or(RuntimeError::Unavailable)?;
     let stderr = child.stderr.take().ok_or(RuntimeError::Unavailable)?;
-    let out_reader = thread::spawn(move || read_bounded(stdout, limit));
-    let err_reader = thread::spawn(move || read_bounded(stderr, limit));
+    let out_activity = activity.clone();
+    let out_reader = thread::spawn(move || read_bounded(stdout, limit, out_activity, false));
+    let err_reader = thread::spawn(move || read_bounded(stderr, limit, activity, true));
     let (status, timed_out) = tree.wait_cancellable(&mut child, started, timeout, cancelled)?;
     Ok(ShellOutput {
         status,
@@ -184,6 +189,7 @@ pub(crate) fn scheduled_task_listing() -> Result<Vec<u8>> {
         Instant::now(),
         Duration::from_secs(8),
         MAX_OUTPUT_BYTES,
+        None,
         || false,
     )?;
     if out.timed_out || out.stdout.truncated || !out.status.is_some_and(|s| s.success()) {
@@ -215,13 +221,23 @@ fn resolve_cwd(root: &Path, value: &str) -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn read_bounded(mut reader: impl Read, limit: usize) -> CapturedOutput {
+fn read_bounded(
+    mut reader: impl Read,
+    limit: usize,
+    activity: Option<std::sync::Arc<crate::process_activity::Activity>>,
+    stderr: bool,
+) -> CapturedOutput {
     let mut output = CapturedOutput::default();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => output.append(&buffer[..read], limit),
+            Ok(read) => {
+                if let Some(activity) = &activity {
+                    activity.output(stderr);
+                }
+                output.append(&buffer[..read], limit)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }

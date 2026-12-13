@@ -376,10 +376,16 @@ fn save_with_launch_at_startup(
             .get(&key)
             .ok_or_else(|| RuntimeError::Input(format!("Unrecognized Desktop setting: {key}")))?;
         let forced = key == "mcpHttpPort" && force_port_repair;
-        if !forced && (previous == &value || key == "engineeringHarnessDiagnostic") {
+        if !forced && previous == &value {
             continue;
         }
         match key.as_str() {
+            "engineeringHarnessDiagnostic" => {
+                return Err(RuntimeError::Input(
+                    "Engineering diagnostics are read-only. Refresh the settings before saving."
+                        .to_owned(),
+                ));
+            }
             "desktopFullBypassAll" | "stdioFullBypassAll" => {
                 let enabled = checked_boolean(&key, &value)?;
                 let (name, profile_key) = if key == "desktopFullBypassAll" {
@@ -410,11 +416,15 @@ fn save_with_launch_at_startup(
                         "Invalid custom permission decisions".to_owned(),
                     ));
                 }
-                if fields.get("allowedExecutables").is_some_and(|value| {
+                if fields.get("allowedExecutables").is_none_or(|value| {
                     value.as_array().is_none_or(|items| {
-                        items
-                            .iter()
-                            .any(|item| item.as_str().is_none_or(|value| value.len() > 1024))
+                        items.iter().any(|item| {
+                            item.as_str().is_none_or(|value| {
+                                value.trim().is_empty()
+                                    || value.len() > 1024
+                                    || value.chars().any(char::is_control)
+                            })
+                        })
                     })
                 }) {
                     return Err(RuntimeError::Input(
@@ -514,6 +524,14 @@ fn save_with_launch_at_startup(
             )?,
             "capabilityRoots" => {
                 let roots = checked_string_list(&key, &value, 64)?;
+                if roots
+                    .iter()
+                    .any(|path| path.contains(';') || path.chars().any(char::is_control))
+                {
+                    return Err(RuntimeError::Input(
+                        "Enter each capability root separately".to_owned(),
+                    ));
+                }
                 write_setting(&transaction, "capability_roots", &roots.join(";"))?;
             }
             "pdfProviderPath" => {
@@ -533,7 +551,12 @@ fn save_with_launch_at_startup(
                 let mut normalized = Vec::new();
                 for entry in entries {
                     let parsed = hostname_list(Some(&entry));
-                    if parsed.len() != 1 {
+                    if parsed.len() != 1
+                        || entry.contains(';')
+                        || entry.chars().any(char::is_control)
+                        || (entry.contains(':')
+                            && !(entry.starts_with('[') && entry.ends_with(']')))
+                    {
                         return Err(RuntimeError::Input(format!(
                             "The {key} preference contains an invalid hostname"
                         )));
@@ -602,11 +625,7 @@ fn save_with_launch_at_startup(
                 &checked_integer(&key, &value, 0, 3650)?.to_string(),
             )?,
             "extensions" => {
-                if !value.is_object() {
-                    return Err(RuntimeError::Input(
-                        "The extensions preference requires an object".to_owned(),
-                    ));
-                }
+                validate_extensions(&value)?;
                 write_setting(&transaction, "extensions", &value.to_string())?;
             }
             _ => {
@@ -625,6 +644,85 @@ fn save_with_launch_at_startup(
         apply_launch_at_startup(enabled)?;
     }
     Ok(result)
+}
+
+fn validate_extensions(value: &Value) -> Result<()> {
+    let invalid = || {
+        RuntimeError::Input(
+            "Invalid extension settings. Check the mode, unique server names, commands and lists."
+                .to_owned(),
+        )
+    };
+    let valid_text = |v: &Value| v.as_str().is_some_and(|s| !s.contains('\0'));
+    let fields = value.as_object().ok_or_else(invalid)?;
+    // The Hub sends compact settings. Only an empty object explicitly resets
+    // to defaults. A missing mode on a nonempty object must not enable all.
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let lists = [
+        "disabledServers",
+        "enabledServers",
+        "disabledSkillRoots",
+        "extraSkillRoots",
+    ];
+    if !matches!(value["mode"].as_str(), Some("allowlist" | "enable_all"))
+        || fields.keys().any(|k| {
+            !lists.contains(&k.as_str()) && !matches!(k.as_str(), "mode" | "extraMcpServers")
+        })
+    {
+        return Err(invalid());
+    }
+    for field in lists {
+        let Some(entries) = fields.get(field) else {
+            continue;
+        };
+        if entries.as_array().is_none_or(|list| {
+            list.iter()
+                .any(|v| !valid_text(v) || v.as_str().is_none_or(|s| s.trim().is_empty()))
+        }) {
+            return Err(invalid());
+        }
+    }
+    let Some(servers) = fields.get("extraMcpServers") else {
+        return Ok(());
+    };
+    let mut names = HashSet::new();
+    for server in servers.as_array().ok_or_else(invalid)? {
+        let name = server["name"].as_str().ok_or_else(invalid)?.trim();
+        if name.is_empty()
+            || !names.insert(name.to_lowercase())
+            || server.as_object().is_none_or(|fields| {
+                fields.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "name" | "command" | "type" | "cwd" | "args" | "env"
+                    )
+                })
+            })
+            || !valid_text(&server["name"])
+            || !valid_text(&server["command"])
+            || ["type", "cwd"]
+                .iter()
+                .any(|field| server.get(*field).is_some_and(|v| !valid_text(v)))
+            || server["command"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            || server.get("args").is_some_and(|a| {
+                a.as_array()
+                    .is_none_or(|values| !values.iter().all(valid_text))
+            })
+            || server.get("env").is_some_and(|e| {
+                e.as_object().is_none_or(|env| {
+                    env.iter()
+                        .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || !valid_text(v))
+                })
+            })
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 fn checked_boolean(key: &str, value: &Value) -> Result<bool> {
@@ -891,7 +989,10 @@ fn desktop_executable() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn desktop_startup_command_for(desktop: &Path, portable_executable: Option<&Path>) -> Result<String> {
+fn desktop_startup_command_for(
+    desktop: &Path,
+    portable_executable: Option<&Path>,
+) -> Result<String> {
     let desktop = dunce::canonicalize(desktop).unwrap_or_else(|_| desktop.to_path_buf());
     let portable_root = installation_root_from_desktop(&desktop)
         .filter(|root| crate::windows_deploy::portable_layout(root).unwrap_or(false));
@@ -926,10 +1027,7 @@ fn resolve_portable_executable(store: &Store, desktop: &Path) -> Option<std::pat
         remember_portable_executable(store, &launcher);
         return Some(launcher);
     }
-    let persisted = store
-        .setting(PORTABLE_EXECUTABLE_SETTING)
-        .ok()
-        .flatten()?;
+    let persisted = store.setting(PORTABLE_EXECUTABLE_SETTING).ok().flatten()?;
     portable_executable_for(desktop, Some(Path::new(&persisted)))
 }
 
@@ -952,10 +1050,7 @@ fn remember_portable_executable(store: &Store, launcher: &Path) {
 
 /// Keep a launcher only when it really belongs to this installation.
 #[cfg(windows)]
-fn portable_executable_for(
-    desktop: &Path,
-    candidate: Option<&Path>,
-) -> Option<std::path::PathBuf> {
+fn portable_executable_for(desktop: &Path, candidate: Option<&Path>) -> Option<std::path::PathBuf> {
     let candidate = candidate?;
     let root = installation_root_from_desktop(desktop)?;
     crate::app_updates::windows::supports_portable(candidate, &root)
@@ -1114,6 +1209,85 @@ mod policy_tests {
             Some(r#""C:\Program Files\lnwjud-fixture\lnwjud.exe""#),
             Some(Path::new(r"C:\Program Files\lnwjud-fixture\native"))
         ));
+    }
+
+    #[test]
+    fn extension_hub_accepts_compact_allowlist_and_explicit_reset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let save_extensions = |value| {
+            let mut fields = Map::new();
+            fields.insert("extensions".into(), value);
+            save(&store, fields)
+        };
+        save_extensions(json!({
+            "mode":"allowlist","enabledServers":["fixture"],"extraMcpServers":[
+                {"name":"fixture","command":"node","args":["fixture.js"],"type":"stdio","env":{}},
+                {"name":"disabled","command":"node"}
+            ]
+        }))?;
+        let configured = read(&*store.connection()?, 0)?;
+        let value = &configured["extensions"];
+        assert_eq!(value["mode"], "allowlist");
+        assert_eq!(value["enabledServers"], json!(["fixture"]));
+        assert_eq!(value["extraMcpServers"][0]["cwd"], "");
+        assert_eq!(value["extraMcpServers"][1]["args"], json!([]));
+        for invalid in [
+            json!({"mode":"allowlist","enabledServrs":["fixture"]}),
+            json!({"enabledServers":["fixture"]}),
+            json!({"mode":"allowlist","disabledServers":null}),
+            json!({"mode":"allowlist","extraMcpServers":[{"name":"test","command":"node","env":null}]}),
+            json!({"mode":"allowlist","extraMcpServers":[{"name":"test","command":"node","cwdd":""}]}),
+        ] {
+            assert!(save_extensions(invalid).is_err());
+            assert_eq!(read(&*store.connection()?, 0)?, configured);
+        }
+        save_extensions(json!({}))?;
+        assert_eq!(
+            read(&*store.connection()?, 0)?["extensions"],
+            extensions(None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_preferences_cannot_silently_change_scope_or_drop_extension_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let configured = json!({"mode":"allowlist","enabledServers":["example"],"disabledServers":[],"extraSkillRoots":[],"disabledSkillRoots":[],"extraMcpServers":[]});
+        let mut fields = Map::new();
+        fields.insert("extensions".into(), configured.clone());
+        save(&store, fields)?;
+        let initial = read(&*store.connection()?, 0)?;
+        assert_eq!(initial["extensions"], configured);
+        let mut invalid_permission = initial["customPermission"].clone();
+        invalid_permission
+            .as_object_mut()
+            .unwrap()
+            .remove("allowedExecutables");
+        invalid_permission["typo"] = json!([]);
+        let mut invalid_mode = configured.clone();
+        invalid_mode["mode"] = json!("mistyped");
+        let mut duplicate = configured.clone();
+        let server =
+            json!({"name":"example","command":"test","args":[],"type":"stdio","cwd":"","env":{}});
+        duplicate["extraMcpServers"] = json!([server, server]);
+        for (key, value) in [
+            ("customPermission", invalid_permission),
+            ("extensions", invalid_mode),
+            ("extensions", duplicate),
+            ("engineeringHarnessDiagnostic", json!("fabricated")),
+            ("capabilityRoots", json!(["one;two"])),
+            ("mcpAllowedHostnames", json!(["localhost:80"])),
+            ("mcpAllowedHostnames", json!(["host;host"])),
+        ] {
+            let mut fields = Map::new();
+            fields.insert("closeBehavior".into(), json!("quit"));
+            fields.insert(key.into(), value);
+            assert!(save(&store, fields).is_err(), "{key}");
+            assert_eq!(read(&*store.connection()?, 0)?, initial);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1288,7 +1462,8 @@ mod policy_tests {
             .join("desktop")
             .join("lnwjud.exe");
         let launcher = Path::new("downloads").join("lnwjud-Portable-6.0.3.exe");
-        let formatted = format_windows_startup_command(&desktop, Some(portable_root), Some(&launcher));
+        let formatted =
+            format_windows_startup_command(&desktop, Some(portable_root), Some(&launcher));
         assert_eq!(
             formatted,
             format!(
@@ -1314,8 +1489,13 @@ mod policy_tests {
         let path = r"C:\Users\me\lnwjud-Portable-6.0.3.exe";
         assert_eq!(
             parse_portable_executable(
-                ["--portable-root", r"R:\lnwjud-portable", "--portable-executable", path]
-                    .map(std::ffi::OsString::from)
+                [
+                    "--portable-root",
+                    r"R:\lnwjud-portable",
+                    "--portable-executable",
+                    path
+                ]
+                .map(std::ffi::OsString::from)
             ),
             Some(std::path::PathBuf::from(path))
         );
@@ -1470,8 +1650,14 @@ pub(crate) fn extensions(value: Option<&str>) -> Value {
     // A migrated profile contains a name-keyed object. Desktop saves edits as
     // an array. Decode both without dropping entries on the next settings read.
     let servers: Vec<_> = match fields.get("extraMcpServers") {
-        Some(Value::Object(map)) => map.iter().filter_map(|(name, config)| extension_server(name, config)).collect(),
-        Some(Value::Array(items)) => items.iter().filter_map(|config| extension_server(config.get("name")?.as_str()?, config)).collect(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .filter_map(|(name, config)| extension_server(name, config))
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|config| extension_server(config.get("name")?.as_str()?, config))
+            .collect(),
         _ => Vec::new(),
     };
     json!({
@@ -1598,9 +1784,7 @@ mod tests {
 
         assert_eq!(store.setting("mcp_http_port")?.as_deref(), Some("0"));
         assert_eq!(
-            store
-                .setting("mcp_http_port_auto_migration_v1")?
-                .as_deref(),
+            store.setting("mcp_http_port_auto_migration_v1")?.as_deref(),
             Some("1")
         );
         assert_eq!(desktop_views::configured_mcp_port(&store)?, 0);
@@ -1625,11 +1809,7 @@ mod tests {
         // Nothing changed, so the repair path must not run and the migration
         // marker must stay unwritten.
         assert_eq!(store.setting("mcp_http_port")?.as_deref(), Some("7000"));
-        assert!(
-            store
-                .setting("mcp_http_port_auto_migration_v1")?
-                .is_none()
-        );
+        assert!(store.setting("mcp_http_port_auto_migration_v1")?.is_none());
         Ok(())
     }
 

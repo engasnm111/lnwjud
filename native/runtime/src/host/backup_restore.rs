@@ -78,6 +78,7 @@ pub(super) fn schedule(
         verify_source(&database, &profile_id)?;
         let changed = database.transaction()?;
         crate::goals::prepare_schema(&changed)?;
+        changed.execute_batch(include_str!("../registrations.sql"))?;
         changed.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         changed.execute("DELETE FROM native_approvals", [])?;
         migration::retire_writer_state(&changed)?;
@@ -262,7 +263,7 @@ fn open_database(path: &Path, read_only: bool) -> Result<Connection> {
         != APPLICATION_ID
         || !matches!(
             database.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            2 | SCHEMA_VERSION
+            2..=SCHEMA_VERSION
         )
     {
         return Err(RuntimeError::Conflict(

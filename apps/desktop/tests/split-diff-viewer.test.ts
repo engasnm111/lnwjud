@@ -84,6 +84,39 @@ describe('parseUnifiedDiff', () => {
     expect(result.deletions).toBe(0);
   });
 
+  it('displays new Word and paginated PDF content as plain text with the right scope', () => {
+    const props = { locale: 'th' as const, filePath: 'ใหม่.docx', patch: '', onClose: (): void => undefined };
+    const word = renderToStaticMarkup(createElement(SplitDiffViewer, {
+      ...props,
+      newDocument: { kind: 'word', truncated: false, sections: [{ text: 'สวัสดี <script>test</script>' }] },
+    }));
+    expect(word).toContain('สวัสดี &lt;script&gt;test&lt;/script&gt;');
+    expect(word).not.toContain('diff-empty-notice');
+    expect(word).not.toContain('HEAD');
+    const pdf = renderToStaticMarkup(createElement(SplitDiffViewer, {
+      ...props, filePath: 'test.pdf',
+      oldDocument: { kind: 'pdf', truncated: true, sections: [{ text: 'old' }, { text: 'second' }] },
+      newDocument: { error: 'unreadable' },
+    }));
+    expect(pdf).toContain('หน้า 2');
+    expect(pdf).toContain('แสดงเฉพาะส่วนแรก');
+    expect(pdf).toContain('อ่านตัวอย่างไม่ได้');
+    expect(pdf).toContain('HEAD');
+  });
+
+  it('shows Excel sheet names, sparse columns and literal values without evaluating formulas', () => {
+    const markup = renderToStaticMarkup(createElement(SplitDiffViewer, {
+      locale: 'en', filePath: 'book.xlsx', patch: '', onClose: () => undefined,
+      newDocument: { kind: 'excel', truncated: false, sections: [
+        { name: 'One', rows: [['=1+1', null, 42, false]] }, { name: 'Two', rows: [['ข้อมูล']] },
+      ] },
+    }));
+    expect(markup).toContain('One');
+    expect(markup).toContain('Two');
+    expect(markup).toContain('<td>=1+1</td><td></td><td>42</td><td>false</td>');
+    expect(markup).toContain('ข้อมูล');
+  });
+
   it('renders the actual Git source labels supplied by the caller', () => {
     const markup = renderToStaticMarkup(createElement(SplitDiffViewer, {
       locale: 'en',

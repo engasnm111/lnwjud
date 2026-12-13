@@ -45,7 +45,7 @@ pub async fn serve(
     let config = StreamableHttpServerConfig::default()
         .with_json_response(true)
         .with_max_request_body_bytes(256 * 1024);
-    let host = host.with_stateless_scope();
+    let host = host.with_transport("loopback_http").with_stateless_scope();
     let service = StreamableHttpService::new(
         move || Ok(host.clone().with_new_session()),
         Arc::new(LocalSessionManager::default()),

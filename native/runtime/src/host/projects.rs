@@ -9,11 +9,11 @@ use crate::{
     files::WorkspaceFiles,
     jobs,
     store::{
-        Workspace, WorkspaceRegistration, is_project_path, register_workspace_from, setting_from,
-        workspace_registration, workspace_registrations, write_setting,
+        Workspace, WorkspaceRegistration, is_project_path, setting_from, workspace_registration,
+        workspace_registrations, write_setting,
     },
 };
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::Serialize;
 
 pub(super) struct ProjectSnapshot {
@@ -52,7 +52,11 @@ impl ProfileHost {
         })
     }
 
-    pub(super) fn add_project(&self, path: &Path) -> Result<Workspace> {
+    pub(super) fn add_project(
+        &self,
+        path: &Path,
+        confirmation: Option<&str>,
+    ) -> Result<serde_json::Value> {
         if !path.is_absolute() {
             return Err(RuntimeError::Input(
                 "Choose an absolute path to a project folder".to_owned(),
@@ -62,7 +66,21 @@ impl ProfileHost {
         self.check_project_path(&canonical)?;
         let mut database = self.state.connection()?;
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let registration = register_workspace_from(&transaction, path, &canonical)?;
+        if confirmation.is_none()
+            && let Some(removed) = crate::store::removed_registration(
+                &transaction,
+                path.to_str()
+                    .ok_or_else(|| RuntimeError::Input("Invalid project path".into()))?,
+                canonical
+                    .to_str()
+                    .ok_or_else(|| RuntimeError::Input("Invalid project path".into()))?,
+                crate::store::directory_identity(&canonical).as_deref(),
+            )?
+        {
+            return Ok(serde_json::json!(removed));
+        }
+        let registration =
+            crate::store::register_project(&transaction, path, &canonical, confirmation)?;
         let workspace = registration.workspace;
         self.check_project_directory(&workspace)?;
         if registration.archived_at.is_some() {
@@ -75,7 +93,7 @@ impl ProfileHost {
         selection.select(&workspace.id);
         selection.persist(&transaction)?;
         transaction.commit()?;
-        Ok(workspace)
+        Ok(serde_json::json!(workspace))
     }
 
     pub(super) fn select_workspace(&self, id: &str) -> Result<Workspace> {
@@ -171,16 +189,22 @@ impl ProfileHost {
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let registration = manageable_workspace(&transaction, id)?;
         self.require_idle_project(&transaction, id)?;
-        if let Err(error) = transaction.execute("DELETE FROM workspaces WHERE id = ?1", [id]) {
-            if matches!(error, rusqlite::Error::SqliteFailure(ref failure, _) if failure.code == ErrorCode::ConstraintViolation)
-            {
-                return Err(RuntimeError::Conflict(
-                    "This workspace has retained runtime records that require its registration"
-                        .to_owned(),
-                ));
-            }
-            return Err(error.into());
-        }
+        // Older profiles have no identity yet. A missing root must never prevent
+        // removal, but cannot subsequently qualify for a history link.
+        let identity = crate::store::directory_identity(&registration.workspace.real_root_path);
+        transaction.execute(
+            "INSERT INTO native_registrations(workspace_id, directory_identity, original_root, removed_at)
+             SELECT id, ?2, root_path, strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM workspaces WHERE id = ?1
+             ON CONFLICT(workspace_id) DO UPDATE SET
+                original_root = excluded.original_root, removed_at = excluded.removed_at",
+            params![id, identity],
+        )?;
+        // Free the legacy UNIQUE root_path slot. The original spelling and the
+        // canonical path stay in the database, outside the registration view.
+        transaction.execute(
+            "UPDATE workspaces SET root_path = 'removed:' || id WHERE id = ?1",
+            [id],
+        )?;
         self.current_selection(&transaction)?
             .persist(&transaction)?;
         transaction.commit()?;
@@ -228,6 +252,36 @@ impl ProfileHost {
         if self.is_running_mcp_project(id) || self.fixed_stdio_workspace.as_deref() == Some(id) {
             return Err(RuntimeError::Conflict(
                 "Stop MCP before changing the registration for the project it serves".to_owned(),
+            ));
+        }
+        if database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goals WHERE workspace_id = ?1 AND status IN ('active','blocked'))",
+            [id], |row| row.get::<_, bool>(0),
+        )? {
+            return Err(RuntimeError::Conflict(
+                "This project has an open Goal. Review its status in Doctor before removing it.".into(),
+            ));
+        }
+        if database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_approvals WHERE workspace_id = ?1
+             AND decision IN ('pending','approved') AND expires > unixepoch())",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(RuntimeError::Conflict(
+                "A project approval is pending or unused. Resolve it or wait for expiry.".into(),
+            ));
+        }
+        if self
+            .state
+            .shell_jobs
+            .list()
+            .iter()
+            .any(|job| job["workspaceId"] == id)
+        {
+            return Err(RuntimeError::Conflict(
+                "A shell task is running in this project. Check Live Logs and retry after it ends."
+                    .into(),
             ));
         }
         if self
@@ -377,6 +431,324 @@ mod tests {
         body["requestId"] = 1.into();
         let request = DesktopRequest::decode(body.to_string().as_bytes()).unwrap();
         host.desktop_request(request).await.0
+    }
+
+    fn seed_history(db: &Connection, id: &str) -> Result<()> {
+        for status in ["completed", "cancelled"] {
+            let goal = format!("{id}-{status}");
+            db.execute(
+                "INSERT INTO goals (id, workspace_id, goal_key, owner_client_id, objective, plan_json,
+                    status, revision, current_phase, next_action, created_at, updated_at)
+                 VALUES (?1, ?2, ?1, 'fixture', 'example', '{\"steps\":[]}', ?3, 2, 'done', '',
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                params![goal, id, status],
+            )?;
+            for revision in 1..=2 {
+                db.execute(
+                    "INSERT INTO goal_checkpoints (id, goal_id, revision, current_phase, summary,
+                        step_updates_json, next_action, blockers_json, evidence_json, active_task_ids_json, created_at)
+                     VALUES (?1, ?2, ?3, 'done', 'evidence', '[]', '', '[]', '[]', '[]', CURRENT_TIMESTAMP)",
+                    params![format!("{goal}-{revision}"), goal, revision],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_history(db: &Connection, id: &str) -> Result<()> {
+        let counts: (i64, i64, i64, i64) = db.query_row(
+            "SELECT count(DISTINCT g.id), count(c.id),
+                (SELECT count(*) FROM native_engineering_jobs WHERE workspace_id = ?1),
+                (SELECT count(*) FROM pragma_foreign_key_check)
+             FROM goals g LEFT JOIN goal_checkpoints c ON g.id = c.goal_id
+             WHERE g.workspace_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(counts, (2, 4, 0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unregister_preserves_completed_goals_checkpoints_and_git_across_restart() -> Result<()>
+    {
+        let fixture = tempfile::tempdir()?;
+        let data = fixture.path().join("profile");
+        let root = fixture.path().join("โครงการ A");
+        let other = fixture.path().join("B");
+        fs::create_dir(&other)?;
+        let repository = git2::Repository::init(&root).unwrap();
+        fs::write(root.join("keep.txt"), b"keep")?;
+        let before = fs::read(root.join(".git/HEAD"))?;
+        let status = || repository.status_file(Path::new("keep.txt")).unwrap();
+        let original = status();
+        let mut host = ProfileHost::open(&data)?;
+        host.desktop_initialized = true;
+        host.desktop_startup = false;
+        let id = host.add_project(&root, None)?["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let b = host.add_project(&other, None)?["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        host.set_project_access(&id, false)?;
+        seed_history(&*host.state.connection()?, &id)?;
+        assert!(host.delete_workspace(&id, false).is_err());
+        assert_eq!(host.project_snapshot()?.workspaces.len(), 2);
+        let response = request(
+            &mut host,
+            json!({
+                "command":"deleteWorkspace", "workspaceId":id, "userConfirmed":true
+            }),
+        )
+        .await;
+        assert_eq!(response["value"]["deleted"], true, "{response}");
+        let backup = response["value"]["backupId"].as_str().unwrap();
+        let saved = Connection::open_with_flags(
+            data.join(format!("backups/{backup}.sqlite")),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        assert_history(&saved, &id)?;
+        assert!(workspace_registration(&saved, &id).is_ok());
+        drop(host);
+        let host = ProfileHost::open(&data)?;
+        let view = host.project_snapshot()?;
+        assert_eq!(view.selected_workspace_id.as_ref(), Some(&b));
+        assert_eq!(view.active_workspaces, [b]);
+        assert_eq!(view.workspaces.len(), 1);
+        assert!(view.archived_workspaces.is_empty());
+        assert!(host.select_workspace(&id).is_err());
+        assert!(host.set_project_access(&id, true).is_err());
+        assert!(host.set_workspace_archived(&id, false).is_err());
+        assert_history(&*host.state.connection()?, &id)?;
+        assert_eq!(fs::read(root.join("keep.txt"))?, b"keep");
+        assert_eq!(fs::read(root.join(".git/HEAD"))?, before);
+        assert_eq!(status(), original);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unregister_is_atomic_and_refuses_live_work_but_not_a_missing_root() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let data = fixture.path().join("profile");
+        let root = fixture.path().join("project A");
+        fs::create_dir(&root)?;
+        let host = ProfileHost::open(&data)?;
+        let id = host.add_project(&root, None)?["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let shell = host.state.shell_jobs.start(&id, "fixture", "test");
+        assert!(host.delete_workspace(&id, true).is_err());
+        assert!(!shell.cancelled());
+        drop(shell);
+        let activity =
+            host.state
+                .activity
+                .begin(&id, "project_check", &uuid::Uuid::new_v4().to_string(), "s");
+        assert!(host.delete_workspace(&id, true).is_err());
+        activity.finish("SUCCESS");
+        let permit = host.state.enter_mutation(&id)?;
+        assert!(host.delete_workspace(&id, true).is_err());
+        drop(permit);
+        host.state.connection()?.execute(
+            "INSERT INTO native_approvals VALUES ('approval',?1,'fixture','write','a','b','pending',unixepoch()+60)", [&id],
+        )?;
+        assert!(host.delete_workspace(&id, true).is_err());
+        host.state
+            .connection()?
+            .execute("UPDATE native_approvals SET decision='denied'", [])?;
+        seed_history(&*host.state.connection()?, &id)?;
+        for status in ["active", "blocked"] {
+            host.state
+                .connection()?
+                .execute("UPDATE goals SET status=?1", [status])?;
+            assert!(host.delete_workspace(&id, true).is_err());
+        }
+        host.state
+            .connection()?
+            .execute("UPDATE goals SET status='completed'", [])?;
+        assert!(!data.join("backups").exists());
+        fs::write(data.join("backups"), "obstruction")?;
+        assert!(host.delete_workspace(&id, true).is_err());
+        assert_eq!(host.project_snapshot()?.active_workspaces, [id.clone()]);
+        fs::remove_file(data.join("backups"))?;
+        host.state.connection()?.execute_batch(
+            "CREATE TEMP TRIGGER simulate_failure BEFORE UPDATE OF root_path ON workspaces
+             BEGIN SELECT RAISE(ABORT,'injected interruption'); END;",
+        )?;
+        assert!(host.delete_workspace(&id, true).is_err());
+        assert_eq!(
+            host.project_snapshot()?.selected_workspace_id.as_ref(),
+            Some(&id)
+        );
+        host.state
+            .connection()?
+            .execute_batch("DROP TRIGGER simulate_failure")?;
+        fs::rename(&root, fixture.path().join("moved"))?;
+        host.delete_workspace(&id, true)?;
+        drop(host);
+        let host = ProfileHost::open(&data)?;
+        assert!(host.project_snapshot()?.selected_workspace_id.is_none());
+        assert!(profile_ipc::active_workspaces(&host.state)?.is_empty());
+        assert!(host.state.list_workspaces()?.is_empty());
+        assert_history(&*host.state.connection()?, &id)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unregister_never_restores_old_access_or_confuses_a_replacement_folder() -> Result<()> {
+        use crate::desktop_ext::{DoctorGoalsArgs, doctor_goals};
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        fs::create_dir(&root)?;
+        let host = ProfileHost::open(&fixture.path().join("data"))?;
+        let original = host.add_project(&root, None)?["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let goals = |id: &str| {
+            doctor_goals(
+                &host.state,
+                DoctorGoalsArgs {
+                    workspace_id: id.into(),
+                    view: Some("results".into()),
+                },
+            )
+        };
+        let stale = crate::mcp::McpHost::new(
+            host.registered_files(&original)?,
+            host.state.clone(),
+            crate::profile_ipc::STDIO_ACTOR,
+        );
+        seed_history(&*host.state.connection()?, &original)?;
+        host.delete_workspace(&original, true)?;
+        assert!(host.state.register_workspace(&root).is_err());
+        assert!(host.registered_files(&original).is_err());
+        assert!(goals(&original).is_err());
+        let offer = host.add_project(&root, None)?;
+        assert!(host.state.list_workspaces()?.is_empty());
+        assert!(host.add_project(&root, Some("wrong")).is_err());
+        let linked = host.add_project(&root, offer["confirmation"].as_str())?;
+        let current = linked["id"].as_str().unwrap();
+        assert_ne!(current, original);
+        assert!(
+            stale
+                .invoke("workspace_info".into(), Default::default())
+                .await
+                .is_error
+                .unwrap_or(false)
+        );
+        drop(stale); // Release the fixture's open directory handle before replacing it.
+        assert!(host.set_project_access(&original, true).is_err());
+        let known = crate::store::directory_identity(&root).is_some();
+        assert_eq!(offer["linkHistory"], known);
+        assert_eq!(
+            goals(current)?.as_array().unwrap().len(),
+            if known { 2 } else { 0 }
+        );
+        host.delete_workspace(current, true)?;
+        let stale_offer = host.add_project(&root, None)?;
+        fs::rename(&root, fixture.path().join("before"))?;
+        fs::create_dir(&root)?;
+        if known {
+            assert!(
+                host.add_project(&root, stale_offer["confirmation"].as_str())
+                    .is_err()
+            );
+        }
+        let replacement = host.add_project(&root, None)?;
+        assert_eq!(replacement["linkHistory"], false);
+        let new = host.add_project(&root, replacement["confirmation"].as_str())?;
+        assert_ne!(new["id"], current);
+        assert_eq!(goals(new["id"].as_str().unwrap())?, json!([]));
+        assert_history(&*host.state.connection()?, &original)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unregister_migrates_v3_keeps_hundreds_of_goals_and_restores_the_snapshot() -> Result<()>
+    {
+        use crate::host::backup_restore;
+        let fixture = tempfile::tempdir()?;
+        let profile = fixture.path().join("profile");
+        let a = fixture.path().join("A");
+        let b = fixture.path().join("B");
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        let host = ProfileHost::open(&profile)?;
+        let other = host.add_project(&b, None)?["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let id = host.add_project(&a, None)?["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Reconstruct a 6.0.8 database with its original six-column workspace table.
+        {
+            let db = host.state.connection()?;
+            seed_history(&db, &id)?;
+            db.execute_batch(
+                "DROP VIEW workspace_history; DROP VIEW registered_workspaces;
+                DROP TABLE native_registrations; PRAGMA user_version=3;",
+            )?;
+            db.execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<300)
+                 INSERT INTO goals(id,workspace_id,goal_key,owner_client_id,objective,plan_json,
+                    status,revision,current_phase,next_action,created_at,updated_at)
+                 SELECT 'closed-'||x,?1,'key-'||x,'test','history','{}','completed',0,'done','',
+                        '2099-01-01','2099-01-01' FROM n",
+                [&id],
+            )?;
+            db.execute(
+                "INSERT INTO native_engineering_jobs VALUES
+                ('job','closed-1',?1,'client','gate','local','{}','{}','digest',NULL,'digest',0,
+                 'completed',0,NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                [&id],
+            )?;
+        }
+        drop(host);
+        let host = ProfileHost::open(&profile)?;
+        let results = crate::desktop_ext::doctor_goals(
+            &host.state,
+            crate::desktop_ext::DoctorGoalsArgs {
+                workspace_id: id.clone(),
+                view: Some("results".into()),
+            },
+        )?;
+        assert_eq!(results.as_array().unwrap().len(), 2);
+        assert_eq!(
+            host.project_snapshot()?.selected_workspace_id.as_ref(),
+            Some(&id)
+        );
+        host.state
+            .connection()?
+            .execute("UPDATE native_engineering_jobs SET state='unknown'", [])?;
+        assert!(host.delete_workspace(&id, true).is_err());
+        host.state
+            .connection()?
+            .execute("UPDATE native_engineering_jobs SET state='completed'", [])?;
+        let removed = host.delete_workspace(&id, true)?;
+        assert_eq!(host.project_snapshot()?.active_workspaces, [other]);
+        let check_counts = |host: &ProfileHost| -> Result<()> {
+            let counts: (i64,i64,i64,i64) = host.state.connection()?.query_row(
+                "SELECT count(*), (SELECT count(*) FROM goal_checkpoints),
+                    (SELECT count(*) FROM native_engineering_jobs), (SELECT count(*) FROM pragma_foreign_key_check)
+                 FROM goals", [], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+            assert_eq!(counts, (302, 4, 1, 0));
+            Ok(())
+        };
+        check_counts(&host)?;
+        let choice = backup_restore::inspect(&host.state, removed.backup_id)?;
+        backup_restore::schedule(&host.state, choice.backup_id, &choice.sha256, true)?;
+        drop(host);
+        let restored = ProfileHost::open(&profile)?;
+        assert_eq!(restored.project_snapshot()?.selected_workspace_id, Some(id));
+        check_counts(&restored)?;
+        Ok(())
     }
 
     #[tokio::test]

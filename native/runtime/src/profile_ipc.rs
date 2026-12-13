@@ -5,6 +5,7 @@
 mod desktop;
 mod single_instance;
 
+pub use crate::file_checkpoints::encrypted_recovery_id;
 pub(crate) use desktop::DesktopBridge;
 pub use single_instance::{
     DesktopInstanceGuard, DesktopInstanceOutcome, acquire_or_activate_desktop,

@@ -1,6 +1,7 @@
 import { ActionButton } from '../ui/UiPrimitives.js';
+import { DocumentPane } from './DocumentPane.js';
 import { Fragment, useRef, useState, type ReactElement } from 'react';
-import type { GitFilePreviewInfo, GitImagePreview, UiLocale } from '@lnwjud/ipc-contracts';
+import type { GitDocumentPreview, GitFilePreviewInfo, GitImagePreview, UiLocale } from '@lnwjud/ipc-contracts';
 import { createTranslator } from '../../i18n/index.js';
 import { v580Strings } from '../../i18n/v580-copy.js';
 
@@ -182,6 +183,8 @@ interface SplitDiffViewerProps {
   readonly patch: string;
   readonly oldContent?: string | undefined;
   readonly newContent?: string | undefined;
+  readonly oldDocument?: GitDocumentPreview | undefined;
+  readonly newDocument?: GitDocumentPreview | undefined;
   readonly oldImage?: GitImagePreview | undefined;
   readonly newImage?: GitImagePreview | undefined;
   readonly imagePreviewError?: 'too_large' | 'unsupported' | undefined;
@@ -223,6 +226,8 @@ export function SplitDiffViewer({
   patch,
   oldContent,
   newContent,
+  oldDocument,
+  newDocument,
   oldImage,
   newImage,
   imagePreviewError,
@@ -246,6 +251,7 @@ export function SplitDiffViewer({
   const parsed = parseUnifiedDiff(patch, newContent, oldContent);
   const additionsCount = propAdditions ?? parsed.additions;
   const deletionsCount = propDeletions ?? parsed.deletions;
+  const hasDocument = oldDocument !== undefined || newDocument !== undefined;
   const isImageDiff = oldImage !== undefined || newImage !== undefined || imagePreviewError !== undefined;
 
   const handleLeftScroll = (): void => {
@@ -308,18 +314,18 @@ export function SplitDiffViewer({
           <span className="diff-file-title" title={filePath}>
             📄 {filePath}
           </span>
-          <div className="diff-stats-badges">
+          {!hasDocument && !isImageDiff && <div className="diff-stats-badges">
             <span className="diff-badge-add" title={t('diff.linesAdded')}>
               +{additionsCount}
             </span>
             <span className="diff-badge-del" title={t('diff.linesDeleted')}>
               -{deletionsCount}
             </span>
-          </div>
+          </div>}
         </div>
 
         <div className="diff-header-right">
-          <div className="diff-view-toggle">
+          {!hasDocument && <div className="diff-view-toggle">
             {isImageDiff ? (
               <>
                 <ActionButton type="button" className={`toggle-btn ${imageFit ? 'active' : ''}`} onClick={() => { setImageFit(true); }}>
@@ -347,7 +353,7 @@ export function SplitDiffViewer({
                 </ActionButton>
               </>
             )}
-          </div>
+          </div>}
           <ActionButton
             type="button"
             className="diff-close-btn"
@@ -360,7 +366,11 @@ export function SplitDiffViewer({
       </div>
 
       {isImageDiff ? imageDiffBody : null}
-      {!isImageDiff && (parsed.hunks.length === 0 ? (
+      {hasDocument && <div className="git-document-grid">
+        {oldDocument && <DocumentPane preview={oldDocument} label={oldLabel} locale={locale} />}
+        {newDocument && <DocumentPane preview={newDocument} label={newLabel} locale={locale} />}
+      </div>}
+      {!hasDocument && !isImageDiff && (parsed.hunks.length === 0 ? (
         <div className="diff-empty-notice">
           {preview?.kind === 'binary' || preview?.kind === 'too_large' || preview?.kind === 'missing'
             ? <div className="git-preview-metadata">

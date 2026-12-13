@@ -25,12 +25,13 @@ pub(crate) struct Event {
 }
 
 pub(crate) struct Activity {
+    goal: std::sync::OnceLock<String>,
     events: Events,
     id: String,
     workspace: String,
     session: Option<String>,
     pub(crate) label: String,
-    has_output: AtomicBool,
+    seen_streams: [AtomicBool; 2],
 }
 
 impl Events {
@@ -42,12 +43,13 @@ impl Events {
         label: &str,
     ) -> Arc<Activity> {
         let activity = Arc::new(Activity {
+            goal: Default::default(),
             events: self.clone(),
             id: id.to_owned(),
             workspace: workspace.to_owned(),
             session: session.map(str::to_owned),
             label: label.to_owned(),
-            has_output: AtomicBool::new(false),
+            seen_streams: Default::default(),
         });
         activity.record("running", None);
         activity
@@ -59,9 +61,26 @@ impl Events {
 }
 
 impl Activity {
-    pub fn output(&self) {
-        if !self.has_output.swap(true, Ordering::Relaxed) {
-            self.record("output received", None);
+    // A task can be claimed only by the connection that actually launched it.
+    // Keep that binding immutable for the lifetime of the provider object.
+    pub(crate) fn bind(&self, workspace: &str, session: &str, goal: &str) {
+        if self.workspace == workspace && self.session.as_deref() == Some(session) {
+            let _ = self.goal.set(goal.to_owned());
+        }
+    }
+    pub(crate) fn belongs_to(&self, workspace: &str, goal: &str) -> bool {
+        self.workspace == workspace && self.goal.get().is_some_and(|g| g == goal)
+    }
+    pub(crate) fn output(&self, stderr: bool) {
+        if !self.seen_streams[usize::from(stderr)].swap(true, Ordering::Relaxed) {
+            self.record(
+                if stderr {
+                    "stderr output received"
+                } else {
+                    "stdout output received"
+                },
+                None,
+            );
         }
     }
 
@@ -103,6 +122,39 @@ pub(crate) struct ShellJob<'a> {
 }
 
 impl ShellJobs {
+    pub(crate) fn bind(&self, workspace: &str, session: &str, goal: &str, task: &str) {
+        if let Ok(jobs) = self.active.lock()
+            && let Some(job) = jobs.get(task)
+        {
+            job.activity.bind(workspace, session, goal);
+        }
+    }
+
+    pub(crate) fn owned(
+        &self,
+        workspace: &str,
+        goal: &str,
+        task: &str,
+        request_stop: bool,
+    ) -> bool {
+        let Ok(jobs) = self.active.lock() else {
+            return false;
+        };
+        let Some(job) = jobs.get(task) else {
+            return false;
+        };
+        if !job.activity.belongs_to(workspace, goal)
+            || job.completed.borrow().is_some()
+            || job.cancel.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if request_stop {
+            job.cancel.store(true, Ordering::Release)
+        }
+        true
+    }
+
     pub fn start(&self, workspace: &str, session: &str, label: &str) -> ShellJob<'_> {
         let id = Uuid::new_v4().to_string();
         let job = Arc::new(Job {
@@ -156,10 +208,11 @@ impl ShellJob<'_> {
         self.job.cancel.load(Ordering::Acquire)
     }
 
-    pub fn finish(&self, state: &str, exit: Option<i32>, output: bool) {
-        if output {
-            self.job.activity.output();
-        }
+    pub fn activity(&self) -> Arc<Activity> {
+        self.job.activity.clone()
+    }
+
+    pub fn finish(&self, state: &str, exit: Option<i32>) {
         self.job.activity.record(state, exit);
         self.job.completed.send_replace(Some(state == "stopped"));
     }
@@ -173,7 +226,7 @@ impl Drop for ShellJob<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.job.activity.id);
         if self.job.completed.borrow().is_none() {
-            self.finish("failed", None, false);
+            self.finish("failed", None);
         }
     }
 }

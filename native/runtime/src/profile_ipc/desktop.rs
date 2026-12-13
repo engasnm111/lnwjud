@@ -346,9 +346,7 @@ impl<'a> DesktopBridge<'a> {
                     .desktop_request(frame)
                     .await);
             }
-            Backend::Attached(socket) => {
-                forward(socket, frame.id(), bytes, request_timeout).await
-            }
+            Backend::Attached(socket) => forward(socket, frame.id(), bytes, request_timeout).await,
         };
         self.settle_update_state(&frame, &result);
         if result.is_err() {
@@ -604,7 +602,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let owner = Broker::start(ProfileHost::open(dir.path())?, None, false).await?;
         let bridge = DesktopBridge::new(dir.path());
-        let error = match bridge.connect_with_deadline(Duration::from_millis(350)).await {
+        let error = match bridge
+            .connect_with_deadline(Duration::from_millis(350))
+            .await
+        {
             Ok(_) => panic!("expected desktop-owner conflict"),
             Err(error) => error,
         };
@@ -680,7 +681,10 @@ mod tests {
         });
 
         let bridge = DesktopBridge::new(dir.path());
-        let error = match bridge.connect_with_deadline(Duration::from_millis(450)).await {
+        let error = match bridge
+            .connect_with_deadline(Duration::from_millis(450))
+            .await
+        {
             Ok(_) => panic!("expected desktop-owner conflict"),
             Err(error) => error,
         };
@@ -699,8 +703,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_bridge_attaches_when_stdio_owner_publishes_marker_asynchronously()
-    -> Result<()> {
+    async fn desktop_bridge_attaches_when_stdio_owner_publishes_marker_asynchronously() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let profile = ProfileHost::open(dir.path())?;
         let data_path = dir.path().to_path_buf();
@@ -710,7 +714,9 @@ mod tests {
         });
         let mut bridge = DesktopBridge::new(&data_path);
         let bytes = br#"{"command":"snapshot","requestId":1}"#;
-        let (reply, _) = bridge.request(DesktopRequest::decode(bytes)?, bytes).await?;
+        let (reply, _) = bridge
+            .request(DesktopRequest::decode(bytes)?, bytes)
+            .await?;
         assert!(reply.get("value").is_some(), "{reply:?}");
         bridge.close().await?;
         let owner = owner_task.await.map_err(|_| RuntimeError::Unavailable)??;
@@ -755,7 +761,10 @@ mod tests {
     /// command with a matching `requestId`, and counts the pongs it receives.
     async fn keepalive_owner(
         dir: &Path,
-    ) -> Result<(Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>)> {
+    ) -> Result<(
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let token = format!(

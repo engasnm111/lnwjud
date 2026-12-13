@@ -1,6 +1,6 @@
 import { ActionButton, FilterBar } from '../ui/UiPrimitives.js';
 import { DiagnosticCopyButton } from '../ui/DiagnosticCopyButton.js';
-import { useEffect, useMemo, useState, type ReactElement } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import type { CallHistoryPage, CallHistoryRequest, DoctorGoalOption, ToolCatalogItem, UiLocale } from '@lnwjud/ipc-contracts';
 import { v580Strings } from '../../i18n/v580-copy.js';
 import { formatDateTime } from '../../date-time.js';
@@ -11,6 +11,7 @@ export function CallHistoryPanel(props: { readonly workspaceId: string | null; r
   const [tools, setTools] = useState<readonly ToolCatalogItem[]>([]);
   const [toolName, setToolName] = useState('');
   const [transport, setTransport] = useState<NonNullable<CallHistoryRequest['transport']> | ''>('');
+  const generation = useRef(0);
   const [cursor, setCursor] = useState<string | null>(null);
   const [page, setPage] = useState<CallHistoryPage | null>(null);
   const [busy, setBusy] = useState(false);
@@ -41,10 +42,14 @@ export function CallHistoryPanel(props: { readonly workspaceId: string | null; r
     }
     return (): void => { live = false; };
   }, [props.workspaceId, props.locale]);
-  useEffect(() => { setPage(null); setCursor(null); setError(null); }, [props.workspaceId, goalId, toolName, transport]);
+  useEffect(() => {
+    setPage(null); setCursor(null); setError(null); setBusy(false);
+    return (): void => { generation.current += 1; };
+  }, [props.workspaceId, props.locale, goalId, toolName, transport]);
   async function load(nextCursor?: string): Promise<void> {
     if (!props.workspaceId || busy) return;
-    setBusy(true);setError(null);
+    const request = ++generation.current;
+    setBusy(true); setError(null);
     try {
       const query: CallHistoryRequest = {
         workspaceId: props.workspaceId, limit: 50,
@@ -55,11 +60,16 @@ export function CallHistoryPanel(props: { readonly workspaceId: string | null; r
       };
       // Paint the loading state before a potentially expensive audit query reaches the main process.
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      if (generation.current !== request) return;
       const result = await window.lnwjud.getCallHistory(query);
+      if (generation.current !== request) return;
       setPage(result);
       setCursor(result.nextCursor);
-    } catch(cause: unknown) { setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { setBusy(false); }
+    } catch (cause: unknown) {
+      if (generation.current === request) setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (generation.current === request) setBusy(false);
+    }
   }
   return <section className="diagnostics-calls">
     <p>{copy.intro}</p>
@@ -91,8 +101,8 @@ export function CallHistoryPanel(props: { readonly workspaceId: string | null; r
           <div><span>Server p50 / p95</span><strong>{page.totals.serverP50Ms ?? '—'} / {page.totals.serverP95Ms ?? '—'} ms</strong></div>
           <div><span>{copy.coverage}</span><strong>{page.coverage}{page.truncated ? ' · '+copy.truncated : ''}</strong></div>
         </div>
-        <DiagnosticCopyButton details={{...page, filters:{workspaceId:props.workspaceId,goalId,toolName,transport}}}
-          label={copy.copyAll} copiedLabel={copy.copied} errorLabel={copy.copyError} onError={setError} />
+        <DiagnosticCopyButton snapshot={page} details={{...page, filters:{workspaceId:props.workspaceId,goalId,toolName,transport}}}
+          label={copy.copyAll} copiedLabel={copy.copied} errorLabel={copy.copyError} />
       </div>
       {page.items.length === 0 ? <div className="diagnostics-history-empty" role="status">
         <strong>{copy.noItems}</strong>
@@ -110,7 +120,7 @@ export function CallHistoryPanel(props: { readonly workspaceId: string | null; r
           <td className="diagnostics-number">{item.serverMs ?? '—'}</td>
           <td className="diagnostics-number">{item.tunnelObservedMs ?? '—'}</td>
           <td title={item.goalId ?? ''}>{item.goalId ? goalNames.get(item.goalId) ?? item.goalId.slice(0, 8) : copy.unattributed}</td>
-          <td><DiagnosticCopyButton details={item} label={copy.copyDetails} copiedLabel={copy.copied} errorLabel={copy.copyError} onError={setError} /></td>
+          <td><DiagnosticCopyButton details={item} label={copy.copyDetails} copiedLabel={copy.copied} errorLabel={copy.copyError} /></td>
         </tr>)}</tbody>
       </table></div>}
       {cursor ? <ActionButton type="button" disabled={busy} onClick={()=>{void load(cursor);}}>{copy.next}</ActionButton> : null}

@@ -66,6 +66,7 @@ pub fn stage_legacy_database(legacy_database: &Path, stage_dir: &Path) -> Result
             .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))?,
     };
     crate::goals::prepare_schema(&transaction)?;
+    transaction.execute_batch(include_str!("registrations.sql"))?;
     retire_writer_state(&transaction)?;
     transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;

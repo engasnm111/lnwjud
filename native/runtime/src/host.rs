@@ -367,6 +367,9 @@ impl ProfileHost {
         #[cfg(any(windows, target_os = "linux"))]
         let pending_app_update_profile = update_preview;
         let state = Arc::new(Store::open(&data_path)?);
+        if !update_preview {
+            crate::workflows::runs::recover(&state)?;
+        }
         Ok(Self {
             data: data_path,
             processes: state.desktop_processes.clone(),
@@ -1088,11 +1091,7 @@ fn tunnel_oauth_status(state: &str) -> Value {
         "available": false,
         "providerId": "openai-tunnel-native-oauth",
         "authorizationUrl": null,
-        "message": if state == "idle" {
-            "OpenAI Secure MCP Tunnel OAuth provisioning is not supported by the configured provider"
-        } else {
-            "OAuth login cancelled"
-        },
+        "message": "OpenAI Secure MCP Tunnel OAuth provisioning is not supported by the configured provider",
     })
 }
 
@@ -1108,41 +1107,12 @@ fn purge_recovery_data(
     }
     let (name, deleted) = match category {
         RecoveryCategory::Trash => ("trash", desktop_ext::purge_recovery_trash(store)?),
-        RecoveryCategory::Checkpoints => (
-            "checkpoints",
-            purge_ordinary_directory(&store.profile_dir().join("file-checkpoints-v1"))?,
-        ),
+        RecoveryCategory::Checkpoints => {
+            ("checkpoints", crate::file_checkpoints::purge_edits(store)?)
+        }
         RecoveryCategory::Backups => ("backups", backup::purge(store)?),
     };
     Ok(json!({ "category": name, "deleted": deleted }))
-}
-
-fn purge_ordinary_directory(path: &Path) -> Result<u64> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(RuntimeError::Conflict(
-            "The recovery directory cannot be verified".to_owned(),
-        ));
-    }
-    let mut deleted = 0u64;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let metadata = std::fs::symlink_metadata(entry.path())?;
-        if metadata.file_type().is_symlink() {
-            return Err(RuntimeError::Conflict(
-                "The recovery directory contains linked content".to_owned(),
-            ));
-        }
-        if metadata.is_file() {
-            deleted += 1;
-        }
-    }
-    std::fs::remove_dir_all(path)?;
-    Ok(deleted)
 }
 
 fn clear_work_log(
@@ -1343,6 +1313,8 @@ pub(crate) enum DesktopRequest {
     },
     GenerateWorkflowMapping {
         request_id: u64,
+        input_path: String,
+        user_confirmed: bool,
         workspace_id: String,
         template_path: String,
         sheet: String,
@@ -1356,6 +1328,26 @@ pub(crate) enum DesktopRequest {
         workspace_id: String,
         template_id: String,
         inputs: Map<String, Value>,
+    },
+    StartWorkflowRun {
+        request_id: u64,
+        workspace_id: String,
+        draft: Value,
+        idempotency_key: String,
+        user_confirmed: bool,
+        #[serde(default)]
+        review_with_codex: bool,
+    },
+    GetWorkflowRun {
+        request_id: u64,
+        workspace_id: String,
+        run_id: Option<String>,
+    },
+    CancelWorkflowRun {
+        request_id: u64,
+        workspace_id: String,
+        run_id: String,
+        user_confirmed: bool,
     },
     ListProcesses {
         request_id: u64,
@@ -1468,6 +1460,7 @@ pub(crate) enum DesktopRequest {
     AddProject {
         request_id: u64,
         path: PathBuf,
+        confirmation: Option<String>,
     },
     SetProjectAccess {
         request_id: u64,
@@ -1579,6 +1572,7 @@ pub(crate) enum DesktopRequest {
     GetLogEvents {
         request_id: u64,
         after_id: Option<u64>,
+        epoch: Option<String>,
     },
     ClearLogBuffer {
         request_id: u64,
@@ -1763,6 +1757,9 @@ impl DesktopRequest {
             | Self::GenerateWorkflowMapping { request_id, .. }
             | Self::ListWorkflowTemplates { request_id, .. }
             | Self::PrepareWorkflow { request_id, .. }
+            | Self::StartWorkflowRun { request_id, .. }
+            | Self::GetWorkflowRun { request_id, .. }
+            | Self::CancelWorkflowRun { request_id, .. }
             | Self::ListProcesses { request_id }
             | Self::StartProcess { request_id, .. }
             | Self::StopProcess { request_id, .. }
@@ -2181,6 +2178,21 @@ impl ProfileHost {
                 checkpoint_id,
                 user_confirmed,
             } => {
+                let selected = match host.project_snapshot() {
+                    Ok(snapshot) => snapshot.selected_workspace_id,
+                    Err(error) => return (desktop_reply(request_id, Err(error)), resume_tunnel),
+                };
+                if selected.as_deref() != Some(workspace_id.as_str()) {
+                    return (
+                        desktop_reply(
+                            request_id,
+                            Err(RuntimeError::Denied(
+                                "Checkpoint does not belong to the selected workspace".to_owned(),
+                            )),
+                        ),
+                        resume_tunnel,
+                    );
+                }
                 let result = host
                     .registered_files(&workspace_id)
                     .and_then(|files| {
@@ -2352,6 +2364,8 @@ impl ProfileHost {
             ),
             DesktopRequest::GenerateWorkflowMapping {
                 request_id,
+                input_path,
+                user_confirmed,
                 workspace_id,
                 template_path,
                 sheet,
@@ -2361,6 +2375,8 @@ impl ProfileHost {
                     &host.state,
                     crate::workflows::MappingArgs {
                         workspace_id,
+                        input_path,
+                        user_confirmed,
                         template_path,
                         sheet,
                     },
@@ -2383,13 +2399,74 @@ impl ProfileHost {
                 inputs,
             } => (
                 request_id,
-                payload(crate::workflows::prepare(
+                payload(crate::workflows::runs::prepare_desktop(
                     &host.state,
                     crate::workflows::PrepareArgs {
                         workspace_id,
                         template_id,
                         inputs,
                     },
+                )),
+            ),
+            DesktopRequest::StartWorkflowRun {
+                request_id,
+                workspace_id,
+                draft,
+                idempotency_key,
+                user_confirmed,
+                review_with_codex,
+            } => {
+                let local = host
+                    .mcp
+                    .as_ref()
+                    .filter(|m| !m.task.is_finished())
+                    .map(|m| (m.endpoint.url.clone(), m.endpoint.access_token.clone()));
+                let connections = crate::workflows::runs::Connections {
+                    review_with_codex,
+                    local,
+                    tunnel: host
+                        .tunnel
+                        .as_ref()
+                        .map(|t| format!("{:?}", t.status().phase)),
+                    remote: host.remote_mcp.clone(),
+                };
+                (
+                    request_id,
+                    payload(crate::workflows::runs::start(
+                        &host.state,
+                        host.owner.clone(),
+                        &workspace_id,
+                        draft,
+                        &idempotency_key,
+                        user_confirmed,
+                        connections,
+                    )),
+                )
+            }
+            DesktopRequest::GetWorkflowRun {
+                request_id,
+                workspace_id,
+                run_id,
+            } => (
+                request_id,
+                payload(crate::workflows::runs::get(
+                    &host.state,
+                    &workspace_id,
+                    run_id.as_deref(),
+                )),
+            ),
+            DesktopRequest::CancelWorkflowRun {
+                request_id,
+                workspace_id,
+                run_id,
+                user_confirmed,
+            } => (
+                request_id,
+                payload(crate::workflows::runs::cancel(
+                    &host.state,
+                    &workspace_id,
+                    &run_id,
+                    user_confirmed,
                 )),
             ),
             DesktopRequest::ListProcesses { request_id } => {
@@ -2433,20 +2510,20 @@ impl ProfileHost {
                 (request_id, payload(result))
             }
             DesktopRequest::BeginTunnelOAuthLogin { request_id } => {
-                (request_id, payload(Ok(tunnel_oauth_status("idle"))))
+                (request_id, Ok(tunnel_oauth_status("failed")))
             }
-            DesktopRequest::GetTunnelOAuthLoginStatus { request_id } => {
-                (request_id, payload(Ok(tunnel_oauth_status("idle"))))
+            DesktopRequest::GetTunnelOAuthLoginStatus { request_id }
+            | DesktopRequest::CancelTunnelOAuthLogin { request_id } => {
+                (request_id, Ok(tunnel_oauth_status("idle")))
             }
-            DesktopRequest::CancelTunnelOAuthLogin { request_id } => {
-                (request_id, payload(Ok(tunnel_oauth_status("idle"))))
-            }
-            DesktopRequest::SwitchTunnelAuthToLegacy { request_id } => {
-                (request_id, payload(Ok(json!({ "changed": true }))))
-            }
-            DesktopRequest::LogoutTunnelOAuth { request_id } => {
-                (request_id, payload(Ok(json!({ "loggedOut": true }))))
-            }
+            DesktopRequest::SwitchTunnelAuthToLegacy { request_id }
+            | DesktopRequest::LogoutTunnelOAuth { request_id } => (
+                request_id,
+                Err(RuntimeError::Conflict(
+                    "No native OAuth session is available. This provider uses the Runtime API key."
+                        .into(),
+                )),
+            ),
             DesktopRequest::GetRemoteMcpStatus { request_id } => {
                 let local = host.active_mcp_url();
                 (
@@ -2657,9 +2734,14 @@ impl ProfileHost {
                     desktop_ext::RecoverySummaryArgs { workspace_id },
                 )),
             ),
-            DesktopRequest::AddProject { request_id, path } => {
-                (request_id, payload(host.add_project(&path)))
-            }
+            DesktopRequest::AddProject {
+                request_id,
+                path,
+                confirmation,
+            } => (
+                request_id,
+                payload(host.add_project(&path, confirmation.as_deref())),
+            ),
             DesktopRequest::SetProjectAccess {
                 request_id,
                 workspace_id,
@@ -2805,7 +2887,7 @@ impl ProfileHost {
             } => (
                 request_id,
                 host.registered_files(&workspace_id)
-                    .and_then(|files| crate::git::desktop_summary(&files)),
+                    .and_then(|files| crate::git::desktop_project_summary(&files)),
             ),
             DesktopRequest::GetGitDiff {
                 request_id,
@@ -2857,6 +2939,7 @@ impl ProfileHost {
             DesktopRequest::GetLogEvents {
                 request_id,
                 after_id,
+                epoch,
             } => {
                 let phase = host
                     .tunnel
@@ -2864,7 +2947,11 @@ impl ProfileHost {
                     .map(TunnelService::status)
                     .or_else(|| host.tunnel_startup_failure.clone())
                     .map(|status| status.phase);
-                (request_id, host.logs.events(&host.state, phase, after_id))
+                (
+                    request_id,
+                    host.logs
+                        .events(&host.state, phase, after_id, epoch.as_deref()),
+                )
             }
             DesktopRequest::ClearLogBuffer {
                 request_id,
@@ -3531,6 +3618,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_oauth_never_reports_a_session_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(dir.path())?;
+        for request in [
+            DesktopRequest::LogoutTunnelOAuth { request_id: 1 },
+            DesktopRequest::SwitchTunnelAuthToLegacy { request_id: 2 },
+        ] {
+            let (reply, _) = host.desktop_request(request).await;
+            assert_eq!(reply["error"]["code"], "CONFLICT");
+            assert!(reply.get("value").is_none());
+        }
+        let (reply, _) = host
+            .desktop_request(DesktopRequest::BeginTunnelOAuthLogin { request_id: 3 })
+            .await;
+        assert_eq!(reply["value"]["state"], "failed");
+        assert_eq!(reply["value"]["available"], false);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn restarting_mcp_uses_a_new_listener_and_keeps_the_tunnel_and_remote_intent()
     -> Result<()> {
         let data = tempfile::tempdir()?;
@@ -3769,6 +3876,27 @@ mod tests {
         Ok(())
     }
 
+    async fn pending_provider_gateway(host: &ProfileHost) -> Result<u16> {
+        let port: u16 = host
+            .state
+            .setting(crate::remote_mcp::GATEWAY_PORT)?
+            .ok_or(RuntimeError::Unavailable)?
+            .parse()
+            .map_err(|_| RuntimeError::Unavailable)?;
+        assert_ne!(
+            port, 0,
+            "the pending gateway did not publish its bound port"
+        );
+        assert_eq!(
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        Ok(port)
+    }
+
     #[tokio::test]
     async fn provider_readiness_never_holds_the_desktop_lock() -> Result<()> {
         // The maintenance tick and every IPC request share `desktop.host`.
@@ -3787,24 +3915,23 @@ mod tests {
         // through its own client timeout.
         let hanging = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let origin = format!("http://{}", hanging.local_addr()?);
+        let (probed, mut probed_seen) = tokio::sync::watch::channel(false);
         let leftovers = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((socket, _)) = hanging.accept().await {
                 held.push(socket);
+                probed.send_replace(true);
             }
             std::future::pending::<()>().await;
         });
         host.remote_mcp
             .set_transport(&host.state, None, "cloudflare")
             .await?;
-        let gateway_port: u16 = host
-            .state
-            .setting(crate::remote_mcp::GATEWAY_PORT)?
-            .ok_or(RuntimeError::Unavailable)?
-            .parse()
-            .map_err(|_| RuntimeError::Unavailable)?;
         {
             let connection = host.state.connection()?;
+            // Allocate at bind time so concurrent tests cannot take a port
+            // between transport selection and the actual gateway startup.
+            crate::store::write_setting(&connection, crate::remote_mcp::GATEWAY_PORT, "0")?;
             crate::store::write_setting(&connection, crate::remote_mcp::EXTERNAL_ORIGIN, &origin)?;
             crate::store::write_setting(&connection, crate::remote_mcp::DESIRED, "true")?;
         }
@@ -3823,19 +3950,11 @@ mod tests {
         // `Work` owns everything it needs, which is what lets a caller run it
         // detached from the desktop lock.
         let running = tokio::spawn(work.run());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while host
-            .remote_mcp
-            .status(&host.state, host.active_mcp_url())
-            .await?["state"]
-            != "starting"
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Remote MCP never reported a starting state"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), probed_seen.wait_for(|seen| *seen))
+            .await
+            .map_err(|_| RuntimeError::Unavailable)?
+            .map_err(|_| RuntimeError::Unavailable)?;
+        let gateway_port = pending_provider_gateway(&host).await?;
         let polled = tokio::time::Instant::now();
         assert_eq!(
             host.remote_mcp
@@ -3905,14 +4024,9 @@ mod tests {
         host.remote_mcp
             .set_transport(&host.state, None, "cloudflare")
             .await?;
-        let gateway_port: u16 = host
-            .state
-            .setting(crate::remote_mcp::GATEWAY_PORT)?
-            .ok_or(RuntimeError::Unavailable)?
-            .parse()
-            .map_err(|_| RuntimeError::Unavailable)?;
         {
             let connection = host.state.connection()?;
+            crate::store::write_setting(&connection, crate::remote_mcp::GATEWAY_PORT, "0")?;
             crate::store::write_setting(&connection, crate::remote_mcp::EXTERNAL_ORIGIN, &origin)?;
             crate::store::write_setting(&connection, crate::remote_mcp::DESIRED, "true")?;
         }
@@ -3933,6 +4047,7 @@ mod tests {
         .await
         .map_err(|_| RuntimeError::Unavailable)?
         .map_err(|_| RuntimeError::Unavailable)?;
+        let gateway_port = pending_provider_gateway(&host).await?;
         assert_eq!(
             host.remote_mcp
                 .status(&host.state, host.active_mcp_url())
@@ -4335,6 +4450,7 @@ fn the_update_preview_allowlist_covers_only_read_only_requests() {
         DesktopRequest::GetLogEvents {
             request_id: 5,
             after_id: None,
+            epoch: None,
         },
         DesktopRequest::DesktopView {
             request_id: 6,

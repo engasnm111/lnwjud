@@ -166,10 +166,10 @@ impl ManagedProcesses {
         let activity = self.events.start(&id, workspace_id, None, &label);
         let logs = Arc::new(Mutex::new(LogRing::default()));
         if let Some(stdout) = child.stdout.take() {
-            capture(stdout, Arc::clone(&logs), activity.clone());
+            capture(stdout, Arc::clone(&logs), activity.clone(), false);
         }
         if let Some(stderr) = child.stderr.take() {
-            capture(stderr, Arc::clone(&logs), activity.clone());
+            capture(stderr, Arc::clone(&logs), activity.clone(), true);
         }
         let summary = json!({
             "id": id,
@@ -367,6 +367,7 @@ fn capture<R>(
     mut reader: R,
     logs: Arc<Mutex<LogRing>>,
     activity: Arc<crate::process_activity::Activity>,
+    stderr: bool,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -377,7 +378,7 @@ fn capture<R>(
             match reader.read(&mut buffer).await {
                 Ok(0) => break,
                 Ok(count) => {
-                    activity.output();
+                    activity.output(stderr);
                     let mut logs = logs.lock().await;
                     lines.push(&buffer[..count], |line| logs.push(line));
                 }
@@ -400,7 +401,7 @@ fn workspace_root(store: &Store, workspace_id: &str) -> Result<PathBuf> {
     }
     connection
         .query_row(
-            "SELECT real_root_path FROM workspaces WHERE id = ?1 AND archived_at IS NULL",
+            "SELECT real_root_path FROM registered_workspaces WHERE id = ?1 AND archived_at IS NULL",
             [workspace_id],
             |row| row.get::<_, String>(0),
         )

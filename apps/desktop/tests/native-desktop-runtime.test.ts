@@ -109,7 +109,7 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
       const call = await connectMcp(endpoint);
       const foreign = await connectMcp(endpoint);
       const { processId } = await call<{ processId: string }>('process_start', {
-        workspaceId, executable: process.execPath, args: ['-e', 'console.log("private-marker");setTimeout(()=>{},30000)'],
+        workspaceId, executable: process.execPath, args: ['-e', 'console.log("private-marker");console.error("private-marker-error");setTimeout(()=>{},30000)'],
       });
       try {
         expect(await foreign('process_status', { workspaceId, processId })).toMatchObject({ state: 'missing' });
@@ -120,7 +120,9 @@ describe.skipIf(!executable)('renderer contract through the real native desktop 
         // belongs in the live log even if we already cleared the running line.
         await expect.poll(async () => (await api.getLogSnapshot()).lines.some(line =>
           line.source === 'process' && line.sessionId === row!.sessionId &&
-          line.text.includes(processId) && line.text.includes('output received'))).toBe(true);
+          line.text.includes(processId) && line.text.includes('stdout output received'))).toBe(true);
+        await expect.poll(async () => (await api.getLogSnapshot()).lines.some(line =>
+          line.text.includes(processId) && line.text.includes('stderr output received'))).toBe(true);
         const snapshot = await api.getLogSnapshot();
         const lines = snapshot.lines.filter(line => line.source === 'process' && line.sessionId === row!.sessionId);
         expect(lines.some(line => line.text.includes(processId) && line.text.includes('running'))).toBe(true);

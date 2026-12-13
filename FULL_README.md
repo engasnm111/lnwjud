@@ -54,11 +54,21 @@ and returns the response without opening a public inbound port on the host.
 
 ## Current published version: v6.0.8
 
-## Current source version: v6.0.8
+## Current source version: v6.0.9
 
-The Rust desktop uses Tauri and the original React renderer. Desktop and direct STDIO open the same Rust-managed profile. The native runtime advertises 76 core MCP tools; the 285-tool TypeScript compatibility inventory later in this document reflects the current source after removing ECC/Ponytail and Workspace Writer Lease; the published v5.9.7 Electron build advertised 299 definitions. Isolated Windows installs verified clean startup, 5.x profile staging, the Rust MCP launcher, and restoration of the previous launchers on rollback. The Rust runtime keeps manual dependency paths and verifies downloads for tunnel dependencies selected in Auto mode. Production Setup requires verified coverage of the retained desktop and MCP behavior. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
+The Rust desktop uses Tauri and the original React renderer. Desktop and direct STDIO open the same Rust-managed profile. The Windows x64 native catalog contains 233 tools on a fresh profile and up to 285 when optional groups are enabled. Use `tools/list` to see which tools the current client can call. The table later in this guide describes the separate TypeScript compatibility inventory. Isolated Windows installs verified clean startup, 5.x profile staging, the Rust MCP launcher, and restoration of the previous launchers on rollback. The Rust runtime keeps manual dependency paths and verifies downloads for tunnel dependencies selected in Auto mode. Production Setup requires verified coverage of the retained desktop and MCP behavior. [Windows packaging and acceptance](docs/development/PACKAGING_WINDOWS.md)
 
 For native profile roots, the active-generation layout, and custom Desktop profile options, see [Local data vs workspace metadata](README.md#local-data-vs-workspace-metadata). The `LNWJUD_DATA_PATH` example in the TypeScript/Electron build section applies to that reference workflow; native Desktop uses its own profile-selection options.
+
+## Desktop workflows and project history
+
+1. Choose an active project and open **Workflows**. Select project checks, code review, release readiness, connection checks, data audit or template reporting. Prepare a preview and review its inputs.
+2. **Run in app** uses the local runtime. Project checks read existing evidence for the same source. They run no scripts. Connection checks distinguish local protocol results from a remote client connection. Confirm the destination for a template report. The app creates a new workbook, then reopens it for verification.
+3. For code review, you can opt in to **Codex CLI** after enabling Codex tools. The separate approval identifies the read-only command and project. Your provider may receive code and context and may charge your account. If you decline, the local rule results remain available.
+4. **Copy instructions for AI** copies text only. Paste it into an MCP client you trust. The client must check the scope and prepare a fresh draft. `workflow_start` records a Goal. The client still needs to run the steps and verify their results.
+5. In **Doctor**, review recent calls, look up a Goal's evidence and inspect resource usage. Confirm before stopping a task. **Live Logs** shows the process status in the main or detached window.
+
+Use **Projects** to unregister an inactive project. Finish or stop pending work first. Unregistering preserves files, Git history and past work records. Re-adding the same directory requires confirmation before linking its history.
 
 ## Security model you should understand before using it
 
@@ -389,8 +399,8 @@ With Full Bypass OFF, the **AI Destructive Actions** setting is deliberately nar
 The canonical `scripts/package-windows.ps1` wrapper for the current native Windows source writes these files by default:
 
 ```text
-apps/desktop/dist/installers/lnwjud-Setup-6.0.8.exe
-apps/desktop/dist/installers/lnwjud-Portable-6.0.8.exe
+apps/desktop/dist/installers/lnwjud-Setup-6.0.9.exe
+apps/desktop/dist/installers/lnwjud-Portable-6.0.9.exe
 ```
 
 See [Windows packaging](docs/development/PACKAGING_WINDOWS.md) for prerequisites and the supported production and local-development commands.

@@ -54,7 +54,9 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
   });
   const remoteMcp = dashboard.remoteMcp ?? { ...EMPTY_REMOTE_MCP_STATUS, localMcpUrl: dashboard.mcp.url };
 
-  const remoteMcpOnline = remoteMcp.state === 'running';
+  const remoteUnknown = dashboard.unavailableSources?.includes('remoteMcp') === true;
+  const activityUnknown = dashboard.unavailableSources?.includes('activity') === true;
+  const remoteMcpOnline = !remoteUnknown && remoteMcp.state === 'running';
   const [secureTunnelExpanded, setSecureTunnelExpanded] = useState(!remoteMcpOnline);
 
   useEffect(() => {
@@ -65,7 +67,7 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
     setSelectedId(dashboard.selectedWorkspace?.id ?? '');
   }, [dashboard.selectedWorkspace?.id]);
 
-  const agentLabel = dashboard.agentState === 'busy'
+  const agentLabel = activityUnknown ? t('doctor.status.unknown') : dashboard.agentState === 'busy'
     ? t('agent.busy')
     : dashboard.agentState === 'idle'
       ? t('agent.ready')
@@ -136,7 +138,7 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
       {!props.incidentBusy && props.incidentNotice === null && props.incidentClassification === null ? null : <p role="status" className="hint">{props.incidentBusy ? t('live.incident.capturing') : props.incidentNotice ?? `${incidentLabel(t, props.incidentClassification!)} · ${formatDateTime(props.incidentCapturedAt, '—', props.locale)}`}</p>}
 
       <section className="panel agent-status-panel" aria-label={agentLabel}>
-        <AgentPrism state={dashboard.agentState} />
+        {activityUnknown ? null : <AgentPrism state={dashboard.agentState} />}
         <div>
           <strong data-testid="mcp-status">{agentLabel}</strong>
           <p>
@@ -166,7 +168,7 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
           <SecurityMetric label={t('security.unrestricted')} value={onOff(dashboard.unrestricted)} state={dashboard.unrestricted ? 'warn' : 'safe'} />
           <SecurityMetric label={t('security.workspaceScope')} value={workspaceScope} state={dashboard.stdioStrictRoots ? 'safe' : 'warn'} />
           <SecurityMetric label={t('security.tunnelAccess')} value={tunnelLabel} state={dashboard.tunnel.state === 'running' ? 'active' : 'neutral'} />
-          <SecurityMetric label={t('security.remoteMcpOauth')} value={remoteMcp.state === 'running' ? t('status.online') : remoteMcp.oauthConnected ? (remoteMcp.autoStartEnabled ? t('status.linkedAuto') : t('status.linked')) : remoteMcp.installed && remoteMcp.hasAuthtoken ? t('status.ready') : t('status.setup')} state={remoteMcp.state === 'running' || remoteMcp.oauthConnected ? 'active' : 'neutral'} />
+          <SecurityMetric label={t('security.remoteMcpOauth')} value={remoteUnknown ? t('doctor.status.unknown') : remoteMcp.state === 'running' ? t('status.online') : remoteMcp.oauthConnected ? (remoteMcp.autoStartEnabled ? t('status.linkedAuto') : t('status.linked')) : remoteMcp.installed && remoteMcp.hasAuthtoken ? t('status.ready') : t('status.setup')} state={remoteMcp.state === 'running' || remoteMcp.oauthConnected ? 'active' : 'neutral'} />
           <SecurityMetric label={t('security.registeredWorkspaces')} value={String(props.workspaces.length)} />
         </div>
         {stdioBroad ? <div className="security-warning" role="status">⚠ {t('security.warningBroad')}</div> : null}
@@ -206,17 +208,17 @@ export function ControlCenterPage(props: ControlCenterPageProps): ReactElement {
               <h2>{t('home.chatgptConnection')}</h2>
               <p className="hint">{t('home.chatgptHint')}</p>
             </div>
-            <span className={`connection-count-chip ${remoteMcpOnline || dashboard.tunnel.state === 'running' ? 'is-online' : ''}`}>{remoteMcpOnline || dashboard.tunnel.state === 'running' ? t('home.connected') : t('home.notConnected')}</span>
+            <span className={`connection-count-chip ${remoteMcpOnline || dashboard.tunnel.state === 'running' ? 'is-online' : ''}`}>{remoteMcpOnline || dashboard.tunnel.state === 'running' ? t('home.connected') : remoteUnknown ? t('doctor.status.unknown') : t('home.notConnected')}</span>
           </div>
 
           <div className="home-remote-mcp-block chatgpt-primary-connection">
-            <div className="settings-mini-heading"><strong>{t('home.remoteMcpOauth')}</strong><span>{remoteMcp.state === 'running' ? t('status.online') : remoteMcp.oauthConnected ? (remoteMcp.autoStartEnabled ? t('status.linkedAuto') : t('status.linked')) : remoteMcp.installed && remoteMcp.hasAuthtoken ? t('status.ready') : t('status.setup')}</span></div>
-            <code className="endpoint">{remoteMcp.publicMcpUrl ?? '—'}</code>
+            <div className="settings-mini-heading"><strong>{t('home.remoteMcpOauth')}</strong><span>{remoteUnknown ? t('doctor.status.unknown') : remoteMcp.state === 'running' ? t('status.online') : remoteMcp.oauthConnected ? (remoteMcp.autoStartEnabled ? t('status.linkedAuto') : t('status.linked')) : remoteMcp.installed && remoteMcp.hasAuthtoken ? t('status.ready') : t('status.setup')}</span></div>
+            <code className="endpoint">{remoteUnknown ? '—' : remoteMcp.publicMcpUrl ?? '—'}</code>
             <div className="inline-actions">
-              <ActionButton type="button" disabled={remoteMcp.publicMcpUrl === null} onClick={() => { if (remoteMcp.publicMcpUrl !== null) void copyText(remoteMcp.publicMcpUrl); }}>{t('home.copyPublicMcp')}</ActionButton>
+              <ActionButton type="button" disabled={remoteUnknown || remoteMcp.publicMcpUrl === null} onClick={() => { if (remoteMcp.publicMcpUrl !== null) void copyText(remoteMcp.publicMcpUrl); }}>{t('home.copyPublicMcp')}</ActionButton>
               <ActionButton type="button" onClick={props.onOpenTunnelSetup}>{t('home.configureChatgpt')}</ActionButton>
             </div>
-            {remoteMcp.oauthConnected ? <div className="home-remote-mcp-status is-connected">{remoteMcp.autoStartEnabled ? t('home.chatgptConnectedAuto') : t('home.chatgptConnectedManual')}</div> : null}
+            {!remoteUnknown && remoteMcp.oauthConnected ? <div className="home-remote-mcp-status is-connected">{remoteMcp.autoStartEnabled ? t('home.chatgptConnectedAuto') : t('home.chatgptConnectedManual')}</div> : null}
           </div>
 
           <details

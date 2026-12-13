@@ -59,6 +59,23 @@ const snapshot: NativeDesktopSnapshot = {
 };
 
 describe('the original renderer on the Rust desktop host', () => {
+  it.each([true, false])('requires confirmation before re-adding a removed project (link history %s)', async (linkHistory) => {
+    const calls: string[] = [];
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const { api } = createNativeDesktopApi(async <T>(command: string, fields?: Readonly<Record<string, unknown>>) => {
+      calls.push(command);
+      if (command === 'snapshot') return snapshot as T;
+      if (command === 'addProject' && fields?.confirmation !== 'bound') return { confirmation: 'bound', linkHistory } as T;
+      return workspace as T;
+    }, confirm);
+    await expect(api.addWorkspace(workspace)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(calls).toEqual(['addProject', 'snapshot']);
+    expect(confirm.mock.calls[0]?.[0]).toContain(workspace.rootPath);
+    expect(confirm.mock.calls[0]?.[0]).toContain(linkHistory ? 'link its previous history' : 'separate history');
+    await expect(api.addWorkspace(workspace)).resolves.toEqual(workspace);
+    expect(calls.slice(2)).toEqual(['addProject', 'snapshot', 'addProject', 'snapshot', 'startMcp']);
+  });
+
   it('changes only the requested provider or ECC preference and returns the new catalog state', async () => {
     const calls: unknown[] = [];
     const toolGroup = { id: 'office', supported: true, enabled: true, requiresOptIn: true };
@@ -291,6 +308,38 @@ describe('the original renderer on the Rust desktop host', () => {
     }
   });
 
+  it('discards an in-flight page after clearing logs and detects overlapping IDs in a replacement runtime', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveOld!: (value: unknown) => void;
+      const pending = new Promise<unknown>(resolve => { resolveOld = resolve; });
+      let polls = 0;
+      const invoke = vi.fn(async (command: string) => {
+        if (command === 'getLogSnapshot') return { epoch: 'old', lines: [{ id: 7 }] };
+        if (command === 'clearLogBuffer') return { cleared: true };
+        if (command === 'getLogEvents') {
+          polls++;
+          if (polls === 1) return pending;
+          return { epoch: polls === 2 ? 'second' : 'third', lines: [{ id: 8 }] };
+        }
+        throw new Error(command);
+      });
+      const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command).then(v => v as T));
+      await api.getLogSnapshot();
+      const events: string[] = [];
+      const stop = api.onLogEvent(line => events.push(String(line.id)));
+      const stopReset = api.onLogReset?.(() => events.push('reset'));
+      await vi.advanceTimersByTimeAsync(100);
+      await api.clearLogBuffer({ source: 'process' });
+      resolveOld({ lines: [{id: 7} as LogLine], tunnelLogPath: null, tunnelLogExists: false });
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(events).toEqual(['reset', '8']);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(events).toEqual(['reset', '8', 'reset', '8']);
+      stop(); stopReset?.();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('resets the log cursor after importing a portable profile', async () => {
     vi.useFakeTimers();
     const afterIds: number[] = [];
@@ -368,6 +417,63 @@ describe('the original renderer on the Rust desktop host', () => {
     expect((await api.getDashboard()).workLog).toEqual([expect.objectContaining({
       callId: 'call-1', sessionId: 'session-1', resultCode: 'FILE_NOT_FOUND', errorMessage: 'File was not found', targetSummary: 'README.md', targetDetail,
     })]);
+  });
+
+  it('isolates dashboard failures, masks details and only counts active processes after recovery', async () => {
+    let offline = true;
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'snapshot') return snapshot;
+      if (command === 'listBackups') return [];
+      if (offline) throw new Error('native diagnostics contain sensitive data');
+      if (command === 'getActivitySummary') return { auditEventCount: 3, recentAuditEvents: [], workLog: [], inFlight: [] };
+      if (command === 'listProcesses') return [{ state: 'running' }, { state: 'stopped' }, { state: 'failed' }];
+      if (command === 'getGitSummary') return { isRepo: false };
+      if (command === 'getRecoverySummary') return { trashItems: [], checkpoints: [] };
+      return {};
+    };
+    const { api } = createNativeDesktopApi(<T>(command: string) => invoke(command) as Promise<T>);
+    const partial = await api.getDashboard();
+    expect(partial.unavailableSources).toEqual(['activity', 'recovery', 'remoteMcp', 'processes', 'git']);
+    expect(JSON.stringify(partial)).not.toContain('sensitive data');
+    expect(partial.gitSummary.isRepo).toBeUndefined();
+    offline = false;
+    const fresh = await api.getDashboard();
+    expect(fresh.unavailableSources).toEqual([]);
+    expect(fresh.managedProcessCount).toBe(1);
+    expect(fresh.gitSummary.isRepo).toBe(false);
+  });
+
+  it('uses native probe timestamps and distinguishes previously observed dependencies', async () => {
+    const checkedAt = '2026-12-12T00:01:02Z';
+    const { api } = createNativeDesktopApi(async <T>() => ({ rows: [
+      { id: 'database', title: 'SQLite', status: 'passed', detail: 'ok', checkedAt, durationMs: 1.24 },
+      { title: 'Cloudflare Tunnel', status: 'available', detail: 'Verified' },
+    ] } as T));
+    const report = await api.runDoctor();
+    expect(report.checks[0]).toMatchObject({ checkedAt, durationMs: 1.24, source: 'probe' });
+    expect(report.checks[1]).toMatchObject({ source: 'dependency', required: false });
+  });
+
+  it('connects native Doctor and blocked tools to their matching settings without changing permissions', async () => {
+    const { api } = createNativeDesktopApi(async <T>(command: string) => {
+      if (command === 'desktopView') return { rows: [
+        { title: 'Cloudflare Tunnel', status: 'missing', detail: 'Missing' },
+        { title: 'Verified', status: 'available', detail: 'Ready' },
+      ] } as T;
+      if (command === 'getNativeToolCatalog') return { items: [
+        { name: 'protected', readiness: 'blocked', remediationIds: [] },
+        { name: 'available', readiness: 'ready', remediationIds: [] },
+      ] } as T;
+      throw new Error(command);
+    });
+    for (const locale of ['th', 'en'] as const) {
+      const { catalog, doctor } = await api.recheckToolCatalog({ locale, requirementIds: [] });
+      const lookup = (id: string | undefined): string | undefined => catalog.remediations.find((item) => item.id === id)?.actions.find((a) => a.kind === 'open_settings')?.target;
+      expect(lookup(doctor.checks[0]?.remediationId)).toBe('tunnel');
+      expect(doctor.checks[1]?.remediationId).toBeUndefined();
+      expect(lookup(catalog.items[0]?.remediationIds[0])).toBe('security');
+      expect(catalog.items[1]?.remediationIds).toEqual([]);
+    }
   });
 
   it('keeps startup usable when backup listing fails and clears the warning after retry', async () => {

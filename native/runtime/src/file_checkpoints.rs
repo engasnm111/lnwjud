@@ -33,6 +33,9 @@ pub(crate) struct Checkpoint {
     pub(crate) previous_sha256: String,
     pub(crate) replacement_sha256: String,
     created_at: String,
+    // Derived on read so existing encrypted checkpoints keep their original header.
+    #[serde(skip)]
+    previous_bytes: u64,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -105,6 +108,7 @@ pub(crate) fn stage(
         path: path.to_path_buf(),
         previous_sha256: previous_sha.to_owned(),
         replacement_sha256: replacement_sha.to_owned(),
+        previous_bytes: previous.len() as u64,
         created_at: time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| RuntimeError::Unavailable)?,
@@ -149,6 +153,79 @@ pub(crate) fn list(store: &Store, workspace: &str, limit: Option<usize>) -> Resu
 }
 
 pub(crate) const REMOVED: &str = "deleted";
+
+// Legacy recovery IDs allow letters, digits, hyphens and underscores. Use a
+// disjoint namespace so a missing record can never fall back to the other store.
+pub(crate) const TRASH_PREFIX: &str = "encrypted:";
+
+/// Match the exact IDs emitted by desktop_trash. Legacy IDs never contain a colon.
+pub fn encrypted_recovery_id(value: &str) -> Option<Uuid> {
+    let suffix = value.strip_prefix(TRASH_PREFIX)?;
+    let id = Uuid::parse_str(suffix).ok()?;
+    (id.to_string() == suffix).then_some(id)
+}
+
+pub(crate) fn desktop_trash(store: &Store, workspace: &str) -> Result<Vec<serde_json::Value>> {
+    let deleted = listing(store, workspace, Some(100), true)?;
+    Ok(deleted.checkpoints.into_iter().map(|item|serde_json::json!({
+        "recoveryId": format!("{TRASH_PREFIX}{}",item.checkpoint_id),
+        "workspaceId":item.workspace_id,"relativePath":item.path,
+        "deletedAt":item.created_at,"isDirectory":false,"payloadAvailable":true,"kind":"deleted"
+    })).collect())
+}
+
+pub(crate) fn remove_restored(store: &Store, workspace: &str, id: Uuid) -> Result<()> {
+    let path = workspace_checkpoints(store, workspace);
+    if dunce::canonicalize(&path)? != path {
+        return Err(invalid_checkpoint());
+    }
+    let directory = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
+    directory.remove_file(format!("{id}.bin"))?;
+    Ok(())
+}
+
+pub(crate) fn purge_edits(store: &Store) -> Result<u64> {
+    let _handoff = store.mcp_handoff.try_write().map_err(|_| {
+        RuntimeError::Conflict("Wait for active MCP calls before deleting checkpoints".into())
+    })?;
+    purge_kind(store, false)
+}
+
+// Deletions and edits share a directory. A directory-wide delete loses both.
+// Authenticate each matching record and preserve unknown files and other kinds.
+pub(crate) fn purge_kind(store: &Store, deleted: bool) -> Result<u64> {
+    let mut removed = 0;
+    for workspace in store.list_workspaces()? {
+        let path = workspace_checkpoints(store, &workspace.id);
+        match dunce::canonicalize(&path) {
+            Ok(p) if p == path => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            _ => return Err(invalid_checkpoint()),
+        }
+        let _mutation = store.enter_mutation(&workspace.id)?;
+        let directory = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority())?;
+        for item in directory.entries()? {
+            let name = item?.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".bin"))
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            if name != std::ffi::OsStr::new(&format!("{id}.bin")) {
+                continue;
+            }
+            if let Ok((header, _)) = recover(store, &workspace.id, &id.to_string())
+                && (header.replacement_sha256 == REMOVED) == deleted
+            {
+                directory.remove_file(&name)?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
 
 pub(crate) fn recovery_items(
     store: &Store,
@@ -230,7 +307,7 @@ pub(crate) fn desktop_list(store: &Store, workspace: &str) -> Result<Vec<serde_j
                 "files": [{
                     "path": checkpoint.path.to_string_lossy(),
                     "contentSha256": checkpoint.previous_sha256,
-                    "size": 0,
+                    "size": checkpoint.previous_bytes,
                 }],
             })
         })
@@ -291,11 +368,17 @@ fn read_header(path: &Path, workspace: &str, id: Uuid) -> Result<(Checkpoint, Ve
     }
     let mut associated = vec![0; length];
     file.read_exact(&mut associated)?;
-    let header: Checkpoint =
+    let mut header: Checkpoint =
         serde_json::from_slice(&associated).map_err(|_| invalid_checkpoint())?;
     if header.checkpoint_id != id || header.workspace_id != workspace {
         return Err(invalid_checkpoint());
     }
+    // AES-GCM appends a 16-byte tag and does not pad the plaintext.
+    header.previous_bytes = metadata
+        .len()
+        .checked_sub((4 + length + NONCE_LEN + 16) as u64)
+        .filter(|size| *size <= MAX_CONTENT as u64)
+        .ok_or_else(invalid_checkpoint)?;
     Ok((header, associated, file))
 }
 

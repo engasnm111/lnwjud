@@ -1,8 +1,9 @@
 import type { WorkflowPrepareRequest, WorkflowTemplate, WorkflowDraft, CallHistoryRequest, CallHistoryPage, TaskResultSummary, ResourceSnapshotRequest, ResourceSnapshot, RestoreTaskCheckpointRequest, RestoreTaskCheckpointResult, CancelOwnedGoalTaskRequest, CancelOwnedGoalTaskResult } from './workflow-contracts.js';
 export type * from './workflow-contracts.js';
+import type { DesktopWorkflowRun } from './workflow-contracts.js';
 
 export const APP_NAME = 'lnwjud';
-export const APP_VERSION = '6.0.8';
+export const APP_VERSION = '6.0.9';
 
 export interface WorkflowChoicesRequest {
   readonly workspaceId: string;
@@ -801,6 +802,22 @@ export interface GitImagePreview {
   readonly byteLength: number;
 }
 
+export type GitDocumentPreview =
+  | { readonly error: 'too_large' | 'unreadable' }
+  | {
+    readonly kind: 'pdf' | 'word' | 'slides';
+    readonly sections: readonly { readonly text: string }[];
+    readonly truncated: boolean;
+  }
+  | {
+    readonly kind: 'excel';
+    readonly sections: readonly {
+      readonly name: string;
+      readonly rows: readonly (readonly (string | number | boolean | null)[])[];
+    }[];
+    readonly truncated: boolean;
+  };
+
 export interface GitFilePreviewInfo {
   readonly kind: 'text' | 'image' | 'binary' | 'too_large' | 'missing';
   readonly sizeBytes: number | null;
@@ -814,6 +831,8 @@ export interface GetGitDiffResponse {
   readonly patch: string;
   readonly oldContent?: string;
   readonly newContent?: string;
+  readonly oldDocument?: GitDocumentPreview;
+  readonly newDocument?: GitDocumentPreview;
   readonly oldImage?: GitImagePreview;
   readonly newImage?: GitImagePreview;
   readonly imagePreviewError?: 'too_large' | 'unsupported';
@@ -914,7 +933,11 @@ export interface DashboardEngineeringHarnessStatus {
   };
 }
 
+export type DashboardSource = 'activity' | 'recovery' | 'remoteMcp' | 'processes' | 'git';
+
 export interface DashboardSnapshot {
+  /** Failed reads. Never present a placeholder value for these sources as an observation. */
+  readonly unavailableSources?: readonly DashboardSource[];
   /** Primary workspace used when a tool call omits workspaceId. */
   readonly selectedWorkspace: WorkspaceSummary | null;
   /** Host-authorized project set. Parallel chats may safely target different active workspaceIds. */
@@ -985,6 +1008,7 @@ export interface ProcessSummary {
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail' | 'unknown';
 
 export interface DoctorCheck {
+  readonly source?: 'probe' | 'dependency' | 'unmeasured';
   readonly id: string;
   readonly required: boolean;
   readonly status: DoctorCheckStatus;
@@ -1454,7 +1478,7 @@ export interface LnwjudApi {
   chooseTunnelClientPath(): Promise<IpcResponseMap[typeof ipcChannels.chooseTunnelClientPath]>;
   chooseWorkflowDataFile(): Promise<IpcResponseMap[typeof ipcChannels.chooseWorkflowDataFile]>;
   inspectWorkflowChoices(request: WorkflowChoicesRequest): Promise<WorkflowChoicesResult>;
-  generateWorkflowMapping(request: {readonly workspaceId:string;readonly templatePath:string;readonly sheet:string}): Promise<{readonly filePath:string}>;
+  generateWorkflowMapping(request: {readonly workspaceId:string;readonly templatePath:string;readonly sheet:string;readonly inputPath?:string;readonly userConfirmed?:boolean}): Promise<{readonly filePath:string}>;
   configureTunnelProfile(request: ConfigureTunnelProfileRequest): Promise<IpcResponseMap[typeof ipcChannels.configureTunnelProfile]>;
   openExternalSetupPage(request: OpenExternalSetupPageRequest): Promise<IpcResponseMap[typeof ipcChannels.openExternalSetupPage]>;
   launchManagedBrowser(): Promise<IpcResponseMap[typeof ipcChannels.launchManagedBrowser]>;
@@ -1462,6 +1486,9 @@ export interface LnwjudApi {
   runDoctor(): Promise<IpcResponseMap[typeof ipcChannels.runDoctor]>;
   listWorkflowTemplates(request: { readonly workspaceId: string }): Promise<readonly WorkflowTemplate[]>;
   prepareWorkflow(request: WorkflowPrepareRequest): Promise<WorkflowDraft>;
+  startWorkflowRun?(request: { workspaceId: string; draft: WorkflowDraft; idempotencyKey: string; userConfirmed: boolean; reviewWithCodex?: boolean }): Promise<DesktopWorkflowRun>;
+  getWorkflowRun?(request: { workspaceId: string; runId?: string }): Promise<DesktopWorkflowRun | null>;
+  cancelWorkflowRun?(request: { workspaceId: string; runId: string; userConfirmed: boolean }): Promise<DesktopWorkflowRun>;
   getCallHistory(request: CallHistoryRequest): Promise<CallHistoryPage>;
   getDoctorGoals(request: { readonly workspaceId: string; readonly view?: 'calls' | 'results' }): Promise<readonly DoctorGoalOption[]>;
   getTaskResult(request: { readonly workspaceId: string; readonly goalId: string }): Promise<TaskResultSummary>;

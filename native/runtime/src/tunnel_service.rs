@@ -211,11 +211,8 @@ async fn supervise(
     health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if let Some(approval) = approved_restart.take() {
-            let Some(result) = unless_stopped(
-                &mut interrupted,
-                updates.restart(approval, &mut process),
-            )
-            .await
+            let Some(result) =
+                unless_stopped(&mut interrupted, updates.restart(approval, &mut process)).await
             else {
                 continue;
             };

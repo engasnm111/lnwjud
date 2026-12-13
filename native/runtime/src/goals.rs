@@ -291,6 +291,9 @@ pub struct FinishGoal {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishStatus {
+    #[serde(skip)]
+    #[schemars(skip)]
+    Cancelled,
     Completed,
     Failed,
     Blocked,
@@ -299,6 +302,7 @@ pub enum FinishStatus {
 impl FinishStatus {
     fn value(&self) -> &'static str {
         match self {
+            Self::Cancelled => "cancelled",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Blocked => "blocked",
@@ -463,14 +467,26 @@ impl Store {
         request: RunGoal,
         engineering: Option<Value>,
     ) -> Result<Value> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::run_in_transaction(&tx, workspace, actor, request, engineering)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn run_in_transaction(
+        transaction: &Connection,
+        workspace: &str,
+        actor: &str,
+        request: RunGoal,
+        engineering: Option<Value>,
+    ) -> Result<Value> {
         verify_key(&request.goal_key)?;
         let schedule_policy = request.scheduled_continuation.map(|policy| match policy {
             Scheduling::Auto => "auto",
             Scheduling::Off => "off",
         });
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = lookup(&transaction, workspace, "goal_key", &request.goal_key)?;
+        let existing = lookup(transaction, workspace, "goal_key", &request.goal_key)?;
         let goal_id = if let Some(goal) = existing {
             verify_owner(&goal, actor)?;
             if request
@@ -537,8 +553,7 @@ impl Store {
                 params![goal_id, policy],
             )?;
         }
-        let goal = require_goal(&transaction, workspace, actor, &goal_id)?;
-        transaction.commit()?;
+        let goal = require_goal(transaction, workspace, actor, &goal_id)?;
         start_result(&goal)
     }
 
@@ -1175,6 +1190,19 @@ impl Store {
         actor: &str,
         request: UpdateAcceptance,
     ) -> Result<Value> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::acceptance_in_transaction(&tx, workspace, actor, request)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn acceptance_in_transaction(
+        transaction: &Connection,
+        workspace: &str,
+        actor: &str,
+        request: UpdateAcceptance,
+    ) -> Result<Value> {
         if request.updates.len() > 50 {
             return Err(invalid("Update at most 50 acceptance criteria per request"));
         }
@@ -1185,9 +1213,7 @@ impl Store {
                 .unwrap_or("Acceptance criteria updated"),
             2048,
         )?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut goal = require_goal(&transaction, workspace, actor, &request.goal_id)?;
+        let mut goal = require_goal(transaction, workspace, actor, &request.goal_id)?;
         require_native_engineering_policy(&goal)?;
         verify_revision(
             &goal,
@@ -1238,10 +1264,8 @@ impl Store {
              FROM goals WHERE id = ?4",
             params![Uuid::new_v4().to_string(), summary, json_string(&checkpoint_evidence)?, goal.goal_id],
         )?;
-        let updated = require_goal(&transaction, workspace, actor, &goal.goal_id)?;
-        let result = snapshot(&updated, &transaction)?;
-        transaction.commit()?;
-        Ok(result)
+        let updated = require_goal(transaction, workspace, actor, &goal.goal_id)?;
+        snapshot(&updated, transaction)
     }
 
     pub(crate) fn revise_goal_intent(
@@ -1321,11 +1345,22 @@ impl Store {
     }
 
     pub fn finish_goal(&self, workspace: &str, actor: &str, request: FinishGoal) -> Result<Value> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::finish_in_transaction(&tx, workspace, actor, request)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn finish_in_transaction(
+        transaction: &Connection,
+        workspace: &str,
+        actor: &str,
+        request: FinishGoal,
+    ) -> Result<Value> {
         let summary = bounded_text(&request.summary, 8192)?;
         let evidence = json_string(&request.evidence)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let goal = require_goal(&transaction, workspace, actor, &request.goal_id)?;
+        let goal = require_goal(transaction, workspace, actor, &request.goal_id)?;
         require_no_tracked_blocking_jobs(&goal)?;
         require_native_engineering_policy(&goal)?;
         verify_revision(
@@ -1334,9 +1369,9 @@ impl Store {
             request.expected_user_intent_revision,
         )?;
         if matches!(request.status, FinishStatus::Completed) {
-            scheduled::require_cleanup_before_completion(&transaction, &goal.goal_id)?;
+            scheduled::require_cleanup_before_completion(transaction, &goal.goal_id)?;
         }
-        if !crate::jobs::active_for_goal(&transaction, &goal.goal_id)?.is_empty() {
+        if !crate::jobs::active_for_goal(transaction, &goal.goal_id)?.is_empty() {
             return Err(conflict(
                 "Observe or cancel the live Engineering checks before finishing this goal",
             ));
@@ -1396,10 +1431,8 @@ impl Store {
             params![Uuid::new_v4().to_string(), goal.goal_id, request.expected_revision + 1,
                 goal.current_phase, summary, goal.next_action, evidence],
         )?;
-        let finished = require_goal(&transaction, workspace, actor, &goal.goal_id)?;
-        let result = snapshot(&finished, &transaction)?;
-        transaction.commit()?;
-        Ok(result)
+        let finished = require_goal(transaction, workspace, actor, &goal.goal_id)?;
+        snapshot(&finished, transaction)
     }
 }
 

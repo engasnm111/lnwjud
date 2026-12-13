@@ -190,7 +190,9 @@ pub fn inspect_profile_summary(
                     .unwrap_or(false);
             if has_initial {
                 let latest_migration: Option<String> = db
-                    .query_row("SELECT max(id) FROM schema_migrations", [], |row| row.get(0))
+                    .query_row("SELECT max(id) FROM schema_migrations", [], |row| {
+                        row.get(0)
+                    })
                     .ok();
                 let (workspace_count, settings_count) = count_profile_rows(&db);
                 return Ok(Some(LegacyProfileSummary {
@@ -294,7 +296,22 @@ fn count_profile_rows(db: &Connection) -> (usize, usize) {
             |row| row.get(0),
         )
         .unwrap_or(false);
-    let workspaces: i64 = if has_archived {
+    let workspaces: i64 = if db
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .ok()
+        == Some(SCHEMA_VERSION)
+        && db
+            .pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))
+            .ok()
+            == Some(APPLICATION_ID)
+    {
+        db.query_row(
+            "SELECT count(*) FROM registered_workspaces WHERE archived_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0)
+    } else if has_archived {
         db.query_row(
             "SELECT count(*) FROM workspaces WHERE archived_at IS NULL",
             [],
@@ -314,7 +331,9 @@ fn count_profile_rows(db: &Connection) -> (usize, usize) {
     )
 }
 
-pub fn discover_existing_installed_profiles(exclude_root: &Path) -> Result<Vec<LegacyProfileSummary>> {
+pub fn discover_existing_installed_profiles(
+    exclude_root: &Path,
+) -> Result<Vec<LegacyProfileSummary>> {
     let native_root = crate::desktop_profile::default_root().ok();
     let search_paths = standard_legacy_search_paths();
     discover_existing_installed_profiles_with(exclude_root, native_root.as_deref(), &search_paths)

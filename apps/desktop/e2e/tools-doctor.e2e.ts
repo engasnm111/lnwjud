@@ -52,6 +52,40 @@ test.describe('Tools catalog and Doctor real Electron acceptance', () => {
     } finally { await closeDesktop(app); }
   });
 
+  test('Doctor clears the clipboard warning after a successful retry and resets feedback on refresh', async () => {
+    const app = await launchDesktop();
+    try {
+      const { page } = app;
+      await openTools(page);
+      await page.getByRole('button', { name: 'Doctor', exact: true }).click();
+      await page.getByRole('tab', { name: /ประวัติ MCP|Calls/ }).click();
+      const calls = page.locator('.diagnostics-calls');
+      const load = calls.locator('.diagnostics-filters > button');
+      await load.click();
+      const copy = calls.locator('.diagnostics-section-header .diagnostics-copy-action');
+      await expect(copy).toBeVisible();
+      const label = await copy.innerText();
+      await page.evaluate(() => {
+        let first = true;
+        Object.defineProperty(navigator, 'clipboard', { value: {
+          writeText: async (text: string): Promise<void> => {
+            if (first) { first = false; throw new Error('denied'); }
+            const evidence = JSON.parse(text);
+            if (!evidence.filters.workspaceId || !Array.isArray(evidence.items)) throw new Error('Missing call history');
+          },
+        } });
+        document.execCommand = (): boolean => false;
+      });
+      await copy.click();
+      await expect(calls.getByRole('alert')).toBeVisible();
+      await copy.click();
+      await expect(copy).not.toHaveText(label);
+      await expect(calls.getByRole('alert')).toHaveCount(0);
+      await load.click();
+      await expect(copy).toHaveText(label);
+    } finally { await closeDesktop(app); }
+  });
+
   test('Settings, Tools and Doctor filters respond to keyboard and selection', async () => {
     const app = await launchDesktop();
     try {

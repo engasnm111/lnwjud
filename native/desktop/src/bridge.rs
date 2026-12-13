@@ -119,6 +119,7 @@ impl Preferences {
 struct Worker {
     stop: oneshot::Sender<()>,
     task: JoinHandle<IpcResult<()>>,
+    core_stopped: oneshot::Receiver<()>,
 }
 
 struct ActiveBridge {
@@ -153,10 +154,7 @@ impl RuntimeSession {
         }
     }
 
-    fn try_send_pending(
-        &self,
-        pending: Pending,
-    ) -> IpcResult<std::result::Result<(), Pending>> {
+    fn try_send_pending(&self, pending: Pending) -> IpcResult<std::result::Result<(), Pending>> {
         let commands = {
             let guard = self
                 .active
@@ -173,9 +171,10 @@ impl RuntimeSession {
         };
         match commands.try_send(pending) {
             Ok(()) => Ok(Ok(())),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                Err(IpcError::new("RESOURCE_LIMIT", "The desktop runtime is busy"))
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err(IpcError::new(
+                "RESOURCE_LIMIT",
+                "The desktop runtime is busy",
+            )),
             Err(mpsc::error::TrySendError::Closed(pending)) => Ok(Err(pending)),
         }
     }
@@ -331,10 +330,15 @@ impl RuntimeSession {
 fn spawn_worker(profile: Profile, preferences: Arc<Preferences>) -> ActiveBridge {
     let (commands, requests) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
     let (stop, shutdown) = oneshot::channel();
-    let task = async_runtime::spawn(serve(profile, requests, shutdown, preferences));
+    let (core_done, core_stopped) = oneshot::channel();
+    let task = async_runtime::spawn(serve(profile, requests, shutdown, preferences, core_done));
     ActiveBridge {
         commands,
-        worker: Worker { stop, task },
+        worker: Worker {
+            stop,
+            task,
+            core_stopped,
+        },
     }
 }
 
@@ -348,7 +352,12 @@ async fn stop_worker(bridge: ActiveBridge) -> IpcResult<()> {
     let ActiveBridge { commands, worker } = bridge;
     drop(commands);
     let _ = worker.stop.send(());
-    worker.task.await.map_err(|error| {
+    let result = worker.task.await;
+    // If the bridge was aborted, its JoinHandle for serve_desktop was dropped.
+    // The core still owns the profile until it sees EOF and finishes cleanup.
+    // A dropped sender means no core started, or the core itself was dropped.
+    let _ = worker.core_stopped.await;
+    result.map_err(|error| {
         IpcError::new(
             "INTERNAL_ERROR",
             format!("The desktop runtime worker did not stop: {error}"),
@@ -437,6 +446,7 @@ async fn serve(
     mut requests: mpsc::Receiver<Pending>,
     mut shutdown: oneshot::Receiver<()>,
     preferences: Arc<Preferences>,
+    core_done: oneshot::Sender<()>,
 ) -> IpcResult<()> {
     let (data, first) = loop {
         let Some(pending) = next_request(&mut requests, &mut shutdown).await else {
@@ -468,7 +478,9 @@ async fn serve(
     let (desktop, runtime) = tokio::io::duplex(PIPE_CAPACITY);
     let core = async_runtime::spawn(async move {
         let (input, output) = tokio::io::split(runtime);
-        serve_desktop(&data, input, output).await
+        let result = serve_desktop(&data, input, output).await;
+        let _ = core_done.send(());
+        result
     });
     let (input, mut output) = tokio::io::split(desktop);
     let mut input = BufReader::new(input);
@@ -687,12 +699,13 @@ mod tests {
             .await
             .unwrap();
 
-        {
+        let commands = {
             let guard = runtime.active.lock().unwrap();
             let active = guard.as_ref().unwrap();
             active.worker.task.abort();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            active.commands.clone()
+        };
+        commands.closed().await;
 
         let recovered = runtime
             .request(object(json!({"command":"snapshot"})))

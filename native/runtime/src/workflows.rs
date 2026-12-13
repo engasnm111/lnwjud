@@ -14,6 +14,11 @@ use zip::ZipArchive;
 
 use crate::{Result, RuntimeError, store::Store};
 
+mod analysis;
+mod data;
+mod probes;
+pub(crate) mod runs;
+
 const MAX_XML: u64 = 8 * 1024 * 1024;
 const MAX_FILE: u64 = 25 * 1024 * 1024;
 const MAX_SHEETS: usize = 64;
@@ -38,6 +43,8 @@ pub(crate) struct MappingArgs {
     pub workspace_id: String,
     pub template_path: String,
     pub sheet: String,
+    pub input_path: String,
+    pub user_confirmed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -346,11 +353,23 @@ pub(crate) fn prepare(store: &Store, args: PrepareArgs) -> Result<Value> {
         if field.required && value.is_empty() {
             return Err(RuntimeError::Input(format!("Missing {}", field.key)));
         }
+        if crate::files::contains_credentials(value.as_bytes())
+            || value
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r'))
+        {
+            return Err(RuntimeError::Input(
+                "Remove sensitive or unsupported workflow inputs".into(),
+            ));
+        }
         if field.kind == "enum" && !field.options.contains(&value.as_str()) {
             return Err(RuntimeError::Input(format!("Unsupported {}", field.key)));
         }
         if matches!(field.kind, "path" | "mapping_file") {
             let resolved = resolve_inside(&root, &value)?;
+            if crate::files::secret_path(&resolved) {
+                return Err(crate::files::secret_access_denied());
+            }
             if field.key != "outputPath" {
                 let canonical = dunce::canonicalize(&resolved).map_err(|_| {
                     RuntimeError::Input(format!("Input file unavailable: {}", field.key))
@@ -361,8 +380,23 @@ pub(crate) fn prepare(store: &Store, args: PrepareArgs) -> Result<Value> {
                         field.key
                     )));
                 }
+                if crate::files::secret_path(&canonical) {
+                    return Err(crate::files::secret_access_denied());
+                }
                 value = canonical.to_string_lossy().into_owned();
             } else {
+                let parent = resolved
+                    .parent()
+                    .ok_or_else(|| RuntimeError::Input("Choose an output folder".into()))?;
+                if dunce::canonicalize(parent)? != parent
+                    || !parent.starts_with(&root)
+                    || !parent.is_dir()
+                {
+                    return Err(RuntimeError::Denied(
+                        "Choose an existing output directory inside the workspace without links"
+                            .into(),
+                    ));
+                }
                 value = resolved.to_string_lossy().into_owned();
             }
         }
@@ -374,18 +408,16 @@ pub(crate) fn prepare(store: &Store, args: PrepareArgs) -> Result<Value> {
             "Workflow inputs exceed 16 KiB".to_owned(),
         ));
     }
-    let mut blockers = Vec::new();
-    let mut readiness = "ready";
-    for capability in template.required_capabilities {
-        blockers.push(format!("{capability}: unknown"));
-        if readiness == "ready" {
-            readiness = "unknown";
-        }
-    }
+    let sources = if matches!(template.id, "data-audit" | "template-report") {
+        data::inspect(&normalized)?
+    } else {
+        analysis::inspect(store, &args.workspace_id, template.id, &normalized)?
+    };
     let digest_input = json!({
         "workspaceId": args.workspace_id,
         "templateId": template.id,
         "revision": template.revision,
+        "sources": sources,
         "inputs": normalized,
     });
     let digest = hex::encode(Sha256::digest(
@@ -421,17 +453,22 @@ pub(crate) fn prepare(store: &Store, args: PrepareArgs) -> Result<Value> {
             {"id":"report","title":"Publish bounded observed evidence in Goal checkpoint"},
         ],
         "acceptance": [{"id":"verified","title":"Observed outputs and checks match selected workflow; no unapproved side effects"}],
-        "readiness": readiness,
-        "blockers": blockers,
+        "sources": sources,
+        "readiness": "ready",
+        "blockers": [],
         "preparedAt": now(),
     }))
 }
 
 pub(crate) fn inspect(store: &Store, args: InspectArgs) -> Result<Value> {
+    runs::selected(&*store.connection()?, &args.workspace_id)?;
     let root = workspace_root(store, &args.workspace_id)?;
     let Some(file_path) = args.file_path else {
-        let project_version = std::fs::read_to_string(root.join("package.json"))
+        let manifest = root.join("package.json");
+        let project_version = std::fs::symlink_metadata(&manifest)
             .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= MAX_XML)
+            .and_then(|_| std::fs::read_to_string(manifest).ok())
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|value| value["version"].as_str().map(str::to_owned))
             .filter(|version| valid_version(version));
@@ -443,10 +480,15 @@ pub(crate) fn inspect(store: &Store, args: InspectArgs) -> Result<Value> {
         }));
     };
     let path = resolve_inside(&root, &file_path)?;
+    if crate::files::secret_path(&path) {
+        return Err(crate::files::secret_access_denied());
+    }
     let canonical = dunce::canonicalize(&path)
         .map_err(|_| RuntimeError::Input("Input file unavailable".to_owned()))?;
-    if !canonical.starts_with(&root) {
-        return Err(RuntimeError::Input("File is outside workspace".to_owned()));
+    if !canonical.starts_with(&root) || canonical != path || crate::files::secret_path(&canonical) {
+        return Err(RuntimeError::Input(
+            "Choose a regular file inside the workspace without links".to_owned(),
+        ));
     }
     let metadata = std::fs::metadata(&canonical)?;
     if !metadata.is_file() || metadata.len() > MAX_FILE {
@@ -460,7 +502,7 @@ pub(crate) fn inspect(store: &Store, args: InspectArgs) -> Result<Value> {
     let (file_type, sheets) = match extension.as_str() {
         "csv" => {
             let text = std::fs::read_to_string(&canonical)?;
-            let columns = parse_csv_header(&text);
+            let columns = data::csv_header(&text)?;
             ("csv", vec![json!({"name":"CSV","columns":columns})])
         }
         "xlsx" => ("xlsx", inspect_xlsx(&canonical)?),
@@ -473,15 +515,31 @@ pub(crate) fn inspect(store: &Store, args: InspectArgs) -> Result<Value> {
     }))
 }
 
+fn authorize_mapping(store: &Store, args: &MappingArgs) -> Result<()> {
+    let policy = runs::selected(&*store.connection()?, &args.workspace_id)?;
+    if !args.user_confirmed || policy["defaults"]["WRITE"] == "DENY" {
+        return Err(RuntimeError::Denied(
+            "Confirm saving a new mapping under an authorized profile".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn generate_mapping(store: &Store, args: MappingArgs) -> Result<Value> {
-    if args.sheet.trim().is_empty() || args.sheet.len() > 31 {
+    authorize_mapping(store, &args)?;
+    let _permit = store.enter_mutation(&args.workspace_id)?;
+    if args.sheet.trim().is_empty() || args.sheet.chars().count() > 31 {
         return Err(RuntimeError::Input("Select a report worksheet".to_owned()));
     }
     let root = workspace_root(store, &args.workspace_id)?;
     let path = resolve_inside(&root, &args.template_path)?;
     let canonical = dunce::canonicalize(&path)
         .map_err(|_| RuntimeError::Input("Input file unavailable".to_owned()))?;
-    if canonical.extension().and_then(|value| value.to_str()) != Some("xlsx") {
+    if !canonical.starts_with(&root)
+        || canonical != path
+        || crate::files::secret_path(&canonical)
+        || !data::extension(&canonical, "xlsx")
+    {
         return Err(RuntimeError::Input(
             "A report template must be XLSX".to_owned(),
         ));
@@ -512,18 +570,25 @@ pub(crate) fn generate_mapping(store: &Store, args: MappingArgs) -> Result<Value
             "Output already exists; replacement recovery must be used for overwrite".to_owned(),
         ));
     }
+    authorize_mapping(store, &args)?;
+    let columns = data::mapping_columns(&root, &args.input_path)?;
     let mapping = json!({
         "schemaVersion": 1,
         "cells": [],
         "tables": [{
             "sheet": sheet.name,
             "startCell": format!("A{append_row}"),
-            "columns": ["sheet", "address", "kind", "message"],
+            "columns": columns,
         }],
     });
     let mut text = serde_json::to_string_pretty(&mapping).map_err(|_| RuntimeError::Unavailable)?;
     text.push('\n');
-    std::fs::write(&output, text)?;
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    authorize_mapping(store, &args)?;
+    tmp.persist_noclobber(&output).map_err(|err| err.error)?;
     Ok(json!({ "filePath": output.to_string_lossy() }))
 }
 
@@ -531,7 +596,7 @@ fn workspace_root(store: &Store, workspace_id: &str) -> Result<PathBuf> {
     let connection = store.connection()?;
     connection
         .query_row(
-            "SELECT real_root_path FROM workspaces WHERE id = ?1",
+            "SELECT real_root_path FROM registered_workspaces WHERE id = ?1 AND archived_at IS NULL",
             [workspace_id],
             |row| row.get::<_, String>(0),
         )
@@ -566,13 +631,7 @@ fn resolve_inside(root: &Path, value: &str) -> Result<PathBuf> {
 }
 
 fn valid_version(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    !value.is_empty()
-        && value.len() <= 64
-        && bytes.iter().any(u8::is_ascii_digit)
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+    value.len() <= 64 && semver::Version::parse(value).is_ok()
 }
 
 fn git_branches(root: &Path) -> Vec<String> {
@@ -603,35 +662,9 @@ fn git_branches(root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn parse_csv_header(text: &str) -> Vec<String> {
-    let first = text.lines().next().unwrap_or_default();
-    let mut columns = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut chars = first.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                current.push('"');
-                chars.next();
-            }
-            '"' => quoted = !quoted,
-            ',' if !quoted => {
-                columns.push(std::mem::take(&mut current).trim().to_owned());
-                if columns.len() == MAX_COLUMNS {
-                    return columns;
-                }
-            }
-            _ => current.push(character),
-        }
-    }
-    columns.push(current.trim().to_owned());
-    columns.truncate(MAX_COLUMNS);
-    columns
-}
-
 struct SheetInfo {
     name: String,
+    member: String,
     max_row: u32,
     protected: bool,
 }
@@ -648,15 +681,20 @@ fn read_workbook(path: &Path) -> Result<WorkbookInfo> {
     }
     let mut archive = ZipArchive::new(file)
         .map_err(|_| RuntimeError::Input("OpenXML workbook is invalid".to_owned()))?;
-    if archive.len() > 4096 {
+    if archive.len() > 4096 || archive.file_names().any(|n| n.is_err()) {
         return Err(RuntimeError::Input(
             "Workbook has too many entries".to_owned(),
         ));
     }
-    let shared = read_xml(&mut archive, "xl/sharedStrings.xml")
-        .ok()
-        .and_then(|text| shared_strings(&text))
-        .unwrap_or_default();
+    let shared = if archive
+        .file_names()
+        .any(|n| n.is_ok_and(|name| name == "xl/sharedStrings.xml"))
+    {
+        shared_strings(&read_xml(&mut archive, "xl/sharedStrings.xml")?)
+            .ok_or_else(|| RuntimeError::Input("Invalid shared strings".into()))?
+    } else {
+        Vec::new()
+    };
     let workbook_xml = read_xml(&mut archive, "xl/workbook.xml")?;
     let rels_xml = read_xml(&mut archive, "xl/_rels/workbook.xml.rels")?;
     let relationships = parse_relationships(&rels_xml);
@@ -667,8 +705,10 @@ fn read_workbook(path: &Path) -> Result<WorkbookInfo> {
     for sheet in document
         .descendants()
         .filter(|node| node.has_tag_name("sheet"))
-        .take(MAX_SHEETS)
     {
+        if sheets.len() >= MAX_SHEETS {
+            return Err(RuntimeError::Limit("Too many workbook sheets".into()));
+        }
         let name = sheet.attribute("name").unwrap_or_default().to_owned();
         let relation = sheet
             .attribute((
@@ -677,14 +717,12 @@ fn read_workbook(path: &Path) -> Result<WorkbookInfo> {
             ))
             .or_else(|| sheet.attribute("id"))
             .unwrap_or_default();
-        let Some(target) = relationships.get(relation) else {
-            sheets.push(SheetInfo {
-                name,
-                max_row: 0,
-                protected: false,
-            });
-            continue;
-        };
+        if name.is_empty() || name.chars().count() > 31 || columns.contains_key(&name) {
+            return Err(RuntimeError::Input("Invalid worksheet name".into()));
+        }
+        let target = relationships
+            .get(relation)
+            .ok_or_else(|| RuntimeError::Input("Missing worksheet relationship".into()))?;
         let member = if target.starts_with('/') {
             target.trim_start_matches('/').to_owned()
         } else if target.starts_with("xl/") {
@@ -692,21 +730,25 @@ fn read_workbook(path: &Path) -> Result<WorkbookInfo> {
         } else {
             format!("xl/{}", target.trim_start_matches("./"))
         };
-        let Ok(xml) = read_xml(&mut archive, &member) else {
-            sheets.push(SheetInfo {
-                name,
-                max_row: 0,
-                protected: false,
-            });
-            continue;
-        };
-        let (max_row, protected, header) = inspect_sheet(&xml, &shared);
+        if !member.starts_with("xl/worksheets/") || member.contains("..") {
+            return Err(RuntimeError::Input(
+                "Unsupported worksheet relationship".into(),
+            ));
+        }
+        let xml = read_xml(&mut archive, &member)?;
+        let (max_row, protected, header) = data::inspect_sheet(&xml, &shared)?;
         columns.insert(name.clone(), header);
         sheets.push(SheetInfo {
             name,
+            member,
             max_row,
             protected,
         });
+    }
+    if sheets.is_empty() {
+        return Err(RuntimeError::Input(
+            "Workbook has no readable sheets".into(),
+        ));
     }
     Ok(WorkbookInfo { sheets, columns })
 }
@@ -723,67 +765,6 @@ fn inspect_xlsx(path: &Path) -> Result<Vec<Value>> {
             })
         })
         .collect())
-}
-
-fn inspect_sheet(xml: &str, shared: &[String]) -> (u32, bool, Vec<String>) {
-    let Ok(document) = Document::parse(xml) else {
-        return (0, false, Vec::new());
-    };
-    let protected = document
-        .descendants()
-        .any(|node| node.has_tag_name("sheetProtection"));
-    let mut max_row = 0u32;
-    let mut first_row: Option<u32> = None;
-    let mut header = Vec::new();
-    for row in document
-        .descendants()
-        .filter(|node| node.has_tag_name("row"))
-    {
-        let number = row
-            .attribute("r")
-            .and_then(|value| value.parse::<u32>().ok())
-            .unwrap_or(max_row + 1);
-        max_row = max_row.max(number);
-        if first_row.is_none() {
-            first_row = Some(number);
-        }
-        if first_row == Some(number) && header.len() < MAX_COLUMNS {
-            for cell in row.descendants().filter(|node| node.has_tag_name("c")) {
-                if header.len() == MAX_COLUMNS {
-                    break;
-                }
-                let kind = cell.attribute("t").unwrap_or_default();
-                let value = match kind {
-                    "s" => cell
-                        .descendants()
-                        .find(|node| node.has_tag_name("v"))
-                        .and_then(|node| node.text())
-                        .and_then(|value| value.parse::<usize>().ok())
-                        .and_then(|index| shared.get(index))
-                        .cloned()
-                        .unwrap_or_default(),
-                    "inlineStr" => cell
-                        .descendants()
-                        .filter(|node| node.has_tag_name("t"))
-                        .filter_map(|node| node.text())
-                        .collect::<String>(),
-                    _ => cell
-                        .descendants()
-                        .find(|node| node.has_tag_name("v"))
-                        .and_then(|node| node.text())
-                        .unwrap_or_default()
-                        .to_owned(),
-                };
-                if !value.trim().is_empty() {
-                    header.push(value);
-                }
-            }
-        }
-        if first_row.is_some() && number > first_row.unwrap_or(1) && header.len() >= MAX_COLUMNS {
-            break;
-        }
-    }
-    (max_row, protected, header)
 }
 
 fn parse_relationships(xml: &str) -> BTreeMap<String, String> {
@@ -828,7 +809,10 @@ fn read_xml(archive: &mut ZipArchive<std::fs::File>, name: &str) -> Result<Strin
         ));
     }
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes)?;
+    entry.by_ref().take(MAX_XML + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_XML {
+        return Err(RuntimeError::Limit("Worksheet XML is too large".into()));
+    }
     String::from_utf8(bytes)
         .map_err(|_| RuntimeError::Input("Workbook metadata is invalid".to_owned()))
 }

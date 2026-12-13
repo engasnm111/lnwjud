@@ -2,6 +2,26 @@
 
 Release history is maintained here for release authoring; the [README](README.md) contains installation and product documentation, while each [GitHub Release](https://github.com/engasnm111/lnwjud/releases) provides the public Highlights, Features, Fixes and downloads.
 
+### What's new in v6.0.9
+
+- Run any of the six workflows in the app or copy instructions for an AI client connected through MCP. Copying leaves the workflow idle. Code review can request an additional review through Codex CLI with separate approval.
+
+- Remove a project from the list while keeping its files, Git history and completed goals. The app checks for active work, takes a backup and asks before reconnecting a returning project to its history.
+
+- Audit CSV and Excel data using multiple key columns. Template reports check the destination, preserve existing cells and formulas, and reopen the new workbook before reporting success.
+
+- Browse MCP call history in Doctor without repeated calls across pages. Review the source and time of diagnostic checks, inspect job evidence and confirm which owned task to stop.
+
+- Preview new files before staging them in Git. Read text, images, Word paragraphs, PDF text by page, Excel worksheets and PowerPoint slide text. Compare staged and unstaged edits separately.
+
+- Restore deleted files from encrypted trash or undo an edit from a checkpoint. Recovery shows checkpoint sizes and keeps the two cleanup actions separate.
+
+- Follow and stop an owned process from the main or detached Live Logs window. After a runtime restart, the viewer reads the new log stream.
+
+- Retry individual dashboard checks and open the relevant settings from Doctor. The MCP status bars show whether the server is listening for requests.
+
+- Recover a stopped Desktop worker after the profile becomes available. On Windows, simultaneous jobs retry lock acquisition without repeating a reservation.
+
 ### What's new in v6.0.8
 
 - Track jobs and WSL exit codes in Live Logs → Processes. Stop a selected job and its child processes from the main window or the detached viewer. Pausing or clearing the log leaves jobs running.

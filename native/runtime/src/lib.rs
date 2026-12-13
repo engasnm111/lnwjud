@@ -23,6 +23,7 @@ mod optional_tools;
 mod pdf;
 mod process_activity;
 mod process_logs;
+mod process_metrics;
 mod processes;
 pub mod profile_ipc;
 pub mod profiles;

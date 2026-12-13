@@ -15,13 +15,13 @@ pub(super) fn malformed() -> RuntimeError {
     invalid("Expected a readable, unencrypted OOXML document")
 }
 
-pub(super) struct Package {
-    archive: ZipArchive<cap_std::fs::File>,
+pub(super) struct Package<R = cap_std::fs::File> {
+    archive: ZipArchive<R>,
     remaining: u64,
 }
 
-impl Package {
-    pub(super) fn new(file: cap_std::fs::File) -> Result<Self> {
+impl<R: std::io::Read + std::io::Seek> Package<R> {
+    pub(super) fn new(file: R) -> Result<Self> {
         let mut archive = ZipArchive::new(file).map_err(|_| malformed())?;
         if archive.len() > 4096 {
             return Err(limit());

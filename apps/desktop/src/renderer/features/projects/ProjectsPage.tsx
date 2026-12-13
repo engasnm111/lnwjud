@@ -30,6 +30,8 @@ export function ProjectsPage(props: ProjectsPageProps): ReactElement {
     try {
       await action();
       setConfirmingDeleteId((current) => current === workspaceId ? null : current);
+    } catch {
+      // App displays the failure. Keep the row in place so the user can retry.
     } finally {
       setBusyWorkspaceId(null);
     }
@@ -43,7 +45,7 @@ export function ProjectsPage(props: ProjectsPageProps): ReactElement {
     const selected = workspace.id === props.selectedWorkspaceId;
     const active = props.activeWorkspaceIds.includes(workspace.id);
     const lastActive = active && props.activeWorkspaceIds.length <= 1;
-    const busy = workspace.id === busyWorkspaceId;
+    const busy = busyWorkspaceId !== null;
     const confirmingDelete = workspace.id === confirmingDeleteId;
     return (
       <li key={workspace.id} className={active ? 'active' : archived ? 'archived' : undefined}>

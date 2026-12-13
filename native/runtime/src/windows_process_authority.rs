@@ -271,7 +271,11 @@ impl Authority {
         let sha256 = bundled
             .filter(|pin| pin.sha256 == actual)
             .map(|pin| pin.sha256)
-            .or_else(|| legacy.then(|| matching_protected_release(size, &actual)).flatten())
+            .or_else(|| {
+                legacy
+                    .then(|| matching_protected_release(size, &actual))
+                    .flatten()
+            })
             .ok_or_else(unavailable)?;
         Ok(Self {
             image,

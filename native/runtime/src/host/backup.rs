@@ -315,7 +315,7 @@ fn read_backup(
             // it forward, so discovery must not advertise it as unrestorable.
             && summary
                 .data_schema_version
-                .is_some_and(|version| i64::from(version) == 2 || i64::from(version) == SCHEMA_VERSION),
+                .is_some_and(|version| (2..=SCHEMA_VERSION).contains(&i64::from(version))),
     );
     Some((created, summary))
 }

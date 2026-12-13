@@ -1,6 +1,9 @@
 import { ActionButton, Surface } from '../ui/UiPrimitives.js';
-import { useEffect, useState, type ReactElement } from 'react';
-import type { UiLocale, WorkflowDraft, WorkflowTemplate, WorkflowTemplateId } from '@lnwjud/ipc-contracts';
+import { confirmAction } from '../../confirm-action.js';
+import { copyTextToClipboard } from '../../clipboard.js';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
+import type { DesktopWorkflowRun, UiLocale, WorkflowDraft, WorkflowTemplate, WorkflowTemplateId } from '@lnwjud/ipc-contracts';
+import { WorkflowResult } from './WorkflowResult.js';
 import { WorkflowInputForm } from './WorkflowInputForm.js';
 import { workflowLaunchPrompt } from './workflow-launch-prompt.js';
 import { v580Strings, workflowLocalized } from '../../i18n/v580-copy.js';
@@ -20,7 +23,19 @@ function WorkflowCardIcon(props: { readonly id: WorkflowTemplateId }): ReactElem
   </span>;
 }
 
-export function WorkflowsPage(props: { readonly workspaceId: string | null; readonly workspacePath: string | null; readonly locale: UiLocale }): ReactElement {
+interface WorkflowProps {
+  readonly workspaceId: string | null;
+  readonly workspacePath: string | null;
+  readonly locale: UiLocale;
+  readonly codexEnabled?: boolean;
+}
+
+export function WorkflowsPage(props: WorkflowProps): ReactElement {
+  return <ProjectWorkflows key={props.workspaceId ?? ''} {...props} />;
+}
+
+function ProjectWorkflows(props: WorkflowProps): ReactElement {
+  const [review, setReview] = useState(false);
   const [templates, setTemplates] = useState<readonly WorkflowTemplate[]>([]);
   const [selected, setSelected] = useState<WorkflowTemplate | null>(null);
   const [inputs, setInputs] = useState<Record<string, string>>({});
@@ -31,6 +46,71 @@ export function WorkflowsPage(props: { readonly workspaceId: string | null; read
   const [messageError, setMessageError] = useState(false);
   const [invalidFields, setInvalidFields] = useState<ReadonlySet<string>>(new Set());
   const copy = v580Strings(props.locale).workflows;
+  const [run, setRun] = useState<DesktopWorkflowRun | null>(null);
+  const [updating, setUpdating] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
+  const version = useRef(0);
+  const intent = useRef<string | null>(null);
+  const executing = useRef(false);
+  const pending = run !== null && run.finishedAt === null;
+  const requestReview = props.codexEnabled === true && review && draft?.templateId === 'code-review';
+  const available = typeof window !== 'undefined' && !!window.lnwjud?.startWorkflowRun;
+  const prompt = draft && selected && draft.readiness === 'ready' ? workflowLaunchPrompt(draft, selected) : '';
+  function invalidate(): void {
+    version.current += 1;
+    intent.current = null;
+    setReview(false);
+    setDraft(null); setBusy(false); setMessage(null); setMessageError(false);
+  }
+  useEffect(() => {
+    const workspaceId = props.workspaceId;
+    if (!workspaceId || !window.lnwjud.getWorkflowRun || updating) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function read(id?: string): Promise<void> {
+      if (!workspaceId || !window.lnwjud.getWorkflowRun) return;
+      try {
+        const next = await window.lnwjud.getWorkflowRun({ workspaceId, ...(id ? { runId: id } : {}) });
+        if (!live || (next && next.workspaceId !== workspaceId)) return;
+        setRun(next); setRunError(null);
+        if (next && !next.finishedAt) timer = setTimeout(() => { void read(next.runId); }, 750);
+      } catch (error) {
+        if (live) setRunError(error instanceof Error ? error.message : String(error));
+      }
+    }
+    void read();
+    return (): void => { live = false; clearTimeout(timer); };
+  }, [props.workspaceId, updating, reload]);
+  async function control(action: 'start' | 'cancel'): Promise<void> {
+    const workspaceId = props.workspaceId;
+    if (!workspaceId || executing.current) return;
+    const current = version.current;
+    executing.current = true;
+    setUpdating(true);
+    try {
+      if (action === 'start' && draft && draft.local?.ready && !pending && window.lnwjud.startWorkflowRun) {
+        const question = [copy.confirmRun, props.workspacePath, draft.templateId, requestReview ? copy.reviewNotice : copy.local,
+          draft.local.writes ? copy.creates : copy.readOnly, JSON.stringify(draft.inputs, null, 2)].join('\n');
+        if (!await confirmAction(question, props.locale) || current !== version.current) return;
+        intent.current ??= crypto.randomUUID();
+        const started = await window.lnwjud.startWorkflowRun({
+          workspaceId, draft, idempotencyKey: intent.current, userConfirmed: true,
+          ...(requestReview ? { reviewWithCodex: true } : {}),
+        });
+        if (started.workspaceId === workspaceId) setRun(started);
+        intent.current = null;
+      } else if (action === 'cancel' && run?.canCancel && window.lnwjud.cancelWorkflowRun) {
+        if (!await confirmAction([copy.confirmStop, props.workspacePath, run.templateId, run.runId].join('\n'), props.locale)
+          || current !== version.current) return;
+        setRun(await window.lnwjud.cancelWorkflowRun({workspaceId, runId: run.runId, userConfirmed: true}));
+      }
+    } catch (error) {
+      if (current === version.current) {
+        setMessage(error instanceof Error ? error.message : String(error)); setMessageError(true);
+      }
+    } finally { executing.current = false; setUpdating(false); }
+  }
   useEffect(() => {
     let live = true;
     setTemplates([]); setSelected(null); setDraft(null); setInputs({}); setMessage(null); setMessageError(false); setInvalidFields(new Set());
@@ -41,12 +121,11 @@ export function WorkflowsPage(props: { readonly workspaceId: string | null; read
         .catch((error: unknown) => { if (live) { setMessage(error instanceof Error ? error.message : String(error)); setMessageError(true); } })
         .finally(() => { if (live) setLoadingTemplates(false); });
     }
-    return (): void => { live = false; };
+    return (): void => { live = false; version.current += 1; };
   }, [props.workspaceId]);
   function choose(template: WorkflowTemplate): void {
+    invalidate();
     setSelected(template);
-    setDraft(null);
-    setMessage(null);
     setInvalidFields(new Set());
     const initial: Record<string, string> = {};
     for (const field of template.inputFields) {
@@ -70,22 +149,23 @@ export function WorkflowsPage(props: { readonly workspaceId: string | null; read
       return;
     }
     setInvalidFields(new Set());
-    setBusy(true); setDraft(null); setMessage(null);
+    invalidate();
+    const current = version.current;
+    setBusy(true);
     try {
       const result = await window.lnwjud.prepareWorkflow({ workspaceId: props.workspaceId, templateId: selected.id, inputs });
-      setDraft(result);
+      if (current === version.current && result.workspaceId === props.workspaceId && result.templateId === selected.id) setDraft(result);
     } catch (error: unknown) {
-      setMessage(error instanceof Error ? error.message : String(error));
-      setMessageError(true);
-    } finally { setBusy(false); }
+      if (current === version.current) {
+        setMessage(error instanceof Error ? error.message : String(error)); setMessageError(true);
+      }
+    } finally { if (current === version.current) setBusy(false); }
   }
   async function copyPrompt(): Promise<void> {
-    if (!draft || !selected || draft.readiness !== 'ready') return;
-    try {
-      await navigator.clipboard.writeText(workflowLaunchPrompt(draft, selected));
-      setMessage(copy.copied);
-      setMessageError(false);
-    } catch (error: unknown) { setMessage(error instanceof Error ? error.message : String(error)); setMessageError(true); }
+    if (!prompt) return;
+    const current = version.current;
+    const copied = await copyTextToClipboard(prompt);
+    if (current === version.current) { setMessage(copied ? copy.copied : copy.copyError); setMessageError(!copied); }
   }
   return (
     <div className="page-content workflows-page">
@@ -96,7 +176,7 @@ export function WorkflowsPage(props: { readonly workspaceId: string | null; read
       {props.workspaceId && !loadingTemplates && templates.length === 0 && !message ? <p role="status">{copy.noTemplates}</p> : null}
       <div className="workflow-cards" aria-busy={loadingTemplates}>
         {templates.map((template) => (
-          <ActionButton type="button" key={template.id} className={selected?.id === template.id ? 'workflow-card selected' : 'workflow-card'} onClick={() => choose(template)}>
+          <ActionButton type="button" key={template.id} disabled={updating} className={selected?.id === template.id ? 'workflow-card selected' : 'workflow-card'} onClick={() => choose(template)}>
             <div className="workflow-card-heading">
               <WorkflowCardIcon id={template.id} />
               <strong>{workflowLocalized(props.locale,{th:template.titleTh,en:template.titleEn})}</strong>
@@ -109,12 +189,12 @@ export function WorkflowsPage(props: { readonly workspaceId: string | null; read
       {selected ? (
         <Surface as="section" className="workflow-config" aria-label={copy.inputLabel}>
           <h2>{workflowLocalized(props.locale,{th:selected.titleTh,en:selected.titleEn})}</h2>
-          <WorkflowInputForm key={selected.id} template={selected} workspaceId={props.workspaceId} locale={props.locale} values={inputs} disabled={busy}
+          <WorkflowInputForm key={selected.id} template={selected} workspaceId={props.workspaceId} locale={props.locale} values={inputs} disabled={busy || updating}
             invalidKeys={invalidFields}
-            onChange={(values) => { setInputs(values); setDraft(null); setMessage(null);
+            onChange={(values) => { invalidate(); setInputs(values);
               setInvalidFields((current) => new Set([...current].filter((key) => !(values[key] ?? '').trim())));
             }}/>
-          <ActionButton type="button" className="workflow-primary-action" onClick={() => { void prepare(); }} disabled={busy || !props.workspaceId}>
+          <ActionButton type="button" className="workflow-primary-action" onClick={() => { void prepare(); }} disabled={busy || updating || !props.workspaceId}>
             {busy ? (copy.working) : (copy.prepare)}
           </ActionButton>
         </Surface>
@@ -128,11 +208,36 @@ export function WorkflowsPage(props: { readonly workspaceId: string | null; read
           {draft.blockers.length ? <ul>{draft.blockers.map((item) => <li key={item}>{item}</li>)}</ul> : null}
           <ol>{draft.steps.map((step) => <li key={step.id}>{step.title}</li>)}</ol>
           <p>{copy.acceptance}: {draft.acceptance.map((entry) => entry.title).join('; ')}</p>
-          <ActionButton type="button" className="workflow-primary-action" disabled={draft.readiness !== 'ready'} onClick={() => { void copyPrompt(); }}>
-            {copy.copy}
-          </ActionButton>
+          <p>{requestReview ? copy.reviewNotice : copy.local} {draft.local?.writes ? copy.creates : copy.readOnly}</p>
+          {draft.templateId === 'code-review' && (props.codexEnabled ? (
+            <label className="workflow-review-choice">
+              <input type="checkbox" checked={requestReview} disabled={pending || updating} onChange={(event) => {
+                intent.current = null;
+                setReview(event.currentTarget.checked);
+              }} /> {copy.review}
+            </label>
+          ) : <p className="hint">{copy.reviewSetup}</p>)}
+          <p><strong>{props.workspacePath}</strong></p>
+          {Object.entries(draft.inputs).map(([key, value]) => <p key={key}><strong>{key}</strong> · {value}</p>)}
+          {draft.sources && <details><summary>{copy.details}</summary><pre>{JSON.stringify(draft.sources, null, 2)}</pre></details>}
+          {prompt && <details><summary>{copy.prompt}</summary><pre>{prompt}</pre></details>}
+          <div className="workflow-actions">
+            <ActionButton type="button" className="workflow-primary-action" disabled={!available || !draft.local?.ready || pending || updating}
+              onClick={() => { void control('start'); }}>{copy.run}</ActionButton>
+            <ActionButton type="button" disabled={!prompt} onClick={() => { void copyPrompt(); }}>{copy.copy}</ActionButton>
+          </div>
+          {!available || !draft.local ? <p role="status">{copy.unavailable}</p> : draft.local.reason && <p role="status">{draft.local.reason}</p>}
         </Surface>
       ) : null}
+      {runError && <p role="alert">{runError} <ActionButton type="button" onClick={() => setReload(n => n + 1)}>{copy.retry}</ActionButton></p>}
+      {run && <Surface as="section" className="workflow-preview">
+        <h2>{copy.result} · {run.templateId}</h2>
+        <p role="status"><strong>{copy.states[run.state]}</strong> {run.result && run.state === 'completed' ? null : run.message}</p>
+        {run.result && <WorkflowResult run={run} locale={props.locale} />}
+        <p>Goal {run.goalId} · {run.goalRevision}</p>
+        {run.canCancel && <ActionButton type="button" disabled={updating} onClick={() => { void control('cancel'); }}>{copy.stop}</ActionButton>}
+        {run.result && <details><summary>{copy.details}</summary><pre>{JSON.stringify(run.result, null, 2)}</pre></details>}
+      </Surface>}
       {message ? messageError ? <div role="alert" className="workflow-operation-error">
         <strong>{copy.operationFailed}</strong>
         <details><summary>{copy.technicalDetails}</summary><code>{message}</code></details>
