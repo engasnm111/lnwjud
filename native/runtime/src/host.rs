@@ -1107,41 +1107,12 @@ fn purge_recovery_data(
     }
     let (name, deleted) = match category {
         RecoveryCategory::Trash => ("trash", desktop_ext::purge_recovery_trash(store)?),
-        RecoveryCategory::Checkpoints => (
-            "checkpoints",
-            purge_ordinary_directory(&store.profile_dir().join("file-checkpoints-v1"))?,
-        ),
+        RecoveryCategory::Checkpoints => {
+            ("checkpoints", crate::file_checkpoints::purge_edits(store)?)
+        }
         RecoveryCategory::Backups => ("backups", backup::purge(store)?),
     };
     Ok(json!({ "category": name, "deleted": deleted }))
-}
-
-fn purge_ordinary_directory(path: &Path) -> Result<u64> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(RuntimeError::Conflict(
-            "The recovery directory cannot be verified".to_owned(),
-        ));
-    }
-    let mut deleted = 0u64;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let metadata = std::fs::symlink_metadata(entry.path())?;
-        if metadata.file_type().is_symlink() {
-            return Err(RuntimeError::Conflict(
-                "The recovery directory contains linked content".to_owned(),
-            ));
-        }
-        if metadata.is_file() {
-            deleted += 1;
-        }
-    }
-    std::fs::remove_dir_all(path)?;
-    Ok(deleted)
 }
 
 fn clear_work_log(

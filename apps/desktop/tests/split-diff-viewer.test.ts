@@ -85,7 +85,7 @@ describe('parseUnifiedDiff', () => {
   });
 
   it('displays new Word and paginated PDF content as plain text with the right scope', () => {
-    const props = { locale: 'th' as const, filePath: 'ใหม่.docx', patch: '', onClose: () => undefined };
+    const props = { locale: 'th' as const, filePath: 'ใหม่.docx', patch: '', onClose: (): void => undefined };
     const word = renderToStaticMarkup(createElement(SplitDiffViewer, {
       ...props,
       newDocument: { kind: 'word', truncated: false, sections: [{ text: 'สวัสดี <script>test</script>' }] },

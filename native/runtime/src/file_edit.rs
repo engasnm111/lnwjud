@@ -201,6 +201,35 @@ pub(crate) fn restore_confirmed(
     )
 }
 
+/// The caller holds the workspace mutation guard and has confirmed this exact
+/// recovery ID. Publish only into an absent path, even if another file appears.
+pub(crate) fn restore_deleted_confirmed(
+    store: &Store,
+    files: &WorkspaceFiles,
+    id: Uuid,
+) -> Result<WrittenFile> {
+    let workspace = &files.workspace().id;
+    let (header, content) = file_checkpoints::recover(store, workspace, &id.to_string())?;
+    if header.replacement_sha256 != file_checkpoints::REMOVED {
+        return Err(RuntimeError::Input("Choose a deleted file".into()));
+    }
+    write_checked(
+        store,
+        files,
+        "desktop",
+        WriteFile {
+            workspace_id: Some(workspace.clone()),
+            path: header.path,
+            content,
+            _user_confirmed: true,
+            expected_sha256: None,
+            approval_id: None,
+            require_approval: false,
+        },
+        WriteAuthority::ApprovedSet,
+    )
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingApproval {

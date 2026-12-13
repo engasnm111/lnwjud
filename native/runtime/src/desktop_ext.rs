@@ -1270,7 +1270,12 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
             "Restoring a Recovery Trash item requires explicit user confirmation".to_owned(),
         ));
     }
-    if !valid_recovery_id(&args.recovery_id) || !valid_recovery_id(&args.workspace_id) {
+    let encrypted = args
+        .recovery_id
+        .strip_prefix(crate::file_checkpoints::TRASH_PREFIX);
+    if (encrypted.is_none() && !valid_recovery_id(&args.recovery_id))
+        || !valid_recovery_id(&args.workspace_id)
+    {
         return Err(RuntimeError::Input("Recovery ID is invalid".to_owned()));
     }
     let _handoff = store.mcp_handoff.try_write().map_err(|_| {
@@ -1294,6 +1299,16 @@ pub(crate) fn restore_recovery_item(store: &Store, args: RestoreRecoveryArgs) ->
         .find(|w| w.id == args.workspace_id)
         .ok_or_else(|| RuntimeError::NotFound("Workspace was not found".to_owned()))?;
     let files = crate::files::WorkspaceFiles::open(workspace)?;
+    if let Some(id) = encrypted {
+        let id = uuid::Uuid::parse_str(id)
+            .map_err(|_| RuntimeError::Input("Invalid recovery ID".into()))?;
+        let written = crate::file_edit::restore_deleted_confirmed(store, &files, id)?;
+        let cleanup_pending =
+            crate::file_checkpoints::remove_restored(store, &args.workspace_id, id).is_err();
+        return Ok(
+            json!({"restored":true,"path":written.path,"rollbackRecoveryId":null,"cleanupPending":cleanup_pending}),
+        );
+    }
     let mut connection = store.connection()?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1530,6 +1545,66 @@ fn recovery_digest(mut file: cap_std::fs::File) -> Result<[u8; 32]> {
 mod recovery_tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn desktop_restores_encrypted_deletions_and_purges_each_kind_separately() -> Result<()> {
+        use crate::file_checkpoints::{self, REMOVED};
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let workspace = store.register_workspace(project.path())?;
+        let workspace_id = &workspace.id;
+        let path = std::path::Path::new("ข้อความ.txt");
+        let destination = project.path().join(path);
+        let bytes = "content before deletion".as_bytes();
+        let hash = hex::encode(Sha256::digest(bytes));
+        let create = |next: &str| -> Result<()> {
+            file_checkpoints::stage(&store, workspace_id, path, bytes, &hash, next)?.retain();
+            Ok(())
+        };
+        let summary = || {
+            recovery_summary(
+                &store,
+                RecoverySummaryArgs {
+                    workspace_id: workspace_id.clone(),
+                },
+            )
+        };
+        create(REMOVED)?;
+        create(&hash)?;
+        let listing = summary()?;
+        assert_eq!(listing["trashItems"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["checkpoints"].as_array().unwrap().len(), 1);
+        let item = &listing["trashItems"][0];
+        assert_eq!(item["relativePath"], "ข้อความ.txt");
+        let restore = |user_confirmed| {
+            restore_recovery_item(
+                &store,
+                RestoreRecoveryArgs {
+                    user_confirmed,
+                    workspace_id: workspace_id.clone(),
+                    recovery_id: item["recoveryId"].as_str().unwrap().into(),
+                },
+            )
+        };
+        assert!(restore(false).is_err());
+        fs::write(&destination, b"unrelated")?;
+        assert!(restore(true).is_err());
+        assert_eq!(fs::read(&destination)?, b"unrelated");
+        fs::remove_file(&destination)?;
+        assert_eq!(restore(true)?["restored"], true);
+        assert_eq!(fs::read(&destination)?, bytes);
+        assert_eq!(summary()?["trashItems"], json!([]));
+        create(REMOVED)?;
+        assert_eq!(file_checkpoints::purge_edits(&store)?, 1);
+        assert_eq!(summary()?["trashItems"].as_array().unwrap().len(), 1);
+        create(&hash)?;
+        assert_eq!(purge_recovery_trash(&store)?, 1);
+        assert_eq!(summary()?["checkpoints"].as_array().unwrap().len(), 1);
+        assert_eq!(summary()?["trashItems"], json!([]));
+        assert_eq!(fs::read(&destination)?, bytes);
+        Ok(())
+    }
 
     #[test]
     fn replacement_recovery_restores_binary_and_retains_a_rollback() -> Result<()> {
@@ -2127,7 +2202,7 @@ pub(crate) fn purge_recovery_trash(store: &Store) -> Result<u64> {
     })?;
     let profile = Dir::open_ambient_dir(store.profile_dir(), ambient_authority())?;
     let root = Path::new("recovery-trash");
-    let mut deleted = 0;
+    let mut deleted = crate::file_checkpoints::purge_kind(store, true)?;
     for workspace in recovery_directory_names(&profile, root)? {
         let workspace_root = root.join(&workspace);
         for id in recovery_directory_names(&profile, &workspace_root)? {
@@ -2154,7 +2229,7 @@ pub(crate) fn recovery_summary(store: &Store, args: RecoverySummaryArgs) -> Resu
     let profile = Dir::open_ambient_dir(store.profile_dir(), ambient_authority())?;
     let root = Path::new("recovery-trash");
     let workspace_root = root.join(&args.workspace_id);
-    let mut trash = Vec::new();
+    let mut trash = crate::file_checkpoints::desktop_trash(store, &args.workspace_id)?;
     for id in recovery_directory_names(&profile, &workspace_root)? {
         let item = workspace_root.join(&id);
         let Ok(metadata) = recovery_metadata(&profile, &item, &args.workspace_id, &id) else {
