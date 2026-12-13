@@ -14,6 +14,14 @@ const ponytailSkillNames = [
 ] as const;
 
 describe('cross-platform desktop packaging', () => {
+  it('[version-contract] accepts only the current runtime version in Watcher snapshots', async () => {
+    const { assertWatcherRuntimeVersion } = await import('../../scripts/verify-native-watcher.mjs');
+    const { version } = JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8')) as { version: string };
+    expect(() => assertWatcherRuntimeVersion(version)).not.toThrow();
+    expect(() => assertWatcherRuntimeVersion(`${version}-other`)).toThrow();
+    expect(() => assertWatcherRuntimeVersion(undefined)).toThrow();
+  });
+
   it('[version-contract] pins the product release to v6.0.9', async () => {
     const rootPackage = JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8')) as { version?: unknown };
     const desktopPackage = JSON.parse(await readFile(path.join(desktopRoot, 'package.json'), 'utf8')) as { version?: unknown };

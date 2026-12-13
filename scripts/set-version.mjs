@@ -74,6 +74,8 @@ async function syncAllVersions() {
 
   // 1. Root package.json
   await updatePackageJson(rootPkgPath, version);
+  const { assertWatcherRuntimeVersion } = await import('./verify-native-watcher.mjs');
+  assertWatcherRuntimeVersion(version);
 
   // 2. Apps package.json
   const appsDir = path.join(rootDir, 'apps');
