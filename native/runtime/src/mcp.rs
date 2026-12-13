@@ -266,7 +266,7 @@ impl McpHost {
             return Ok(self.clone());
         }
         let active = profile_ipc::active_workspaces(&self.store)?;
-        let cursor_project = if matches!(
+        let linked_project = if matches!(
             name,
             "read_file_page_continue"
                 | "workspace_context_continue"
@@ -279,13 +279,27 @@ impl McpHost {
                     workspace_files::continuation_workspace(&self.store, self.session_id(), token)
                 })
                 .transpose()?
+        } else if matches!(
+            name,
+            "checkpoint_goal"
+                | "update_goal_acceptance"
+                | "revise_goal_intent"
+                | "finish_goal"
+                | "get_goal"
+        ) && parent_workspace.is_none()
+            && arguments.get("workspaceId").is_none_or(Value::is_null)
+            && let Some(id) = arguments.get("goalId").and_then(Value::as_str)
+        {
+            // Older clients send only the globally unique goal ID. Keep the owning
+            // project subject to the same active-project checks as an explicit ID.
+            self.store.owned_goal_workspace(self.actor, id)?
         } else {
             None
         };
         let project = select_project(
             &active,
             arguments,
-            cursor_project.as_deref().or(parent_workspace),
+            linked_project.as_deref().or(parent_workspace),
         )?;
         let mut host = self.clone();
         if project != self.files.workspace() {
@@ -791,20 +805,25 @@ impl McpHost {
                 decode_tool(name, arguments)?,
             ),
             "checkpoint_goal" => {
-                self.store
-                    .checkpoint_goal(workspace, self.actor, decode_tool(name, arguments)?)
+                let request: CheckpointGoal = decode_tool(name, arguments)?;
+                self.check_workspace(request.workspace_id.as_deref())?;
+                self.store.checkpoint_goal(workspace, self.actor, request)
             }
-            "update_goal_acceptance" => self.store.update_goal_acceptance(
-                workspace,
-                self.actor,
-                decode_tool(name, arguments)?,
-            ),
-            "revise_goal_intent" => {
+            "update_goal_acceptance" => {
+                let request: UpdateAcceptance = decode_tool(name, arguments)?;
+                self.check_workspace(request.workspace_id.as_deref())?;
                 self.store
-                    .revise_goal_intent(workspace, self.actor, decode_tool(name, arguments)?)
+                    .update_goal_acceptance(workspace, self.actor, request)
+            }
+            "revise_goal_intent" => {
+                let request: ReviseIntent = decode_tool(name, arguments)?;
+                self.check_workspace(request.workspace_id.as_deref())?;
+                self.store
+                    .revise_goal_intent(workspace, self.actor, request)
             }
             "finish_goal" => {
                 let request: FinishGoal = decode_tool(name, arguments)?;
+                self.check_workspace(request.workspace_id.as_deref())?;
                 let _mutation = if matches!(request.status, FinishStatus::Completed) {
                     self.verify_idle_workspace()?;
                     Some(self.store.enter_mutation(workspace)?)

@@ -93,6 +93,90 @@ fn start(host: &McpHost, key: &str) -> Result<Value> {
 }
 
 #[test]
+fn goal_mutations_follow_the_owned_active_project_without_overriding_explicit_scope() -> Result<()>
+{
+    use crate::{
+        host::{ACTIVE_WORKSPACES, SELECTED_WORKSPACE},
+        store::write_setting,
+    };
+    let (_profile, _primary, fixed) = fixture()?;
+    let secondary = tempfile::tempdir()?;
+    let first = workspace(&fixed);
+    let second = fixed.store.register_workspace(secondary.path())?.id;
+    let active = |ids: Value| -> Result<()> {
+        let db = fixed.store.connection()?;
+        write_setting(&db, ACTIVE_WORKSPACES, &ids.to_string())?;
+        write_setting(&db, SELECTED_WORKSPACE, first)?;
+        Ok(())
+    };
+    active(json!([first, second]))?;
+    let host = fixed.clone().with_active_projects();
+    let primary = start(&host, "same-key")?;
+    let other = call(
+        &host,
+        "run_goal",
+        json!({"workspaceId":second,"goalKey":"same-key","objective":"Check secondary",
+               "scheduledContinuation":"off","acceptanceCriteria":[{"id":"checked","title":"Checked"}]}),
+    )?;
+    let id = &other["goalId"];
+    let checkpoint = json!({"goalId":id,"expectedRevision":0,"currentPhase":"Check",
+                            "summary":"Found project","nextAction":"Verify"});
+    let mut explicit = checkpoint.clone();
+    explicit["workspaceId"] = json!(second);
+    let mut wrong = checkpoint.clone();
+    wrong["workspaceId"] = json!(first);
+    let mut foreign = host.clone();
+    foreign.actor = "other-client";
+    assert!(call(&host, "checkpoint_goal", wrong).is_err());
+    assert!(matches!(
+        call(&fixed, "checkpoint_goal", explicit.clone()),
+        Err(RuntimeError::Denied(_))
+    ));
+    assert!(call(&foreign, "checkpoint_goal", checkpoint.clone()).is_err());
+    active(json!([first]))?;
+    assert!(call(&host, "checkpoint_goal", checkpoint.clone()).is_err());
+    assert!(call(&host, "checkpoint_goal", explicit.clone()).is_err());
+    active(json!([first, second]))?;
+    assert_eq!(call(&host, "checkpoint_goal", checkpoint)?["revision"], 1);
+    explicit["expectedRevision"] = json!(1);
+    let changed = call(&host, "checkpoint_goal", explicit.clone())?;
+    assert_eq!(changed["revision"], 2);
+    assert!(matches!(
+        call(&host, "checkpoint_goal", explicit),
+        Err(RuntimeError::Conflict(_))
+    ));
+    let revised = call(
+        &host,
+        "revise_goal_intent",
+        json!({"workspaceId":second,"goalId":id,"expectedRevision":2,
+               "expectedUserIntentRevision":changed["userIntentRevision"],
+               "steering":"Check the result","userConfirmed":true}),
+    )?;
+    let accepted = call(
+        &host,
+        "update_goal_acceptance",
+        json!({"workspaceId":second,"goalId":id,"expectedRevision":revised["revision"],
+               "updates":[{"criterionId":"checked","status":"completed",
+                           "evidence":[{"kind":"note","value":"Verified secondary"}]}]}),
+    )?;
+    let finished = call(
+        &host,
+        "finish_goal",
+        json!({"workspaceId":second,"goalId":id,"expectedRevision":accepted["revision"],
+               "status":"completed","summary":"Checked project"}),
+    )?;
+    assert_eq!(finished["status"], "completed");
+    assert_eq!(
+        call(&host, "get_goal", json!({"goalId":id}))?["workspaceId"],
+        second
+    );
+    let untouched = call(&host, "get_goal", json!({"goalKey":"same-key"}))?;
+    assert_eq!(untouched["goalId"], primary["goalId"]);
+    assert_eq!(untouched["revision"], 0);
+    Ok(())
+}
+
+#[test]
 fn stale_batch_rolls_back_and_cannot_cancel_live_tasks() -> Result<()> {
     let (_p, _w, host) = fixture()?;
     let one = start(&host, "first")?;
