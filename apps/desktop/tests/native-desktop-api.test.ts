@@ -454,6 +454,28 @@ describe('the original renderer on the Rust desktop host', () => {
     expect(report.checks[1]).toMatchObject({ source: 'dependency', required: false });
   });
 
+  it('connects native Doctor and blocked tools to their matching settings without changing permissions', async () => {
+    const { api } = createNativeDesktopApi(async <T>(command: string) => {
+      if (command === 'desktopView') return { rows: [
+        { title: 'Cloudflare Tunnel', status: 'missing', detail: 'Missing' },
+        { title: 'Verified', status: 'available', detail: 'Ready' },
+      ] } as T;
+      if (command === 'getNativeToolCatalog') return { items: [
+        { name: 'protected', readiness: 'blocked', remediationIds: [] },
+        { name: 'available', readiness: 'ready', remediationIds: [] },
+      ] } as T;
+      throw new Error(command);
+    });
+    for (const locale of ['th', 'en'] as const) {
+      const { catalog, doctor } = await api.recheckToolCatalog({ locale, requirementIds: [] });
+      const lookup = (id: string | undefined): string | undefined => catalog.remediations.find((item) => item.id === id)?.actions.find((a) => a.kind === 'open_settings')?.target;
+      expect(lookup(doctor.checks[0]?.remediationId)).toBe('tunnel');
+      expect(doctor.checks[1]?.remediationId).toBeUndefined();
+      expect(lookup(catalog.items[0]?.remediationIds[0])).toBe('security');
+      expect(catalog.items[1]?.remediationIds).toEqual([]);
+    }
+  });
+
   it('keeps startup usable when backup listing fails and clears the warning after retry', async () => {
     let failed = true;
     const secret = 'do-not-export-this-secret';

@@ -19,6 +19,17 @@ function check(overrides: Partial<DoctorCheck> & Pick<DoctorCheck, 'id' | 'statu
 }
 
 describe('Doctor issue-first repair view', () => {
+  it('also offers Add Project for an empty native profile without a workspace probe', () => {
+    const markup = renderToStaticMarkup(createElement(DoctorPanel, {
+      locale: 'en',
+      needsProject: true,
+      report: { exitCode: 0, checks: [check({ id: 'database', status: 'pass' })] },
+      onRunDoctor: async () => undefined,
+      onOpenProjects: () => undefined,
+    }));
+    expect(markup).toContain('Add Project');
+  });
+
   it('offers Add Project recovery when the workspace check is not ready', () => {
     const markup = renderToStaticMarkup(createElement(DoctorPanel, {
       locale: 'en',

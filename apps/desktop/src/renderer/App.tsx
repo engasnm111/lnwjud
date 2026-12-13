@@ -1406,6 +1406,7 @@ export function App(): ReactElement {
         <DiagnosticsPage locale={locale} workspaceId={selectedWorkspaceId} checks={
           <DoctorPanel
             locale={locale}
+            needsProject={selectedWorkspaceId === null}
             report={doctor}
             remediations={toolCatalog?.remediations ?? []}
             onRunDoctor={runDoctor}

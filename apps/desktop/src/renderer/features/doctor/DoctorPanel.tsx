@@ -7,6 +7,7 @@ import { createTranslator, type Translator } from '../../i18n/index.js';
 interface DoctorPanelProps {
   readonly locale?: UiLocale;
   readonly report: DoctorReport | null;
+  readonly needsProject?: boolean;
   readonly remediations?: readonly ResolvedRemediation[];
   readonly onRunDoctor: () => Promise<void>;
   readonly onRecheck?: (requirementIds: readonly string[]) => Promise<void>;
@@ -25,14 +26,14 @@ function issueRank(check: DoctorCheck): number {
 }
 
 export function DoctorPanel({
-  locale = 'th', report, remediations = [], onRunDoctor, onRecheck, onRemediation, onOpenProjects,
+  locale = 'th', report, needsProject = false, remediations = [], onRunDoctor, onRecheck, onRemediation, onOpenProjects,
 }: DoctorPanelProps): ReactElement {
   const t = createTranslator(locale);
   const checks = [...(report?.checks ?? [])].sort((left, right) => issueRank(left) - issueRank(right) || left.title.localeCompare(right.title));
   const issues = checks.filter((check) => check.status !== 'pass');
   const passed = checks.filter((check) => check.status === 'pass');
   const remediationById = new Map(remediations.map((entry) => [entry.id, entry] as const));
-  const projectSetupRequired = checks.some((check) => ['workspaces', 'registered_workspace', 'active_project'].includes(check.id) && check.status !== 'pass');
+  const projectSetupRequired = needsProject || checks.some((check) => ['workspaces', 'registered_workspace', 'active_project'].includes(check.id) && check.status !== 'pass');
 
   const renderCheck = (check: DoctorCheck): ReactElement => {
     const remediation = check.remediationId === undefined ? undefined : remediationById.get(check.remediationId);
