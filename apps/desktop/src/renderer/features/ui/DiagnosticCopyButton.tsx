@@ -8,19 +8,31 @@ export function DiagnosticCopyButton(props: {
   readonly label: string;
   readonly copiedLabel: string;
   readonly errorLabel: string;
-  readonly onError?: (message: string) => void;
+  /** The source snapshot when details also include fields added during render. */
+  readonly snapshot?: object;
 }): ReactElement {
-  const [copied, setCopied] = useState(false);
+  const source = props.snapshot ?? props.details;
+  const [feedback, setFeedback] = useState<{
+    source: unknown;
+    status: 'pending' | 'copied' | 'failed';
+  } | null>(null);
+  const status = feedback?.source === source ? feedback?.status : undefined;
   async function copy(): Promise<void> {
+    const request = { source, status: 'pending' } as const;
+    setFeedback(request);
+    let copied = false;
     try {
-      if (!await copyTextToClipboard(diagnosticCopyJson(props.details))) throw new Error(props.errorLabel);
-      setCopied(true);
-    } catch (cause: unknown) {
-      setCopied(false);
-      props.onError?.(cause instanceof Error ? cause.message : String(cause));
+      copied = await copyTextToClipboard(diagnosticCopyJson(props.details));
+    } catch {
+      // Use the localized message without exposing any diagnostic content.
     }
+    setFeedback(current => current === request ? { source, status: copied ? 'copied' : 'failed' } : current);
   }
-  return <ActionButton type="button" className="diagnostics-copy-action" onClick={() => { void copy(); }}>
-    {copied ? props.copiedLabel : props.label}
-  </ActionButton>;
+  return <>
+    <ActionButton type="button" className="diagnostics-copy-action" disabled={status === 'pending'}
+      onClick={() => { void copy(); }}>
+      {status === 'copied' ? props.copiedLabel : props.label}
+    </ActionButton>
+    {status === 'failed' ? <span role="alert">{props.errorLabel}</span> : null}
+  </>;
 }

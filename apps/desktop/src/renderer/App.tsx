@@ -375,7 +375,7 @@ export function App(): ReactElement {
       // Its MCP state must not replace the result of the user's action.
       if (mcpDashboardStateRef.current.isCurrent(mcpStatusRevision)) {
         setDashboard((previous) => {
-          if (previous === null || workLogRevision === workLogRevisionRef.current) return dashboardResult.value;
+          if (previous === null || previous.selectedWorkspace?.id !== dashboardResult.value.selectedWorkspace?.id || workLogRevision === workLogRevisionRef.current) return dashboardResult.value;
           return { ...dashboardResult.value, workLog: previous.workLog, inFlight: previous.inFlight, ...(previous.workLogSessions === undefined ? {} : { workLogSessions: previous.workLogSessions }) };
         });
         // A language switch the operator just made is newer than the locale
@@ -703,7 +703,7 @@ export function App(): ReactElement {
       await runDoctor();
       return true;
     } catch (cause: unknown) {
-      reportError(errorMessage(cause, t('error.workspaceAdd')));
+      if (!(cause instanceof DOMException && cause.name === 'AbortError')) reportError(errorMessage(cause, t('error.workspaceAdd')));
       return false;
     }
   }
@@ -1261,6 +1261,12 @@ export function App(): ReactElement {
         onDismiss={clearError}
         onOpenReleases={openReleasesPage}
       />
+      {!dashboard.unavailableSources?.length ? null : (
+        <div className="status-banner warning" role="alert">
+          {t('dashboard.unavailable', { sources: dashboard.unavailableSources.map((source) => t(`dashboard.${source}`)).join(', ') })}
+          <button type="button" onClick={() => { void refresh(); }}>{t('action.retry')}</button>
+        </div>
+      )}
       {portableNotice === null ? null : <div className="status-banner ok" role="status">{portableNotice}</div>}
       {screen === 'home' ? (
         <ControlCenterPage
@@ -1314,8 +1320,9 @@ export function App(): ReactElement {
           onResetAvailability={resetToolAvailability}
         />
       ) : null}
-      {screen === 'git' ? (
+      {screen === 'git' && !dashboard.unavailableSources?.includes('git') ? (
         <GitPage
+          key={dashboard.selectedWorkspace?.id}
           locale={locale}
           gitSummary={dashboard.gitSummary}
           selectedWorkspace={dashboard.selectedWorkspace}
@@ -1324,7 +1331,7 @@ export function App(): ReactElement {
           onRefresh={refresh}
         />
       ) : null}
-      {screen === 'worklog' ? (
+      {screen === 'worklog' && !dashboard.unavailableSources?.includes('activity') ? (
         <WorkLogPage locale={locale} dashboard={dashboard} workspaces={workspaces} onClearWorkLog={clearWorkLog} onExportWorkLog={exportWorkLog} onLoadSessionHistory={loadLogSessionHistory} />
       ) : null}
       {screen === 'live' ? (
@@ -1393,7 +1400,7 @@ export function App(): ReactElement {
         />
       ) : null}
       {screen === 'workflows' ? (
-        <WorkflowsPage locale={locale} workspaceId={selectedWorkspaceId} workspacePath={dashboard?.selectedWorkspace?.rootPath ?? null} />
+        <WorkflowsPage locale={locale} codexEnabled={dashboard.settings.codexToolsEnabled} workspaceId={selectedWorkspaceId} workspacePath={dashboard?.selectedWorkspace?.rootPath ?? null} />
       ) : null}
       {screen === 'doctor' ? (
         <DiagnosticsPage locale={locale} workspaceId={selectedWorkspaceId} checks={

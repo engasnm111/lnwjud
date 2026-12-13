@@ -77,7 +77,7 @@ impl Gateway {
             active: AtomicBool::new(false),
             pending: Mutex::new(BTreeMap::new()),
         });
-        let host = host.with_stateless_scope();
+        let host = host.with_transport("external_mcp").with_stateless_scope();
         let service = StreamableHttpService::new(
             move || Ok(host.clone().with_new_session()),
             Arc::new(LocalSessionManager::default()),

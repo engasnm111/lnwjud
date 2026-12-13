@@ -13,6 +13,9 @@ use uuid::Uuid;
 use crate::{Result, RuntimeError};
 
 const RECENT_LIMIT: usize = 80;
+// A polling Desktop can consume several pages in one pass. Retain that
+// entire window independently of the short recent-activity summary.
+pub(crate) const LIVE_LOG_CAPACITY: usize = 1100;
 const HISTORY_LIMIT: usize = 500;
 
 #[derive(Clone)]
@@ -42,7 +45,7 @@ pub(crate) struct ActivityTracker {
 
 impl Default for ActivityTracker {
     fn default() -> Self {
-        let (updates, _) = broadcast::channel(RECENT_LIMIT);
+        let (updates, _) = broadcast::channel(LIVE_LOG_CAPACITY);
         Self {
             observations: Mutex::default(),
             updates,

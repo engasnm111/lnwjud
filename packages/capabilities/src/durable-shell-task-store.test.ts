@@ -14,9 +14,20 @@ import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import type { PosixProcessGroupObservation } from '@lnwjud/process';
 
+// Assertions below only need paths. Spying on readFile's return value also
+// retains every resolved helper executable buffer until the mock is cleared.
+const recordReadPath = vi.hoisted(() => vi.fn<(file: unknown) => void>());
+
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, open: vi.fn(actual.open), readFile: vi.fn(actual.readFile) };
+  return {
+    ...actual,
+    open: vi.fn(actual.open),
+    readFile(...args: Parameters<typeof actual.readFile>): ReturnType<typeof actual.readFile> {
+      recordReadPath(args[0]);
+      return actual.readFile(...args);
+    },
+  };
 });
 
 const temporaryRoots: string[] = [];
@@ -964,7 +975,7 @@ describe('durable shell background tasks', () => {
     const historicalOutputPath = path.join(historicalDirectory, 'stdout.log');
     await writeFile(historicalOutputPath, Buffer.alloc(2 * 1024 * 1024, 0x61));
 
-    vi.mocked(readFile).mockClear();
+    recordReadPath.mockClear();
     const store = new DurableShellTaskStore(taskStateDirectory);
     const owner = { clientId: 'chatgpt', sessionId: 'session-a', workspaceId: 'workspace-a' };
     const launched = await store.launch({
@@ -980,7 +991,7 @@ describe('durable shell background tasks', () => {
     });
     expect(launched.ok).toBe(true);
 
-    const historicalOutputReads = vi.mocked(readFile).mock.calls.filter(
+    const historicalOutputReads = recordReadPath.mock.calls.filter(
       ([filename]) => String(filename) === historicalOutputPath,
     );
     expect(historicalOutputReads).toEqual([]);
@@ -1048,12 +1059,12 @@ describe('durable shell background tasks', () => {
     terminalSidecars.add(path.join(terminalDirectory, 'task.json'));
     terminalSidecars.add(path.join(terminalDirectory, 'worker.pid'));
     terminalSidecars.add(path.join(terminalDirectory, 'worker.started'));
-    vi.mocked(readFile).mockClear();
+    recordReadPath.mockClear();
 
     const replacementStore = new DurableShellTaskStore(taskStateDirectory);
     const second = await replacementStore.launch({ taskId: secondId, ...request });
     expect(second.ok).toBe(true);
-    const terminalReads = vi.mocked(readFile).mock.calls.filter(
+    const terminalReads = recordReadPath.mock.calls.filter(
       ([filename]) => terminalSidecars.has(String(filename)),
     );
     expect(terminalReads).toEqual([]);
@@ -1098,13 +1109,13 @@ describe('durable shell background tasks', () => {
     });
     if (!first.ok || first.value.nextCursor === undefined) return;
 
-    vi.mocked(readFile).mockClear();
+    recordReadPath.mockClear();
     const second = await store.listPage(ownerA, 3, first.value.nextCursor);
     expect(second).toMatchObject({
       ok: true,
       value: { tasks: [{ task_id: 'history-13' }, { task_id: 'history-11' }, { task_id: 'history-09' }] },
     });
-    const metadataReads = vi.mocked(readFile).mock.calls.filter(
+    const metadataReads = recordReadPath.mock.calls.filter(
       ([filename]) => String(filename).endsWith(`${path.sep}task.json`),
     );
     expect(metadataReads).toHaveLength(3);
@@ -1133,7 +1144,7 @@ describe('durable shell background tasks', () => {
     const outputPath = path.join(taskDirectory, 'stdout.log');
     await writeFile(outputPath, Buffer.alloc(2 * 1024 * 1024, 0x63));
 
-    vi.mocked(readFile).mockClear();
+    recordReadPath.mockClear();
     const store = new DurableShellTaskStore(taskStateDirectory);
     const listed = await store.list();
     expect(listed).toEqual([expect.objectContaining({ task_id: taskId, state: 'completed', durable: true })]);
@@ -1163,11 +1174,11 @@ describe('durable shell background tasks', () => {
     const legacyOutputPath = path.join(taskDirectory, 'stdout.log');
     await writeFile(legacyOutputPath, Buffer.alloc(2 * 1024 * 1024, 0x62));
 
-    vi.mocked(readFile).mockClear();
+    recordReadPath.mockClear();
     const store = new DurableShellTaskStore(taskStateDirectory);
     const snapshot = await store.snapshot(taskId);
     expect(snapshot).toMatchObject({ ok: true, value: { stdout: 'b'.repeat(1024) } });
-    const wholeFileReads = vi.mocked(readFile).mock.calls.filter(
+    const wholeFileReads = recordReadPath.mock.calls.filter(
       ([filename]) => String(filename) === legacyOutputPath,
     );
     expect(wholeFileReads).toEqual([]);

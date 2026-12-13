@@ -122,13 +122,13 @@ describe('mutation safety UI contract', () => {
     expect(markup).toMatch(/<button(?![^>]*disabled="")[^>]*>Stop Tunnel<\/button>/);
   });
 
-  it('renders the actual 6.0.8 application version', () => {
-    expect(APP_VERSION).toBe('6.0.8');
+  it('renders the actual 6.0.9 application version', () => {
+    expect(APP_VERSION).toBe('6.0.9');
     const markup = renderToStaticMarkup(createElement(AppShell, {
       locale: 'en', appVersion: APP_VERSION, hostPlatform: 'win32', mcpRunning: false, desktopFullBypassOn: false, stdioFullBypassOn: false, updateStatus: null, screen: 'settings',
       onNavigate: () => undefined, onLocaleChange: () => undefined, onUpdateAction: () => undefined, children: createElement('div'),
     }));
-    expect(markup).toContain('v6.0.8');
+    expect(markup).toContain('v6.0.9');
     expect(markup).toContain('data-host-platform="win32"');
   });
 
@@ -137,13 +137,18 @@ describe('mutation safety UI contract', () => {
     expect(markup).toContain('class="inline-actions factory-reset-actions"');
   });
 
-  it('labels the sidebar runtime as Desktop Agent and keeps the OS suffix cross-platform', () => {
+  it.each([
+    ['en', true, 'MCP listening'], ['en', false, 'MCP stopped'],
+    ['th', true, 'MCP พร้อมรับคำขอ'], ['th', false, 'MCP หยุดอยู่'],
+  ] as const)('shows the Desktop Agent platform and the same listener state in both bars (%s, running %s)', (locale, mcpRunning, expected) => {
     const markup = renderToStaticMarkup(createElement(AppShell, {
-      locale: 'en', appVersion: APP_VERSION, hostPlatform: 'win32', mcpRunning: true, desktopFullBypassOn: false, stdioFullBypassOn: false, updateStatus: null, screen: 'home',
+      locale, appVersion: APP_VERSION, hostPlatform: 'win32', mcpRunning, desktopFullBypassOn: false, stdioFullBypassOn: false, updateStatus: null, screen: 'home',
       onNavigate: () => undefined, onLocaleChange: () => undefined, onUpdateAction: () => undefined, children: createElement('div'),
     }));
     expect(markup).toMatch(/Desktop Agent · (Windows|macOS|Linux|Desktop)/);
-    expect(markup).toContain('Connected');
+    expect(markup.split(expected)).toHaveLength(3);
+    expect(markup).not.toContain('>Connected<');
+    expect(markup).not.toContain('>เชื่อมต่อแล้ว<');
     expect(markup).not.toContain('Native Desktop');
   });
 

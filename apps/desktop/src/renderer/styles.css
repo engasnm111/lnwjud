@@ -3768,3 +3768,15 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 .git-tree-file-row .git-file-stats { min-width:0; }
 @media (max-width:760px) { .git-tree-file-row .git-file-stats { display:none; } .git-tree-diff-label { font-size:10px; } }
 .diff-hunk-header { font-family:var(--font-mono); }
+.workflow-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.workflow-preview summary { cursor: pointer; font-weight: 600; }
+.workflow-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22rem; overflow: auto; padding: 14px; border: 1px solid var(--border-subtle); border-radius: 8px; font-size: .9rem; }
+.app-confirm-dialog p { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.workflow-result, .workflow-ai-result { display: grid; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+.workflow-ai-result { padding-block-start: 12px; border-block-start: 1px solid var(--border-subtle); }
+.workflow-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(130px,1fr)); gap: 10px; margin: 0; }
+.workflow-metrics > div { padding: 12px; border: 1px solid var(--border-subtle); border-radius: 10px; }
+.workflow-metrics dd { margin: 6px 0 0; font-size: 1.45rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.workflow-review-choice { display: flex; gap: 10px; align-items: center; cursor: pointer; }
+.workflow-review-choice input { width: 18px; height: 18px; }

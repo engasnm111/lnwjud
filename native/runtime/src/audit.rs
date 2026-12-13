@@ -51,13 +51,8 @@ pub(crate) fn begin(
     goal_id: Option<&str>,
     arguments: &serde_json::Map<String, Value>,
     session_id: &str,
-    actor: &str,
+    transport: &'static str,
 ) -> Result<CallObservation> {
-    let transport = if actor == crate::profile_ipc::STDIO_ACTOR {
-        "local_stdio"
-    } else {
-        "unknown"
-    };
     let mut metadata = json!({
         "toolName": tool_name,
         "callId": call_id,

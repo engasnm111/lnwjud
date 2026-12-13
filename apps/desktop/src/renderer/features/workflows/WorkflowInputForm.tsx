@@ -1,5 +1,6 @@
 import { ActionButton, FormInput, FormField } from '../ui/UiPrimitives.js';
-import { useEffect, useState, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { confirmAction } from '../../confirm-action.js';
 import type { UiLocale, WorkflowChoicesResult, WorkflowTemplate } from '@lnwjud/ipc-contracts';
 import { SearchableSelect } from '../../components/ui/SearchableSelect.js';
 import { v580Strings, workflowLocalized } from '../../i18n/v580-copy.js';
@@ -29,6 +30,11 @@ export function WorkflowInputForm(props: {
   const [manualFields,setManualFields] = useState<ReadonlySet<string>>(new Set());
   const inputPath = props.values.inputPath ?? '';
   const templatePath = props.values.templatePath ?? '';
+  const generation = useRef(0);
+  useEffect(() => {
+    setBrowsing(null); setGenerating(false);
+    return (): void => { generation.current += 1; };
+  }, [props.workspaceId, props.template.id, props.values, reportSheet]);
 
   useEffect(() => {
     let live = true;
@@ -93,7 +99,10 @@ export function WorkflowInputForm(props: {
 
   function change(key:string,value:string):void {
     const next:Record<string,string>={...props.values,[key]:value};
-    if(key==='inputPath') {next.sheet='';next.keyColumns='';if(props.template.id==='template-report')next.outputPath='';}
+    if(key==='inputPath') {
+      if(props.template.id==='template-report'){next.outputPath='';next.mappingPath='';}
+      else {next.sheet='';next.keyColumns='';}
+    }
     if(key==='templatePath') next.mappingPath='';
     if(key==='sheet' && inputInfo) {
       const cols=inputInfo.sheets.find(sheet=>sheet.name===value)?.columns ?? [];
@@ -104,21 +113,25 @@ export function WorkflowInputForm(props: {
 
   async function browse(key:string):Promise<void> {
     if(browsing) return;
+    const request = generation.current;
     setBrowsing(key);setError(null);
     try {
       const selected=await window.lnwjud.chooseWorkflowDataFile();
-      if(selected.filePath) change(key,selected.filePath);
-    } catch(cause) {setError(String(cause));}
-    finally {setBrowsing(null);}
+      if(request===generation.current && selected.filePath) change(key,selected.filePath);
+    } catch(cause) {if(request===generation.current)setError(String(cause));}
+    finally {if(request===generation.current)setBrowsing(null);}
   }
   async function generateMapping():Promise<void> {
-    if(!props.workspaceId || !templatePath || !reportSheet || generating)return;
+    if(!props.workspaceId || !templatePath || !inputPath || !reportSheet || generating)return;
+    const request = generation.current;
     setGenerating(true);setError(null);
     try {
-      const result=await window.lnwjud.generateWorkflowMapping({workspaceId:props.workspaceId,templatePath,sheet:reportSheet});
-      change('mappingPath',result.filePath);
-    } catch(cause) {setError(String(cause));}
-    finally {setGenerating(false);}
+      const columns = inputInfo?.sheets[0]?.columns.join(', ') ?? '';
+      if(!await confirmAction([copy.mappingHelp,inputPath,templatePath,reportSheet,columns].join('\n'),props.locale) || request!==generation.current)return;
+      const result=await window.lnwjud.generateWorkflowMapping({workspaceId:props.workspaceId,templatePath,inputPath,sheet:reportSheet,userConfirmed:true});
+      if(request===generation.current)change('mappingPath',result.filePath);
+    } catch(cause) {if(request===generation.current)setError(String(cause));}
+    finally {if(request===generation.current)setGenerating(false);}
   }
   function choices(key:string):readonly Choice[] {
     if(key==='sheet')return inputInfo?.sheets.map(sheet=>({value:sheet.name,label:sheet.name})) ?? [];
@@ -185,7 +198,7 @@ export function WorkflowInputForm(props: {
               <SearchableSelect label={copy.reportSheet} value={reportSheet} disabled={props.disabled}
                 options={templateInfo.sheets.map(sheet=>({value:sheet.name,label:sheet.name}))}
                 onChange={setReportSheet}/>
-              <ActionButton type="button" disabled={props.disabled||generating||!reportSheet}
+              <ActionButton type="button" disabled={props.disabled||generating||!reportSheet||!inputInfo}
                 onClick={()=>{void generateMapping();}}>{generating?'…':copy.generateMapping}</ActionButton>
             </div>:<p className="hint">{copy.chooseTemplateFirst}</p>}
             <p className="hint">{copy.mappingHelp}</p>

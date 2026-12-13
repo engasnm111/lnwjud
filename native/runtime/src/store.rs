@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{Result, RuntimeError, activity::ActivityTracker};
 
 pub(crate) const APPLICATION_ID: i64 = 0x4c4e_574a;
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 pub(crate) const DATABASE_NAME: &str = "lnwjud.sqlite";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -86,7 +86,7 @@ impl Store {
         let connection = self.connection()?;
         let mut statement = connection.prepare_cached(
             "SELECT id, display_name, root_path, real_root_path, created_at
-             FROM workspaces WHERE archived_at IS NULL ORDER BY created_at, id",
+             FROM registered_workspaces WHERE archived_at IS NULL ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([], decode_workspace)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -191,12 +191,21 @@ pub(crate) fn register_workspace_from(
     root: &Path,
     canonical: &Path,
 ) -> Result<WorkspaceRegistration> {
+    register_project(connection, root, canonical, None)
+}
+
+pub(crate) fn register_project(
+    connection: &Connection,
+    root: &Path,
+    canonical: &Path,
+    confirmation: Option<&str>,
+) -> Result<WorkspaceRegistration> {
     let root = workspace_path_text(root)?;
     let canonical = workspace_path_text(canonical)?;
     let previous = connection
         .query_row(
             "SELECT id, display_name, root_path, real_root_path, created_at, archived_at
-             FROM workspaces WHERE root_path = ?1 OR root_path = ?2 OR real_root_path = ?2
+             FROM registered_workspaces WHERE root_path = ?1 OR root_path = ?2 OR real_root_path = ?2
                 OR (?3 AND (root_path = ?1 COLLATE NOCASE OR root_path = ?2 COLLATE NOCASE
                     OR real_root_path = ?2 COLLATE NOCASE))
              ORDER BY root_path <> ?1, root_path <> ?2, archived_at IS NOT NULL, created_at, id
@@ -206,6 +215,11 @@ pub(crate) fn register_workspace_from(
         )
         .optional()?;
     if let Some(previous) = previous {
+        if confirmation.is_some() {
+            return Err(RuntimeError::Conflict(
+                "Project registration changed. Try again.".into(),
+            ));
+        }
         if !same_workspace_path(&previous.workspace.real_root_path, Path::new(canonical)) {
             return Err(RuntimeError::Conflict(
                 "The registered workspace now resolves to a different directory".to_owned(),
@@ -214,6 +228,13 @@ pub(crate) fn register_workspace_from(
         return Ok(previous);
     }
 
+    let identity = directory_identity(Path::new(canonical));
+    let removed = removed_registration(connection, root, canonical, identity.as_deref())?;
+    if removed.as_ref().map(|r| r.confirmation.as_str()) != confirmation {
+        return Err(RuntimeError::Conflict(
+            "This project was removed. Confirm registration again in Desktop.".into(),
+        ));
+    }
     let display_name = Path::new(root)
         .file_name()
         .and_then(|entry| entry.to_str())
@@ -224,7 +245,99 @@ pub(crate) fn register_workspace_from(
          VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
         params![id, display_name, root, canonical],
     )?;
+    connection.execute(
+        "INSERT INTO native_registrations(workspace_id, directory_identity) VALUES (?1, ?2)",
+        params![id, identity],
+    )?;
+    if let Some(removed) = removed.filter(|r| r.link_history) {
+        connection.execute(
+            "UPDATE native_registrations SET linked_to = ?1 WHERE workspace_id = ?2 AND removed_at IS NOT NULL",
+            params![id, removed.id],
+        )?;
+    }
     workspace_registration(connection, &id)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemovedRegistration {
+    #[serde(skip)]
+    id: String,
+    pub confirmation: String,
+    pub link_history: bool,
+}
+
+pub(crate) fn removed_registration(
+    db: &Connection,
+    root: &str,
+    canonical: &str,
+    identity: Option<&str>,
+) -> Result<Option<RemovedRegistration>> {
+    use sha2::{Digest, Sha256};
+    let found = db.query_row(
+        "SELECT w.id, w.real_root_path, r.directory_identity FROM native_registrations r
+         JOIN workspaces w ON w.id = r.workspace_id
+         WHERE r.removed_at IS NOT NULL AND r.linked_to IS NULL
+         AND (r.original_root = ?1 OR w.real_root_path = ?2 OR
+              (?3 AND (r.original_root = ?1 COLLATE NOCASE OR w.real_root_path = ?2 COLLATE NOCASE)))
+         AND NOT EXISTS (SELECT 1 FROM registered_workspaces WHERE real_root_path = ?2)
+         ORDER BY r.removed_at DESC, r.rowid DESC LIMIT 1",
+        params![root, canonical, cfg!(windows)],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+    ).optional()?;
+    Ok(found.map(|(id, path, previous)| {
+        let link_history =
+            identity.is_some() && previous.as_deref() == identity && path == canonical;
+        let binding = format!("{id}\0{root}\0{canonical}\0{identity:?}\0{link_history}");
+        RemovedRegistration {
+            id,
+            link_history,
+            confirmation: hex::encode(Sha256::digest(binding.as_bytes())),
+        }
+    }))
+}
+
+#[cfg(unix)]
+pub(crate) fn directory_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    let created = meta
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    meta.is_dir()
+        .then(|| format!("{}:{}:{}", meta.dev(), meta.ino(), created.as_nanos()))
+}
+
+#[cfg(windows)]
+pub(crate) fn directory_identity(path: &Path) -> Option<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_dir() {
+        return None;
+    }
+    // SAFETY: file owns a live handle and info points to writable output storage.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some(format!(
+        "{}:{}:{}:{}:{}",
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime,
+        info.ftCreationTime.dwLowDateTime
+    ))
 }
 
 pub(crate) fn workspace_registration(
@@ -234,7 +347,7 @@ pub(crate) fn workspace_registration(
     connection
         .query_row(
             "SELECT id, display_name, root_path, real_root_path, created_at, archived_at
-             FROM workspaces WHERE id = ?1",
+             FROM registered_workspaces WHERE id = ?1",
             [id],
             decode_registration,
         )
@@ -247,7 +360,7 @@ pub(crate) fn workspace_registrations(
 ) -> Result<Vec<WorkspaceRegistration>> {
     let mut query = connection.prepare_cached(
         "SELECT id, display_name, root_path, real_root_path, created_at, archived_at
-         FROM workspaces ORDER BY created_at, id",
+         FROM registered_workspaces ORDER BY created_at, id",
     )?;
     let rows = query.query_map([], decode_registration)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -298,7 +411,7 @@ fn initialize(connection: &mut Connection) -> Result<()> {
         crate::goals::prepare_schema(&transaction)?;
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    } else if application_id == APPLICATION_ID && matches!(version, 1 | 2) {
+    } else if application_id == APPLICATION_ID && (1..SCHEMA_VERSION).contains(&version) {
         crate::goals::prepare_schema(&transaction)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else if application_id != APPLICATION_ID || version != SCHEMA_VERSION {
@@ -306,8 +419,10 @@ fn initialize(connection: &mut Connection) -> Result<()> {
             "This profile uses an unsupported database format".to_owned(),
         ));
     }
+    transaction.execute_batch(include_str!("registrations.sql"))?;
     crate::file_edit::prepare_schema(&transaction)?;
     crate::jobs::prepare_schema(&transaction)?;
+    crate::workflows::runs::prepare_schema(&transaction)?;
     crate::migration::retire_writer_state(&transaction)?;
     crate::audit::prepare_schema(&transaction)?;
     transaction.commit()?;

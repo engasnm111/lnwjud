@@ -8,13 +8,12 @@ use uuid::Uuid;
 
 use crate::{
     Result, RuntimeError,
-    activity::Activity,
+    activity::{Activity, LIVE_LOG_CAPACITY as MAX_LINES},
     desktop_views::{legacy_work_log, legacy_work_log_sessions, native_work_log},
     store::Store,
     tunnel_service::TunnelPhase,
 };
 
-const MAX_LINES: usize = 1100;
 const MAX_SEEN: usize = 4096;
 const MAX_HISTORY: u16 = 500;
 const MAX_EXPORT_LINES: usize = 1000;
@@ -59,6 +58,7 @@ pub(super) struct LiveLogs {
     seen_order: VecDeque<String>,
     next_id: u64,
     session_id: String,
+    epoch: String,
     tunnel_phase: Option<TunnelPhase>,
     updates: Option<Receiver<Activity>>,
 }
@@ -71,6 +71,7 @@ impl Default for LiveLogs {
             seen_order: VecDeque::new(),
             next_id: 1,
             session_id: Uuid::new_v4().to_string(),
+            epoch: Uuid::new_v4().to_string(),
             tunnel_phase: None,
             updates: None,
         }
@@ -95,6 +96,7 @@ impl LiveLogs {
         store: &Store,
         tunnel: Option<TunnelPhase>,
         after_id: Option<u64>,
+        epoch: Option<&str>,
     ) -> Result<Value> {
         let entries = self.runtime_entries(store)?;
         self.record_work_log(entries);
@@ -107,7 +109,17 @@ impl LiveLogs {
         // incremental read returned nothing at all and every line the new
         // process went on to emit stayed below the cursor, so the client
         // silently lost the whole stream from a replaced runtime.
-        let stale_cursor = after_id.is_some_and(|after| after >= self.next_id);
+        // A restarted or cleared stream can already contain more lines than
+        // the prior one. A numeric cursor alone cannot distinguish that case.
+        let stale_cursor = epoch.is_some_and(|prior| prior != self.epoch)
+            || after_id.is_some_and(|after| {
+                after >= self.next_id
+                    || (after > 0
+                        && self
+                            .lines
+                            .front()
+                            .is_some_and(|first| after.saturating_add(1) < first.id))
+            });
         let mut lines: Vec<&Line> = Vec::new();
         match after_id {
             Some(after) if !stale_cursor => lines.extend(
@@ -116,13 +128,14 @@ impl LiveLogs {
                     .filter(|line| line.id > after)
                     .take(MAX_LOG_EVENTS),
             ),
+            _ if stale_cursor => lines.extend(self.lines.iter().take(MAX_LOG_EVENTS)),
             _ => lines.extend(
                 self.lines
                     .iter()
                     .skip(self.lines.len().saturating_sub(MAX_LOG_EVENTS)),
             ),
         }
-        let mut payload = json!({ "lines": lines });
+        let mut payload = json!({ "lines": lines, "epoch":self.epoch });
         if stale_cursor {
             payload["reset"] = Value::Bool(true);
         }
@@ -132,10 +145,15 @@ impl LiveLogs {
     fn runtime_entries(&mut self, store: &Store) -> Result<Vec<Value>> {
         if let Some(updates) = self.updates.as_mut() {
             let mut entries = Vec::new();
-            for _ in 0..MAX_LINES {
+            // Tokio rounds the broadcast ring up to a power of two. Drain
+            // one full ring plus a possible lag notification, even if more
+            // calls arrive while we are taking this snapshot.
+            for _ in 0..=MAX_LINES.next_power_of_two() {
                 match updates.try_recv() {
                     Ok(entry) => entries.push(native_work_log(&entry)),
-                    Err(TryRecvError::Lagged(_)) => continue,
+                    Err(TryRecvError::Lagged(_)) => {
+                        self.epoch = Uuid::new_v4().to_string();
+                    }
                     Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                 }
             }
@@ -192,6 +210,7 @@ impl LiveLogs {
         }
         Ok(json!({
             "lines": self.lines,
+            "epoch":self.epoch,
             "sessions": sessions,
             "tunnelLogPath": null,
             // The "waiting for the tunnel log" hint is only true until the
@@ -240,8 +259,12 @@ impl LiveLogs {
         session: Option<&str>,
     ) -> Result<Value> {
         validate_scope(workspace, session)?;
+        let count = self.lines.len();
         self.lines
             .retain(|line| !matches_scope(line, source, workspace, session));
+        if count != self.lines.len() {
+            self.epoch = Uuid::new_v4().to_string();
+        }
         Ok(json!({ "cleared": true }))
     }
 
@@ -582,7 +605,7 @@ mod tests {
                 "native-test-session",
             )
             .finish("SUCCESS");
-        let updates = logs.events(&store, Some(TunnelPhase::Connected), cursor)?;
+        let updates = logs.events(&store, Some(TunnelPhase::Connected), cursor, None)?;
         let updates = updates["lines"].as_array().expect("incremental logs");
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0]["correlation"]["phase"], "started");
@@ -641,6 +664,51 @@ mod tests {
     }
 
     #[test]
+    fn live_log_preserves_bursts_and_resets_a_lagging_reader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let mut logs = LiveLogs::default();
+        logs.observe(&store, None)?;
+        let epoch = logs.epoch.clone();
+        let record = |n: u128| {
+            let id = Uuid::from_u128(n).to_string();
+            store
+                .activity
+                .begin("workspace", "git_status", &id, "session")
+                .finish("SUCCESS");
+        };
+        for n in 1..=305 {
+            record(n);
+        }
+        logs.observe(&store, None)?;
+        assert_eq!(logs.lines.len(), 610);
+        let mut ids = Vec::new();
+        for size in [256, 256, 98, 0] {
+            let page = logs.events(&store, None, Some(*ids.last().unwrap_or(&0)), Some(&epoch))?;
+            assert!(page.get("reset").is_none());
+            let lines = page["lines"].as_array().unwrap();
+            assert_eq!(lines.len(), size);
+            ids.extend(lines.iter().map(|line| line["id"].as_u64().unwrap()));
+        }
+        assert_eq!(ids, (1..=610).collect::<Vec<_>>());
+        for n in 306..=1800 {
+            record(n);
+        }
+        let replay = logs.events(&store, None, Some(610), Some(&epoch))?;
+        assert_eq!(replay["reset"], true);
+        assert_eq!(logs.lines.len(), MAX_LINES);
+        assert_eq!(replay["lines"][0]["id"], logs.lines.front().unwrap().id);
+        assert!(
+            logs.lines.iter().any(|line| line
+                .correlation
+                .as_ref()
+                .is_some_and(|c| c["callId"] == Uuid::from_u128(1800).to_string()
+                    && c["phase"] == "completed"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stale_log_cursor_reports_a_reset_and_replays_the_current_epoch() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path())?;
@@ -659,20 +727,32 @@ mod tests {
         let last_id = logs.next_id - 1;
 
         // The renderer that just polled is still up to date with this process.
-        let current = logs.events(&store, None, Some(last_id))?;
+        let current = logs.events(&store, None, Some(last_id), None)?;
         assert!(current.get("reset").is_none());
         assert!(current["lines"].as_array().expect("log payload").is_empty());
 
+        let prior = logs.epoch.clone();
+        assert_eq!(
+            logs.events(&store, None, Some(1), Some("older-runtime"))?["reset"],
+            true
+        );
+        logs.clear(Source::Process, None, None)?;
+        assert_eq!(logs.epoch, prior);
         // A cursor at or past the next ID cannot come from this process, whose
         // IDs restart at 1. Treating it as a normal incremental read returned
         // an empty page forever, so the client never saw another line.
         for cursor in [logs.next_id, logs.next_id + 41] {
-            let payload = logs.events(&store, None, Some(cursor))?;
+            let payload = logs.events(&store, None, Some(cursor), None)?;
             assert_eq!(payload["reset"], true, "cursor {cursor}");
             let lines = payload["lines"].as_array().expect("reset payload");
             assert_eq!(lines.len(), 2);
             assert_eq!(lines[1]["id"], last_id);
         }
+        logs.clear(Source::Mcp, None, None)?;
+        assert_eq!(
+            logs.events(&store, None, Some(last_id), Some(&prior))?["reset"],
+            true
+        );
         Ok(())
     }
 }

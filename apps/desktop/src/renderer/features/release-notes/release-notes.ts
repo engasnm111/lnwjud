@@ -7,6 +7,7 @@ import patch604Release from './v6.0.4.json' with { type: 'json' };
 import patch605Release from './v6.0.5.json' with { type: 'json' };
 import patch606Release from './v6.0.6.json' with { type: 'json' };
 import patch607Release from './v6.0.7.json' with { type: 'json' };
+import patch609Release from './v6.0.9.json' with { type: 'json' };
 import patch608Release from './v6.0.8.json' with { type: 'json' };
 
 export interface ReleaseNoteItem {
@@ -106,6 +107,19 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 ];
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch609Release.version, categories: [
+    { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
+      { id: 'native-workflows-609', titleKey: 'whatsNew.609.workflows.title', descriptionKey: 'whatsNew.609.workflows.description', badge: 'new' },
+      { id: 'native-doctor-609', titleKey: 'whatsNew.609.doctor.title', descriptionKey: 'whatsNew.609.doctor.description', badge: 'improved' },
+      { id: 'native-status-609', titleKey: 'whatsNew.609.status.title', descriptionKey: 'whatsNew.609.status.description', badge: 'fixed' },
+    ] },
+    { id: 'safety', titleKey: 'whatsNew.category.safety', items: [
+      { id: 'native-projects-609', titleKey: 'whatsNew.609.projects.title', descriptionKey: 'whatsNew.609.projects.description', badge: 'fixed' },
+    ] },
+    { id: 'office', titleKey: 'whatsNew.category.office', items: [
+      { id: 'native-office-609', titleKey: 'whatsNew.609.office.title', descriptionKey: 'whatsNew.609.office.description', badge: 'new' },
+    ] },
+  ] },
   { version: patch608Release.version, categories: [
     { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
       { id: 'native-live-processes', titleKey: 'whatsNew.608.liveProcesses.title', descriptionKey: 'whatsNew.608.liveProcesses.description', badge: 'new' },

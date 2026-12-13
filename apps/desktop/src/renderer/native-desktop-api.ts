@@ -29,7 +29,7 @@ export type NativeDesktopRequest = <T>(command: string, fields?: RequestFields) 
  * `getLogEvents` answers with the incremental page and, when the request's
  * cursor belongs to a replaced runtime, `reset: true` to say the IDs restarted.
  */
-type LogEventsPage = Pick<LogSnapshot, 'lines'> & { readonly reset?: boolean };
+type LogEventsPage = Pick<LogSnapshot, 'lines'> & { readonly reset?: boolean; readonly epoch?: string };
 
 interface TauriRendererApi {
   readonly core: {
@@ -42,6 +42,8 @@ interface TauriRendererApi {
 
 interface NativeViewRow {
   readonly title: string;
+  readonly checkedAt?: string;
+  readonly durationMs?: number;
   readonly detail: string;
   readonly status: string;
   readonly id?: string;
@@ -146,11 +148,11 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     return status;
   }
 
-  async function dashboard() {
+  async function dashboard(): Promise<DashboardSnapshot> {
     const current = await snapshot();
     const projected = nativeDashboard(current);
     const [activity, backupListing, recovery, remoteMcp, processes] = await Promise.all([
-      request<Pick<DashboardSnapshot, 'auditEventCount' | 'recentAuditEvents' | 'workLog' | 'inFlight' | 'workLogSessions'>>('getActivitySummary'),
+      request<Pick<DashboardSnapshot, 'auditEventCount' | 'recentAuditEvents' | 'workLog' | 'inFlight' | 'workLogSessions'>>('getActivitySummary').catch(() => null),
       // Backup discovery is optional startup data: a broken legacy receipt must
       // not hide an otherwise healthy dashboard or its recovery controls.
       request<readonly BackupSummary[]>('listBackups')
@@ -162,22 +164,29 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
         }),
       current.selectedWorkspaceId === null
         ? Promise.resolve({ trashRoot: null, trashItems: [], checkpoints: [] })
-        : request<DashboardSnapshot['recovery']>('getRecoverySummary', { workspaceId: current.selectedWorkspaceId }).catch(() => ({ trashRoot: null, trashItems: [], checkpoints: [] })),
+        : request<DashboardSnapshot['recovery']>('getRecoverySummary', { workspaceId: current.selectedWorkspaceId }).catch(() => null),
       request<DashboardSnapshot['remoteMcp']>('getRemoteMcpStatus').catch(() => null),
-      request<readonly unknown[]>('listProcesses').catch(() => []),
+      request<readonly { readonly state: string }[]>('listProcesses').catch(() => null),
     ]);
+    const unavailableSources: NonNullable<DashboardSnapshot['unavailableSources']> = [
+      ...(activity === null ? ['activity' as const] : []),
+      ...(recovery === null ? ['recovery' as const] : []),
+      ...(remoteMcp === null ? ['remoteMcp' as const] : []),
+      ...(processes === null ? ['processes' as const] : []),
+    ];
     const status: DashboardSnapshot = {
       ...projected,
       ...activity,
       ...backupListing,
-      recovery,
+      unavailableSources,
+      recovery: recovery ?? projected.recovery,
       // The host answers with its live Remote MCP status, which has no
       // dependency-version projection. Replacing the projected status wholesale
       // dropped cloudflaredVersions from every dashboard refresh, so the
       // Cloudflare version row went blank on the native desktop.
       remoteMcp: remoteMcp === null ? projected.remoteMcp : { ...projected.remoteMcp, ...remoteMcp },
-      managedProcessCount: processes.length,
-      agentState: activity.inFlight.length > 0 ? 'busy' : projected.agentState,
+      managedProcessCount: processes?.filter(({ state }) => state === 'running' || state === 'starting' || state === 'stopping').length ?? projected.managedProcessCount,
+      agentState: activity !== null && activity.inFlight.length > 0 ? 'busy' : projected.agentState,
     };
     if (projected.selectedWorkspace === null) return status;
     try {
@@ -185,9 +194,8 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
         workspaceId: projected.selectedWorkspace.id,
       });
       return { ...status, gitSummary };
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      return { ...status, gitSummary: { ...projected.gitSummary, isRepo: false, message } };
+    } catch {
+      return { ...status, unavailableSources: [...unavailableSources, 'git'] };
     }
   }
 
@@ -198,7 +206,6 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
 
   async function doctor(): Promise<DoctorReport> {
     const view = await request<NativeView>('desktopView', { page: 'doctor' });
-    const checkedAt = new Date().toISOString();
     return {
       checks: view.rows.map((row, index) => ({
         id: row.id ?? `native-provider-${index}`,
@@ -214,9 +221,10 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
           : row.status === 'checking' || row.status === 'retryPending' || row.status === 'auto' ? 'warn'
           : 'unknown',
         summary: row.detail,
-        affectedToolNames: [],
-        checkedAt,
-        durationMs: 0,
+        affectedToolNames: row.id === 'native_search' ? ['search_files', 'search_text'] : [],
+        source: row.id === undefined ? 'dependency' : row.checkedAt === undefined || row.durationMs === undefined ? 'unmeasured' : 'probe',
+        checkedAt: row.checkedAt ?? '',
+        durationMs: row.durationMs ?? 0,
       })),
       exitCode: view.rows.every(({ status, id }) => id === undefined || status === 'passed') ? 0 : 1,
     };
@@ -229,6 +237,8 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
   // sentinel made the first poll of an idle host compare equal to its own
   // fingerprint, so the listener that leaves its loading state on the first
   // snapshot never received one.
+  const activityFingerprint = (activity: InstallActivitySnapshot): string =>
+    JSON.stringify(activity.operations.map(({ kind, phase, progressPercent, message }) => [kind, phase, progressPercent, message]));
   let previousOperations: string | null = null;
   let confirmedUpdate: string | null = null;
 
@@ -239,7 +249,7 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     try {
       const current = await snapshot();
       const activity = nativeInstallActivity(current, new Date().toISOString());
-      const fingerprint = activity.operations.map(({ kind }) => kind).join(',');
+      const fingerprint = activityFingerprint(activity);
       if (fingerprint !== previousOperations) {
         previousOperations = fingerprint;
         for (const listener of activityListeners) listener(activity);
@@ -396,18 +406,26 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
   let logTimer: ReturnType<typeof setTimeout> | null = null;
   let pullingLogs = false;
   let lastLogId = 0;
+  let logEpoch: string | undefined;
+  let logGeneration = 0;
 
   // Log IDs restart at 1 in each runtime process, so a replaced runtime (desktop
   // restart, crash recovery, staged-update handover, portable import) makes the
   // retained cursor meaningless: every new line has a lower ID and a plain
   // `id > lastLogId` filter drops the entire stream from then on.
-  function resetLogEpoch(): void {
+  function resetLogEpoch(epoch?: string): void {
+    logGeneration += 1;
+    logEpoch = epoch;
     lastLogId = 0;
     for (const callback of logResetListeners) callback();
   }
 
   async function getLogSnapshot(): Promise<LogSnapshot> {
-    const current = await request<LogSnapshot>('getLogSnapshot');
+    const generation = logGeneration;
+    const current = await request<LogSnapshot & { readonly epoch?: string }>('getLogSnapshot');
+    if (generation !== logGeneration) throw new DOMException('Log stream changed', 'AbortError');
+    if (current.epoch && logEpoch && current.epoch !== logEpoch) resetLogEpoch(current.epoch);
+    else if (current.epoch) logEpoch = current.epoch;
     for (const line of current.lines) lastLogId = Math.max(lastLogId, line.id);
     return current;
   }
@@ -417,8 +435,11 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     logTimer = null;
     let interval = typeof document !== 'undefined' && document.hidden ? 5_000 : 1_500;
     try {
-      const page = await request<LogEventsPage>('getLogEvents', { afterId: lastLogId });
-      if (page.reset === true) resetLogEpoch();
+      const generation = logGeneration;
+      const page = await request<LogEventsPage>('getLogEvents', { afterId: lastLogId, ...(logEpoch ? { epoch: logEpoch } : {}) });
+      if (generation !== logGeneration) return;
+      if (page.reset === true || (page.epoch && logEpoch && page.epoch !== logEpoch)) resetLogEpoch(page.epoch);
+      else if (page.epoch) logEpoch = page.epoch;
       if (logListeners.size === 0) return;
       const { lines } = page;
       for (const line of lines) {
@@ -444,7 +465,16 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       return [...current.workspaces, ...current.archivedWorkspaces];
     },
     addWorkspace: async ({ rootPath }) => {
-      const workspace = await request<WorkspaceSummary>('addProject', { path: rootPath });
+      type Registration = WorkspaceSummary | { confirmation: string; linkHistory: boolean };
+      let workspace = await request<Registration>('addProject', { path: rootPath });
+      if ('confirmation' in workspace) {
+        const { locale } = await snapshot();
+        const t = createTranslator(locale);
+        const prompt = t(workspace.linkHistory ? 'project.linkHistory' : 'project.newRegistration', { path: rootPath });
+        if (!await confirm(prompt, locale)) throw new DOMException(t('project.cancel'), 'AbortError');
+        workspace = await request<Registration>('addProject', { path: rootPath, confirmation: workspace.confirmation });
+        if ('confirmation' in workspace) throw new Error(t('error.workspaceAdd'));
+      }
       if ((await snapshot()).mcpUrl === null) {
         await request('startMcp', { workspaceId: workspace.id }).catch(console.warn);
       }
@@ -536,7 +566,7 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
       const activity = nativeInstallActivity(await snapshot(), new Date().toISOString());
       // A direct read is the same observation the poll would report, so it
       // becomes the baseline instead of being replayed as a change.
-      previousOperations = activity.operations.map(({ kind }) => kind).join(',');
+      previousOperations = activityFingerprint(activity);
       return activity;
     },
     getToolCatalog: ({ locale }) => toolCatalog(locale),
@@ -591,6 +621,9 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     generateWorkflowMapping: (fields) => request('generateWorkflowMapping', { ...fields }),
     listWorkflowTemplates: ({ workspaceId }) => request('listWorkflowTemplates', { workspaceId }),
     prepareWorkflow: (fields) => request('prepareWorkflow', { ...fields }),
+    startWorkflowRun: (fields) => request('startWorkflowRun', { ...fields }),
+    getWorkflowRun: (fields) => request('getWorkflowRun', { ...fields }),
+    cancelWorkflowRun: (fields) => request('cancelWorkflowRun', { ...fields }),
     listProcesses: () => request('listProcesses'),
     startProcess: ({ workspaceId, mode }) => request('startProcess', { workspaceId, mode }),
     stopProcess: ({ processId }) => request('stopProcess', { processId }),
@@ -632,7 +665,12 @@ export function createNativeDesktopApi(request: NativeDesktopRequest, confirm = 
     captureIncident: () => request('captureIncident'),
     getLogSnapshot,
     loadLogSessionHistory: (fields) => request('loadLogSessionHistory', { ...fields }),
-    clearLogBuffer: (fields) => request('clearLogBuffer', { ...fields }),
+    clearLogBuffer: async (fields) => {
+      const result = await request<Awaited<ReturnType<LnwjudApi['clearLogBuffer']>>>('clearLogBuffer', { ...fields });
+      if (!result.cleared) throw new Error('Log buffer could not be cleared');
+      resetLogEpoch();
+      return result;
+    },
     exportLogs: (fields) => request('exportLogs', { ...fields }),
     openLogViewer: () => request('openLogViewer'),
     onInstallActivity: (callback: (activity: InstallActivitySnapshot) => void) => {

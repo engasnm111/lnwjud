@@ -215,7 +215,10 @@ fn work_log_page_row(entry: Value) -> (String, Row) {
     } else {
         format!("{timestamp} · {target}")
     };
-    (timestamp, Row::new(text("toolName", 96), detail, text("resultCode", 64)))
+    (
+        timestamp,
+        Row::new(text("toolName", 96), detail, text("resultCode", 64)),
+    )
 }
 
 fn work_log_kind(code: &str) -> &'static str {
@@ -265,7 +268,12 @@ pub(crate) struct View {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Row {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
     pub title: String,
     pub detail: String,
     pub status: String,
@@ -284,11 +292,21 @@ impl Row {
             detail: detail.into(),
             status: status.into(),
             id: None,
+            checked_at: None,
+            duration_ms: None,
         }
     }
 
-    fn check(id: &'static str, title: &str, detail: impl Into<String>, passed: bool) -> Self {
+    fn check(
+        id: &'static str,
+        title: &str,
+        detail: impl Into<String>,
+        passed: bool,
+        started: std::time::Instant,
+    ) -> Self {
         Self {
+            duration_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
+            checked_at: time::OffsetDateTime::now_utc().format(&Rfc3339).ok(),
             id: Some(id),
             ..Self::new(title, detail, if passed { "passed" } else { "failed" })
         }
@@ -427,17 +445,45 @@ fn configured_mcp_port_with(state: &Store, environment: Option<&str>) -> Result<
 }
 
 fn doctor_checks(state: &Store, mcp_running: bool) -> Result<Vec<Row>> {
-    let database: String = state
-        .connection()?
-        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-    let database_ok = database == "ok";
+    use std::time::Instant;
+    let started = Instant::now();
+    let result = state.connection().and_then(|connection| {
+        Ok(connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))?)
+    });
+    let database = match result {
+        Ok(detail) => Row::check("database", "SQLite", &detail, detail == "ok", started),
+        Err(_) => Row::check(
+            "database",
+            "SQLite",
+            "Cannot verify database integrity",
+            false,
+            started,
+        ),
+    };
+    let started = Instant::now();
     let host_ok = cfg!(any(
         target_os = "windows",
         target_os = "macos",
         target_os = "linux"
     )) && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+    let host = Row::check(
+        "os",
+        "Operating system",
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        host_ok,
+        started,
+    );
+    let started = Instant::now();
     let search_ok =
         globset::Glob::new("**/lnwjud.sqlite").is_ok() && regex::Regex::new(r"^lnwjud$").is_ok();
+    let search = Row::check(
+        "native_search",
+        "Native search",
+        "Rust glob and regex engines",
+        search_ok,
+        started,
+    );
+    let started = Instant::now();
     let (port_detail, port_ok) = if mcp_running {
         ("The app owns the local MCP listener".to_owned(), true)
     } else {
@@ -457,20 +503,10 @@ fn doctor_checks(state: &Store, mcp_running: bool) -> Result<Vec<Row>> {
         }
     };
     Ok(vec![
-        Row::check(
-            "os",
-            "Operating system",
-            format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
-            host_ok,
-        ),
-        Row::check("database", "SQLite", database, database_ok),
-        Row::check(
-            "native_search",
-            "Native search",
-            "Rust glob and regex engines",
-            search_ok,
-        ),
-        Row::check("mcp-port", "MCP port", port_detail, port_ok),
+        host,
+        database,
+        search,
+        Row::check("mcp-port", "MCP port", port_detail, port_ok, started),
     ])
 }
 
@@ -676,6 +712,27 @@ mod tests {
             crate::store::write_setting(&connection, "mcp_http_port_auto_migration_v1", "1")?;
         }
         assert_eq!(configured_mcp_port_with(&store, None)?, 18_765);
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_records_each_live_probe_at_the_source() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let store = Store::open(fixture.path())?;
+        let rows = doctor_checks(&store, true)?;
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let wire = serde_json::to_value(row).expect("serialize Doctor probe");
+            assert!(
+                wire["durationMs"]
+                    .as_f64()
+                    .is_some_and(|value| value >= 0.0)
+            );
+            assert!(
+                time::OffsetDateTime::parse(wire["checkedAt"].as_str().unwrap(), &Rfc3339).is_ok()
+            );
+            assert_eq!(wire["status"], "passed");
+        }
         Ok(())
     }
 

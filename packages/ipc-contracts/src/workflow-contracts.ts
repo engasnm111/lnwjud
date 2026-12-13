@@ -17,6 +17,16 @@ export interface WorkflowDraft {
   readonly acceptance: readonly { readonly id: string; readonly title: string }[];
   readonly readiness: 'ready' | 'needs_setup' | 'unsupported' | 'unknown';
   readonly blockers: readonly string[]; readonly preparedAt: string;
+  readonly sources?: Readonly<Record<string, unknown>>;
+  readonly local?: { readonly ready: boolean; readonly reason: string | null; readonly writes: boolean;
+    readonly permission: string; readonly external: boolean; readonly policyDigest: string };
+}
+export interface DesktopWorkflowRun {
+  readonly workspaceId: string; readonly runId: string; readonly goalId: string; readonly goalRevision: number;
+  readonly templateId: WorkflowTemplateId; readonly startedAt: string; readonly finishedAt: string | null;
+  readonly state: 'queued' | 'running' | 'publishing' | 'cancelling' | 'cancelled' | 'completed' | 'failed' | 'interrupted';
+  readonly canCancel: boolean; readonly message: string | null;
+  readonly result: Readonly<Record<string, unknown>> | null;
 }
 export interface WorkflowStartRequest { readonly draft: WorkflowDraft; readonly idempotencyKey: string }
 export interface WorkflowStartResult {
@@ -76,16 +86,18 @@ export interface CancelOwnedGoalTaskRequest {
 }
 export interface CancelOwnedGoalTaskResult {
   readonly taskId: string;
-  readonly status: 'cancelled' | 'already_terminal' | 'not_found' | 'skipped' | 'failed';
+  readonly status: 'cancelled' | 'cancellation_requested' | 'already_terminal' | 'not_found' | 'skipped' | 'failed';
   readonly error?: string;
 }
 export interface ResourceSnapshotRequest { readonly workspaceId: string; readonly goalId?: string }
 export interface ResourceSnapshot {
   readonly workspaceId: string; readonly sampledAt: string; readonly stale: boolean;
   readonly coverage: 'complete' | 'partial' | 'unknown';
+  readonly truncated?: boolean;
+  readonly nativeRuntime?: { readonly rssBytes: number; readonly cpuAveragePercent: number | null } | null;
   readonly contextScope: 'workspace' | 'transport' | 'unavailable';
   /** Only the lnwjud Desktop main process, not Electron child processes or any Goal. */
   readonly desktopMain?: { readonly rssBytes: number; readonly cpuAveragePercent: number | null };
-  readonly resources: readonly { readonly taskId?: string; readonly provider: string; readonly goalId?: string; readonly role: string; readonly ownership: 'owned' | 'shared' | 'foreign' | 'unknown'; readonly workingSetBytes?: number; readonly cpuPercent?: number; readonly canCancel: boolean }[];
+  readonly resources: readonly { readonly taskId?: string; readonly provider: string; readonly goalId?: string; readonly role: string; readonly ownership: 'owned' | 'shared' | 'foreign' | 'unknown'; readonly workingSetBytes?: number; readonly cpuPercent?: number; readonly state?: string; readonly canCancel: boolean }[];
   readonly context: { readonly rawContextBytes: number | null; readonly contextSentBytes: number | null; readonly previouslySeenBytesAvoided: number | null; readonly ledgerHits: number | null };
 }

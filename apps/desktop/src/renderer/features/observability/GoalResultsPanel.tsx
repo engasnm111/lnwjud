@@ -95,7 +95,7 @@ export function GoalResultsPanel(props: {
     {result ? <div className="diagnostics-result-detail" aria-live="polite">
       <div className="diagnostics-section-header">
         <h3>{copy.progressTitle}</h3>
-        <DiagnosticCopyButton details={result} label={copy.copyAll} copiedLabel={copy.copied} errorLabel={copy.copyError} onError={setError} />
+        <DiagnosticCopyButton details={result} label={copy.copyAll} copiedLabel={copy.copied} errorLabel={copy.copyError} />
       </div>
       <div className="diagnostics-evidence-summary">
         <div><small>{copy.status}</small><strong>{result.status}</strong></div>
@@ -138,7 +138,7 @@ export function GoalResultsPanel(props: {
             <td className="diagnostics-identifier" title={item.path}>{item.path}</td><td>{item.kind}</td>
             <td><span className={`diagnostics-status diagnostics-status--${item.verification === 'verified' ? 'success' : item.verification === 'failed' ? 'error' : 'neutral'}`}>{item.verification}</span></td>
             <td className="diagnostics-identifier"><code title={item.sha256 ?? ''}>{item.sha256 ?? '—'}</code></td>
-            <td><DiagnosticCopyButton details={item} label={copy.copyDetails} copiedLabel={copy.copied} errorLabel={copy.copyError} onError={setError} /></td>
+            <td><DiagnosticCopyButton details={item} label={copy.copyDetails} copiedLabel={copy.copied} errorLabel={copy.copyError} /></td>
           </tr>)}</tbody></table></div>}
       </div>
       <div className="diagnostics-result-section">
@@ -149,7 +149,7 @@ export function GoalResultsPanel(props: {
           </tr></thead><tbody>{result.observedChanges.map((item) => <tr key={item.operationId}>
             <td className="diagnostics-date">{formatDateTime(item.observedAt, '—', props.locale)}</td>
             <td>{item.action}</td><td className="diagnostics-identifier">{item.path}</td>
-            <td><DiagnosticCopyButton details={item} label={copy.copyDetails} copiedLabel={copy.copied} errorLabel={copy.copyError} onError={setError} /></td>
+            <td><DiagnosticCopyButton details={item} label={copy.copyDetails} copiedLabel={copy.copied} errorLabel={copy.copyError} /></td>
           </tr>)}</tbody></table></div>}
       </div>
       <div className="diagnostics-result-section">
@@ -158,7 +158,7 @@ export function GoalResultsPanel(props: {
           {copy.noChecks}
         </p> : <ul className="diagnostics-result-checks">{result.checks.map((item,i) =>
           <li key={item.name+i}><span>{item.name}</span><span className="diagnostics-inline-actions"><strong>{item.status}</strong><DiagnosticCopyButton
-              details={item} label={copy.copyDetails} copiedLabel={copy.copied} errorLabel={copy.copyError} onError={setError} /></span></li>)}</ul>}
+              details={item} label={copy.copyDetails} copiedLabel={copy.copied} errorLabel={copy.copyError} /></span></li>)}</ul>}
       </div>
       <div className="diagnostics-result-section">
         <h3>{copy.blockersTitle} ({result.blockers.length})</h3>

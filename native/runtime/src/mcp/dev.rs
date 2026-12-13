@@ -371,10 +371,10 @@ impl Processes {
             .start(&id, workspace_id, Some(session_id), &label);
         let logs = Arc::new(Mutex::new(LogRing::default()));
         if let Some(stdout) = child.stdout.take() {
-            capture(stdout, Arc::clone(&logs), activity.clone());
+            capture(stdout, Arc::clone(&logs), activity.clone(), false);
         }
         if let Some(stderr) = child.stderr.take() {
-            capture(stderr, Arc::clone(&logs), activity.clone());
+            capture(stderr, Arc::clone(&logs), activity.clone(), true);
         }
         let summary = json!({
             "id": id,
@@ -408,6 +408,65 @@ impl Processes {
             },
         );
         Ok(summary)
+    }
+
+    pub(crate) fn bind(&self, workspace: &str, session: &str, goal: &str, task: &str) {
+        if let Ok(entries) = self.entries.lock()
+            && let Some(entry) = entries.get(task)
+        {
+            entry.activity.bind(workspace, session, goal);
+        }
+    }
+
+    pub(crate) fn goal_process(
+        &self,
+        workspace: &str,
+        goal: &str,
+        task: &str,
+    ) -> Result<Option<Value>> {
+        let mut entries = self.entries.lock().map_err(lock_error)?;
+        let Some(entry) = entries
+            .get_mut(task)
+            .filter(|e| e.activity.belongs_to(workspace, goal))
+        else {
+            return Ok(None);
+        };
+        refresh(entry);
+        let mut state =
+            json!({"ownership":"owned","canCancel":entry.state=="running","state":entry.state});
+        if entry.state == "running"
+            && entry.child.try_wait()?.is_none()
+            && let Some(sample) = crate::process_metrics::sample(Some(&entry.child))
+        {
+            state["workingSetBytes"] = json!(sample.bytes);
+            if let Some(cpu) = sample.cpu {
+                state["cpuPercent"] = json!(cpu)
+            }
+        }
+        Ok(Some(state))
+    }
+
+    pub(crate) fn stop_goal_process(
+        &self,
+        workspace: &str,
+        goal: &str,
+        task: &str,
+    ) -> Result<bool> {
+        let session = self
+            .entries
+            .lock()
+            .map_err(lock_error)?
+            .get(task)
+            .filter(|e| e.activity.belongs_to(workspace, goal))
+            .map(|e| e.session_id.clone());
+        let Some(session) = session else {
+            return Ok(false);
+        };
+        let result = self.stop(workspace, &session, task)?;
+        Ok(result["stopped"] == true
+            && self
+                .goal_process(workspace, goal, task)?
+                .is_some_and(|p| p["state"] == "stopped"))
     }
 
     pub(crate) fn desktop_list(&self) -> Result<Vec<Value>> {
@@ -983,6 +1042,7 @@ fn capture<R>(
     mut reader: R,
     logs: Arc<Mutex<LogRing>>,
     activity: Arc<crate::process_activity::Activity>,
+    stderr: bool,
 ) where
     R: Read + Send + 'static,
 {
@@ -993,7 +1053,7 @@ fn capture<R>(
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {
-                    activity.output();
+                    activity.output(stderr);
                     let Ok(mut logs) = logs.lock() else { return };
                     lines.push(&buffer[..count], |line| logs.push(line));
                 }

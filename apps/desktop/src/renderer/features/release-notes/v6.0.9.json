@@ -1,0 +1,55 @@
+{
+  "version": "6.0.9",
+  "entries": {
+    "workflows": {
+      "th": {
+        "title": "เลือกวิธีทำงานได้ทั้ง 6 เวิร์กโฟลว์",
+        "description": "กดรันในแอปเพื่อตรวจงานบนเครื่อง หรือคัดลอกคำสั่งให้ AI ที่เชื่อมต่อ MCP ได้ การคัดลอกจะยังไม่เริ่มงาน คุณเลือกขอรีวิวโค้ดเพิ่มเติมผ่าน Codex CLI ได้โดยอนุมัติแยกต่างหาก"
+      },
+      "en": {
+        "title": "Two ways to start each workflow",
+        "description": "Run any of the six workflows locally or copy instructions for an AI client connected to MCP. Copying alone starts no job. Optional Codex CLI code review requires separate approval."
+      }
+    },
+    "projects": {
+      "th": {
+        "title": "นำโปรเจกต์ออกได้โดยเก็บประวัติ",
+        "description": "นำโปรเจกต์ที่จบงานแล้วออกจากรายการได้โดยเก็บโฟลเดอร์ ไฟล์ Git และประวัติงานไว้ หากยังมีงานค้าง แอปจะแจ้งให้จัดการก่อน"
+      },
+      "en": {
+        "title": "Remove a project and keep its history",
+        "description": "Unregister a project after its work ends. Its files, Git repository and past jobs stay intact. The app explains when pending work prevents removal."
+      }
+    },
+    "office": {
+      "th": {
+        "title": "ตรวจข้อมูลและสร้างรายงาน Excel",
+        "description": "ตรวจคีย์ซ้ำ ค่าว่าง และตำแหน่งแถวใน CSV หรือ Excel ได้หลายคอลัมน์ สร้างรายงานเป็นไฟล์ใหม่จากต้นแบบและเปิดตรวจผลก่อนแจ้งว่าสำเร็จ"
+      },
+      "en": {
+        "title": "Check tables and create Excel reports",
+        "description": "Find duplicate or blank keys across multiple columns in CSV or Excel and inspect the affected rows. Template reports are saved to a new file and reopened for verification."
+      }
+    },
+    "doctor": {
+      "th": {
+        "title": "ดูประวัติและหยุดงานจาก Doctor",
+        "description": "ดูคำขอ MCP โดยไม่ซ้ำระหว่างหน้า ตรวจหลักฐานของไฟล์ที่สร้าง และยืนยันก่อนหยุดงานที่ตรวจสอบเจ้าของได้ ติดตามสถานะใน Live Logs ได้ทั้งหน้าหลักและหน้าต่างแยก"
+      },
+      "en": {
+        "title": "Inspect history and stop jobs from Doctor",
+        "description": "Page through distinct MCP requests, verify generated files and confirm before stopping a job with a known owner. Follow the process in either Live Logs window."
+      }
+    },
+    "status": {
+      "th": {
+        "title": "แยกข้อมูลที่อ่านไม่ได้ออกจากผลตรวจ",
+        "description": "หน้าหลักแจ้งเมื่อโหลดข้อมูลได้เพียงบางส่วน พร้อมปุ่มลองใหม่ แถบสถานะบอกว่า MCP พร้อมรับคำขอหรือหยุดอยู่"
+      },
+      "en": {
+        "title": "See which information is unavailable",
+        "description": "The dashboard identifies failed data sources and lets you retry. Both status bars show whether the local MCP listener is running."
+      }
+    }
+  }
+}

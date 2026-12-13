@@ -61,7 +61,10 @@ export function DoctorPanel({
         )}
         <div className="doctor-check-footer">
           {onRecheck === undefined ? null : <ActionButton type="button" className="doctor-recheck" onClick={() => { void onRecheck([check.id]); }}>{t('doctor.recheckIssue')}</ActionButton>}
-          <small>{t('doctor.checked')} {formatDateTime(check.checkedAt, check.checkedAt, locale)} · {check.durationMs} ms</small>
+          <small>{t(check.required ? 'doctor.required' : 'doctor.optional')} · {check.source === 'dependency'
+            ? t('doctor.cached')
+            : check.source === 'unmeasured' ? t('doctor.unmeasured')
+              : <>{check.source === 'probe' ? t('doctor.probe') + ' · ' : ''}{t('doctor.checked')} {formatDateTime(check.checkedAt, check.checkedAt, locale)} · {check.durationMs > 0 && check.durationMs < 0.01 ? '<0.01' : Number(check.durationMs.toFixed(2))} ms</>}</small>
         </div>
       </article>
     );

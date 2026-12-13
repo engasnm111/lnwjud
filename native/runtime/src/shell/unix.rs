@@ -45,6 +45,7 @@ pub(super) fn run(
     let result = drain(
         &mut child,
         [&mut stdout, &mut stderr],
+        &job.activity(),
         deadline,
         limit,
         &mut cancelled,
@@ -87,6 +88,7 @@ fn poll_pipe(pipe: &impl AsRawFd) -> io::Result<libc::pollfd> {
 fn drain(
     child: &mut Child,
     outputs: [&mut CapturedOutput; 2],
+    activity: &crate::process_activity::Activity,
     deadline: Instant,
     limit: usize,
     cancelled: &mut impl FnMut() -> bool,
@@ -129,7 +131,10 @@ fn drain(
             }
             match readers[i].read(&mut buffer) {
                 Ok(0) => pipe.fd = -1,
-                Ok(n) => outputs[i].append(&buffer[..n], limit),
+                Ok(n) => {
+                    activity.output(i == 1);
+                    outputs[i].append(&buffer[..n], limit)
+                }
                 Err(e)
                     if matches!(
                         e.kind(),

@@ -189,6 +189,7 @@ export function AppShell(props: AppShellProps): ReactElement {
                 key={item.screen}
                 type="button"
                 className={props.screen === item.screen ? 'nav-item active' : 'nav-item'}
+                aria-current={props.screen === item.screen ? 'page' : undefined}
                 onClick={() => props.onNavigate(item.screen)}
               >
                 {t(item.key)}
@@ -198,7 +199,7 @@ export function AppShell(props: AppShellProps): ReactElement {
           <div className="sidebar-footer">
             <span>Desktop Agent · {platformLabel}</span>
             <strong className={props.mcpRunning ? 'status-online' : 'status-offline'}>
-              {props.mcpRunning ? t('footer.connected') : t('footer.disconnected')}
+              {props.mcpRunning ? t('shell.mcpActive') : t('shell.mcpReady')}
             </strong>
           </div>
         </aside>

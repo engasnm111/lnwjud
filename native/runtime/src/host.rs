@@ -367,6 +367,9 @@ impl ProfileHost {
         #[cfg(any(windows, target_os = "linux"))]
         let pending_app_update_profile = update_preview;
         let state = Arc::new(Store::open(&data_path)?);
+        if !update_preview {
+            crate::workflows::runs::recover(&state)?;
+        }
         Ok(Self {
             data: data_path,
             processes: state.desktop_processes.clone(),
@@ -1088,11 +1091,7 @@ fn tunnel_oauth_status(state: &str) -> Value {
         "available": false,
         "providerId": "openai-tunnel-native-oauth",
         "authorizationUrl": null,
-        "message": if state == "idle" {
-            "OpenAI Secure MCP Tunnel OAuth provisioning is not supported by the configured provider"
-        } else {
-            "OAuth login cancelled"
-        },
+        "message": "OpenAI Secure MCP Tunnel OAuth provisioning is not supported by the configured provider",
     })
 }
 
@@ -1343,6 +1342,8 @@ pub(crate) enum DesktopRequest {
     },
     GenerateWorkflowMapping {
         request_id: u64,
+        input_path: String,
+        user_confirmed: bool,
         workspace_id: String,
         template_path: String,
         sheet: String,
@@ -1356,6 +1357,26 @@ pub(crate) enum DesktopRequest {
         workspace_id: String,
         template_id: String,
         inputs: Map<String, Value>,
+    },
+    StartWorkflowRun {
+        request_id: u64,
+        workspace_id: String,
+        draft: Value,
+        idempotency_key: String,
+        user_confirmed: bool,
+        #[serde(default)]
+        review_with_codex: bool,
+    },
+    GetWorkflowRun {
+        request_id: u64,
+        workspace_id: String,
+        run_id: Option<String>,
+    },
+    CancelWorkflowRun {
+        request_id: u64,
+        workspace_id: String,
+        run_id: String,
+        user_confirmed: bool,
     },
     ListProcesses {
         request_id: u64,
@@ -1468,6 +1489,7 @@ pub(crate) enum DesktopRequest {
     AddProject {
         request_id: u64,
         path: PathBuf,
+        confirmation: Option<String>,
     },
     SetProjectAccess {
         request_id: u64,
@@ -1579,6 +1601,7 @@ pub(crate) enum DesktopRequest {
     GetLogEvents {
         request_id: u64,
         after_id: Option<u64>,
+        epoch: Option<String>,
     },
     ClearLogBuffer {
         request_id: u64,
@@ -1763,6 +1786,9 @@ impl DesktopRequest {
             | Self::GenerateWorkflowMapping { request_id, .. }
             | Self::ListWorkflowTemplates { request_id, .. }
             | Self::PrepareWorkflow { request_id, .. }
+            | Self::StartWorkflowRun { request_id, .. }
+            | Self::GetWorkflowRun { request_id, .. }
+            | Self::CancelWorkflowRun { request_id, .. }
             | Self::ListProcesses { request_id }
             | Self::StartProcess { request_id, .. }
             | Self::StopProcess { request_id, .. }
@@ -2352,6 +2378,8 @@ impl ProfileHost {
             ),
             DesktopRequest::GenerateWorkflowMapping {
                 request_id,
+                input_path,
+                user_confirmed,
                 workspace_id,
                 template_path,
                 sheet,
@@ -2361,6 +2389,8 @@ impl ProfileHost {
                     &host.state,
                     crate::workflows::MappingArgs {
                         workspace_id,
+                        input_path,
+                        user_confirmed,
                         template_path,
                         sheet,
                     },
@@ -2383,13 +2413,74 @@ impl ProfileHost {
                 inputs,
             } => (
                 request_id,
-                payload(crate::workflows::prepare(
+                payload(crate::workflows::runs::prepare_desktop(
                     &host.state,
                     crate::workflows::PrepareArgs {
                         workspace_id,
                         template_id,
                         inputs,
                     },
+                )),
+            ),
+            DesktopRequest::StartWorkflowRun {
+                request_id,
+                workspace_id,
+                draft,
+                idempotency_key,
+                user_confirmed,
+                review_with_codex,
+            } => {
+                let local = host
+                    .mcp
+                    .as_ref()
+                    .filter(|m| !m.task.is_finished())
+                    .map(|m| (m.endpoint.url.clone(), m.endpoint.access_token.clone()));
+                let connections = crate::workflows::runs::Connections {
+                    review_with_codex,
+                    local,
+                    tunnel: host
+                        .tunnel
+                        .as_ref()
+                        .map(|t| format!("{:?}", t.status().phase)),
+                    remote: host.remote_mcp.clone(),
+                };
+                (
+                    request_id,
+                    payload(crate::workflows::runs::start(
+                        &host.state,
+                        host.owner.clone(),
+                        &workspace_id,
+                        draft,
+                        &idempotency_key,
+                        user_confirmed,
+                        connections,
+                    )),
+                )
+            }
+            DesktopRequest::GetWorkflowRun {
+                request_id,
+                workspace_id,
+                run_id,
+            } => (
+                request_id,
+                payload(crate::workflows::runs::get(
+                    &host.state,
+                    &workspace_id,
+                    run_id.as_deref(),
+                )),
+            ),
+            DesktopRequest::CancelWorkflowRun {
+                request_id,
+                workspace_id,
+                run_id,
+                user_confirmed,
+            } => (
+                request_id,
+                payload(crate::workflows::runs::cancel(
+                    &host.state,
+                    &workspace_id,
+                    &run_id,
+                    user_confirmed,
                 )),
             ),
             DesktopRequest::ListProcesses { request_id } => {
@@ -2433,20 +2524,20 @@ impl ProfileHost {
                 (request_id, payload(result))
             }
             DesktopRequest::BeginTunnelOAuthLogin { request_id } => {
-                (request_id, payload(Ok(tunnel_oauth_status("idle"))))
+                (request_id, Ok(tunnel_oauth_status("failed")))
             }
-            DesktopRequest::GetTunnelOAuthLoginStatus { request_id } => {
-                (request_id, payload(Ok(tunnel_oauth_status("idle"))))
+            DesktopRequest::GetTunnelOAuthLoginStatus { request_id }
+            | DesktopRequest::CancelTunnelOAuthLogin { request_id } => {
+                (request_id, Ok(tunnel_oauth_status("idle")))
             }
-            DesktopRequest::CancelTunnelOAuthLogin { request_id } => {
-                (request_id, payload(Ok(tunnel_oauth_status("idle"))))
-            }
-            DesktopRequest::SwitchTunnelAuthToLegacy { request_id } => {
-                (request_id, payload(Ok(json!({ "changed": true }))))
-            }
-            DesktopRequest::LogoutTunnelOAuth { request_id } => {
-                (request_id, payload(Ok(json!({ "loggedOut": true }))))
-            }
+            DesktopRequest::SwitchTunnelAuthToLegacy { request_id }
+            | DesktopRequest::LogoutTunnelOAuth { request_id } => (
+                request_id,
+                Err(RuntimeError::Conflict(
+                    "No native OAuth session is available. This provider uses the Runtime API key."
+                        .into(),
+                )),
+            ),
             DesktopRequest::GetRemoteMcpStatus { request_id } => {
                 let local = host.active_mcp_url();
                 (
@@ -2657,9 +2748,14 @@ impl ProfileHost {
                     desktop_ext::RecoverySummaryArgs { workspace_id },
                 )),
             ),
-            DesktopRequest::AddProject { request_id, path } => {
-                (request_id, payload(host.add_project(&path)))
-            }
+            DesktopRequest::AddProject {
+                request_id,
+                path,
+                confirmation,
+            } => (
+                request_id,
+                payload(host.add_project(&path, confirmation.as_deref())),
+            ),
             DesktopRequest::SetProjectAccess {
                 request_id,
                 workspace_id,
@@ -2857,6 +2953,7 @@ impl ProfileHost {
             DesktopRequest::GetLogEvents {
                 request_id,
                 after_id,
+                epoch,
             } => {
                 let phase = host
                     .tunnel
@@ -2864,7 +2961,11 @@ impl ProfileHost {
                     .map(TunnelService::status)
                     .or_else(|| host.tunnel_startup_failure.clone())
                     .map(|status| status.phase);
-                (request_id, host.logs.events(&host.state, phase, after_id))
+                (
+                    request_id,
+                    host.logs
+                        .events(&host.state, phase, after_id, epoch.as_deref()),
+                )
             }
             DesktopRequest::ClearLogBuffer {
                 request_id,
@@ -3527,6 +3628,26 @@ mod tests {
 
         drop(held);
         assert!(host.stop_mcp().await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsupported_oauth_never_reports_a_session_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut host = ProfileHost::open(dir.path())?;
+        for request in [
+            DesktopRequest::LogoutTunnelOAuth { request_id: 1 },
+            DesktopRequest::SwitchTunnelAuthToLegacy { request_id: 2 },
+        ] {
+            let (reply, _) = host.desktop_request(request).await;
+            assert_eq!(reply["error"]["code"], "CONFLICT");
+            assert!(reply.get("value").is_none());
+        }
+        let (reply, _) = host
+            .desktop_request(DesktopRequest::BeginTunnelOAuthLogin { request_id: 3 })
+            .await;
+        assert_eq!(reply["value"]["state"], "failed");
+        assert_eq!(reply["value"]["available"], false);
         Ok(())
     }
 
@@ -4335,6 +4456,7 @@ fn the_update_preview_allowlist_covers_only_read_only_requests() {
         DesktopRequest::GetLogEvents {
             request_id: 5,
             after_id: None,
+            epoch: None,
         },
         DesktopRequest::DesktopView {
             request_id: 6,

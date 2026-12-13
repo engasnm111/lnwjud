@@ -105,7 +105,7 @@ pub(crate) fn call_history(store: &Store, args: CallHistoryArgs) -> Result<Value
     }
     let connection = store.connection()?;
     let workspace = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM registered_workspaces WHERE id = ?1)",
         [&args.workspace_id],
         |row| row.get::<_, bool>(0),
     )?;
@@ -114,21 +114,56 @@ pub(crate) fn call_history(store: &Store, args: CallHistoryArgs) -> Result<Value
             "Workspace is not registered".to_owned(),
         ));
     }
-    let cursor = args.cursor.as_deref().map(decode_cursor).transpose()?;
+    // Pin the append-only audit stream by insertion order. Wall-clock timestamps
+    // can tie, or a late completion can be older than the current page.
+    let filters = json!([
+        args.workspace_id,
+        args.goal_id,
+        args.tool_name,
+        args.transport,
+        args.since,
+        args.until
+    ]);
+    let scope = hex::encode(Sha256::digest(filters.to_string().as_bytes()));
+    let cursor = args
+        .cursor
+        .as_deref()
+        .map(|value| decode_cursor(value, &scope))
+        .transpose()?;
+    let boundary = match &cursor {
+        Some((high, _, _)) => *high,
+        None => connection.query_row(
+            "SELECT COALESCE(MAX(rowid),0) FROM native_audit_events",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?,
+    };
     let mut sql = String::from(
-        "SELECT id, timestamp, COALESCE(json_extract(metadata_json, '$.toolName'), 'tool'),
-                workspace_id, json_extract(metadata_json, '$.goalId'),
-                COALESCE(json_extract(metadata_json, '$.phase'), 'started'),
-                result_code, duration_ms,
-                COALESCE(json_extract(metadata_json, '$.callId'), id),
-                json_extract(metadata_json, '$.activityTargetDetail'),
-                json_extract(metadata_json, '$.errorMessage'),
-                json_extract(metadata_json, '$.sessionId'),
-                COALESCE(json_extract(metadata_json, '$.transport'), 'unknown')
-         FROM native_audit_events
-         WHERE workspace_id = ?1",
+        "WITH events AS (
+            SELECT a.id, a.timestamp, a.workspace_id, a.result_code, a.duration_ms, a.metadata_json,
+                   COALESCE(json_extract(a.metadata_json,'$.callId'),a.id) AS call,
+                   json_extract(a.metadata_json,'$.sessionId') AS session,
+                   COALESCE(json_extract(a.metadata_json,'$.phase'),'started') AS phase,
+                   json_extract(a.metadata_json,'$.activityTargetDetail') AS detail
+            FROM native_audit_events a
+            WHERE a.workspace_id IN (SELECT source_id FROM workspace_history WHERE current_id = ?1)
+              AND a.rowid <= ?2
+        ), ranked AS (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY workspace_id,session,call
+                ORDER BY (phase='completed') DESC,timestamp DESC,id DESC
+            ) AS position,
+            MAX(detail) OVER (PARTITION BY workspace_id,session,call) AS fallback_detail
+            FROM events
+        )
+        SELECT id, timestamp, COALESCE(json_extract(metadata_json, '$.toolName'), 'tool'),
+               workspace_id, json_extract(metadata_json, '$.goalId'),
+               phase, result_code, duration_ms, call, COALESCE(detail, fallback_detail),
+               json_extract(metadata_json, '$.errorMessage'), session,
+               COALESCE(json_extract(metadata_json, '$.transport'), 'unknown')
+        FROM ranked WHERE position = 1",
     );
-    let mut values: Vec<Value> = vec![Value::String(args.workspace_id.clone())];
+    let mut values = vec![Value::String(args.workspace_id.clone()), json!(boundary)];
     if let Some(goal_id) = &args.goal_id {
         sql.push_str(" AND json_extract(metadata_json, '$.goalId') = ?");
         values.push(Value::String(goal_id.clone()));
@@ -149,30 +184,29 @@ pub(crate) fn call_history(store: &Store, args: CallHistoryArgs) -> Result<Value
         sql.push_str(" AND timestamp <= ?");
         values.push(Value::String(until.clone()));
     }
-    if let Some((timestamp, id)) = &cursor {
+    if let Some((_, timestamp, id)) = &cursor {
         sql.push_str(" AND (timestamp < ? OR (timestamp = ? AND id < ?))");
         values.push(Value::String(timestamp.clone()));
         values.push(Value::String(timestamp.clone()));
         values.push(Value::String(id.clone()));
     }
     sql.push_str(" ORDER BY timestamp DESC, id DESC LIMIT ?");
-    values.push(Value::Number(((limit as usize * 4).max(64) as i64).into()));
+    values.push(json!(limit + 1));
     let params = rusqlite::params_from_iter(values.iter().map(json_param));
     let mut statement = connection.prepare(&sql)?;
     let rows = statement
         .query_map(params, decode_call_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let calls = merge_calls(rows);
-    let truncated = calls.len() > limit as usize;
-    let selected: Vec<_> = calls.iter().take(limit as usize).cloned().collect();
-    let next = if truncated {
-        selected
-            .last()
-            .map(|row| encode_cursor(&row.timestamp, &row.id))
-    } else {
-        None
-    };
-    let items: Vec<Value> = selected.into_iter().map(call_observation).collect();
+    let truncated = rows.len() > limit as usize;
+    let next = truncated.then(|| {
+        let last = &rows[limit as usize - 1];
+        URL_SAFE_NO_PAD.encode(json!([scope, boundary, last.timestamp, last.id]).to_string())
+    });
+    let items = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(call_observation)
+        .collect();
     Ok(page(items, next, "partial"))
 }
 
@@ -205,9 +239,14 @@ fn decode_call_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallRow> {
 }
 
 fn merge_calls(rows: Vec<CallRow>) -> Vec<CallRow> {
-    let mut merged: BTreeMap<String, CallRow> = BTreeMap::new();
+    let mut merged = BTreeMap::<_, CallRow>::new();
     for mut row in rows {
-        if let Some(existing) = merged.get_mut(&row.call_id) {
+        let key = (
+            row.workspace_id.clone(),
+            row.session_id.clone(),
+            row.call_id.clone(),
+        );
+        if let Some(existing) = merged.get_mut(&key) {
             if existing.phase == "completed"
                 && (row.phase != "completed" || row.timestamp <= existing.timestamp)
             {
@@ -220,7 +259,7 @@ fn merge_calls(rows: Vec<CallRow>) -> Vec<CallRow> {
                 row.target_detail = existing.target_detail.clone();
             }
         }
-        merged.insert(row.call_id.clone(), row);
+        merged.insert(key, row);
     }
     let mut rows: Vec<_> = merged.into_values().collect();
     rows.sort_by(|left, right| {
@@ -428,25 +467,101 @@ fn nearest_rank(sorted: &[i64], percentile: f64) -> Option<i64> {
     sorted.get(rank.saturating_sub(1)).copied()
 }
 
-fn encode_cursor(timestamp: &str, id: &str) -> String {
-    URL_SAFE_NO_PAD.encode(format!("{timestamp}\n{id}"))
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_pages_complete_calls_in_a_stable_snapshot() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Store::open(data.path())?;
+        let workspace = store.register_workspace(project.path())?;
+        let add = |n: usize, phase: &str, session: &str| -> Result<()> {
+            store.connection()?.execute(
+                "INSERT INTO native_audit_events(id,timestamp,actor_id,actor_name,workspace_id,
+                 action,result_code,metadata_json) VALUES (?1,?2,'a','a',?3,'tool','SUCCESS',?4)",
+                params![format!("{n:04}-{session}-{}",if phase=="completed" {2} else {1}),format!("2026-01-01T00:00:{:02}Z",n%60), workspace.id,
+                    json!({"phase":phase,"callId":format!("call-{n}"),"sessionId":session,"toolName":"git_status"}).to_string()],
+            )?;
+            Ok(())
+        };
+        store.connection()?.execute_batch("BEGIN")?;
+        for n in 0..1160 {
+            add(n, "started", "s")?;
+            add(n, "completed", "s")?;
+        }
+        store.connection()?.execute_batch("COMMIT")?;
+        let page = |limit: u32, cursor: Option<String>| {
+            call_history(
+                &store,
+                CallHistoryArgs {
+                    workspace_id: workspace.id.clone(),
+                    cursor,
+                    limit: Some(limit),
+                    transport: None,
+                    tool_name: None,
+                    since: None,
+                    until: None,
+                    goal_id: None,
+                },
+            )
+        };
+        for limit in [25, 50, 100] {
+            let mut seen = BTreeSet::new();
+            let mut cursor = None;
+            loop {
+                let response = page(limit, cursor)?;
+                for row in response["items"].as_array().unwrap() {
+                    assert_eq!(row["outcome"], "success", "{limit} {row}");
+                    assert!(
+                        seen.insert(row["callId"].as_str().unwrap().to_owned()),
+                        "{limit} {row}"
+                    );
+                }
+                cursor = response["nextCursor"].as_str().map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(seen, (0..1160).map(|n| format!("call-{n}")).collect());
+        }
+        add(0, "started", "second")?;
+        let first = page(200, None)?;
+        let mut cursor = first["nextCursor"].as_str().map(str::to_owned);
+        add(0, "completed", "second")?;
+        add(1200, "started", "s")?;
+        let mut incomplete = Vec::new();
+        while cursor.is_some() {
+            let next = page(200, cursor)?;
+            incomplete.extend(
+                next["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v["outcome"] == "incomplete")
+                    .cloned(),
+            );
+            cursor = next["nextCursor"].as_str().map(str::to_owned);
+        }
+        assert_eq!(incomplete.len(), 1);
+        assert_eq!(incomplete[0]["sessionId"], "second");
+        Ok(())
+    }
 }
 
-fn decode_cursor(cursor: &str) -> Result<(String, String)> {
+fn decode_cursor(cursor: &str, scope: &str) -> Result<(i64, String, String)> {
+    let invalid = || RuntimeError::Input("Call history query or cursor is invalid".to_owned());
     if cursor.is_empty() || cursor.len() > 1024 {
-        return Err(RuntimeError::Input(
-            "Call history query or cursor is invalid".to_owned(),
-        ));
+        return Err(invalid());
     }
-    let bytes = URL_SAFE_NO_PAD
-        .decode(cursor)
-        .map_err(|_| RuntimeError::Input("Call history query or cursor is invalid".to_owned()))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| RuntimeError::Input("Call history query or cursor is invalid".to_owned()))?;
-    let (timestamp, id) = text
-        .split_once('\n')
-        .ok_or_else(|| RuntimeError::Input("Call history query or cursor is invalid".to_owned()))?;
-    Ok((timestamp.to_owned(), id.to_owned()))
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+    let (binding, high, timestamp, id): (String, i64, String, String) =
+        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if binding != scope || high < 0 || id.is_empty() || timestamp.is_empty() {
+        return Err(invalid());
+    }
+    Ok((high, timestamp, id))
 }
 
 pub(crate) fn doctor_goals(store: &Store, args: DoctorGoalsArgs) -> Result<Value> {
@@ -459,40 +574,34 @@ pub(crate) fn doctor_goals(store: &Store, args: DoctorGoalsArgs) -> Result<Value
         return Err(RuntimeError::Input("Invalid Doctor Goal view".to_owned()));
     }
     let connection = store.connection()?;
+    crate::store::workspace_registration(&connection, &args.workspace_id)?;
     let mut statement = connection.prepare_cached(
-        "SELECT g.id, g.goal_key, g.objective, g.status, g.updated_at,
+        "SELECT * FROM (SELECT g.id, g.goal_key, g.objective, g.status, g.updated_at,
                 EXISTS(SELECT 1 FROM native_audit_events a WHERE a.workspace_id = g.workspace_id
                     AND json_extract(a.metadata_json, '$.goalId') = g.id
-                    AND json_extract(a.metadata_json, '$.phase') = 'completed'),
+                    AND json_extract(a.metadata_json, '$.phase') IN ('started','completed')) AS calls,
                 (g.terminal_summary IS NOT NULL AND trim(g.terminal_summary) <> '')
                     OR EXISTS(SELECT 1 FROM goal_checkpoints c WHERE c.goal_id = g.id
-                        AND trim(c.summary) <> '')
-         FROM goals g WHERE g.workspace_id = ?1
-         ORDER BY g.updated_at DESC, g.id DESC LIMIT 100",
+                        AND trim(c.summary) <> '') AS results
+         FROM goals g JOIN workspace_history h ON g.workspace_id = h.source_id
+         WHERE h.current_id = ?1)
+         WHERE ?2 IS NULL OR (?2 = 'calls' AND calls) OR (?2 = 'results' AND results)
+         ORDER BY updated_at DESC, id DESC LIMIT 100",
     )?;
     let rows = statement
-        .query_map([&args.workspace_id], |row| {
+        .query_map(params![args.workspace_id, args.view], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, bool>(5)?,
-                row.get::<_, bool>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let items: Vec<Value> = rows
         .into_iter()
-        .filter(
-            |(_, _, _, _, _, has_calls, has_results)| match args.view.as_deref() {
-                Some("calls") => *has_calls,
-                Some("results") => *has_results,
-                _ => true,
-            },
-        )
-        .map(|(goal_id, goal_key, objective, status, updated_at, _, _)| {
+        .map(|(goal_id, goal_key, objective, status, updated_at)| {
             json!({
                 "goalId": goal_id,
                 "goalKey": goal_key,
@@ -503,6 +612,42 @@ pub(crate) fn doctor_goals(store: &Store, args: DoctorGoalsArgs) -> Result<Value
         })
         .collect();
     Ok(Value::Array(items))
+}
+
+fn verify_artifact(
+    files: Option<&crate::files::WorkspaceFiles>,
+    path: &str,
+    expected: &str,
+) -> &'static str {
+    use std::io::Read;
+    let Some(files) = files else {
+        return "unverified";
+    };
+    let Ok(relative) = files.scoped_path(std::path::Path::new(path)) else {
+        return "unverified";
+    };
+    let Ok(mut file) = files.open_guarded_read(relative) else {
+        return "failed";
+    };
+    let mut hash = Sha256::new();
+    const MAX: u64 = 25 * 1024 * 1024;
+    let mut buf = [0u8; 32768];
+    let mut total = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) if total + n as u64 <= MAX => {
+                hash.update(&buf[..n]);
+                total += n as u64
+            }
+            _ => return "failed",
+        }
+    }
+    if hex::encode(hash.finalize()) == expected {
+        "verified"
+    } else {
+        "failed"
+    }
 }
 
 pub(crate) fn task_result(store: &Store, args: TaskResultArgs) -> Result<Value> {
@@ -525,7 +670,7 @@ pub(crate) fn task_result(store: &Store, args: TaskResultArgs) -> Result<Value> 
                           next_action, plan_json, blockers_json, updated_at, terminal_summary,
                           engineering_metadata_json
                    FROM goals WHERE id = ?1)
-             WHERE workspace_id = ?2",
+             WHERE workspace_id IN (SELECT source_id FROM workspace_history WHERE current_id = ?2)",
             params![args.goal_id, args.workspace_id],
             |row| {
                 Ok((
@@ -585,7 +730,7 @@ pub(crate) fn task_result(store: &Store, args: TaskResultArgs) -> Result<Value> 
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let checks: Vec<Value> = engineering
+    let mut checks: Vec<Value> = engineering
         .and_then(|value| serde_json::from_str::<Value>(&value).ok())
         .and_then(|value| value["gates"].as_array().cloned())
         .map(|gates| {
@@ -601,6 +746,83 @@ pub(crate) fn task_result(store: &Store, args: TaskResultArgs) -> Result<Value> 
                 .collect()
         })
         .unwrap_or_default();
+    let run: Option<(String, String)> = connection
+        .query_row(
+            "SELECT result_json,finished_at FROM native_workflow_runs
+         WHERE goal_id=?1 AND workspace_id=?2 AND state='completed' AND result_json IS NOT NULL",
+            params![goal_id, workspace_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let registration = crate::store::workspace_registration(&connection, &args.workspace_id)?;
+    let may_read = registration.archived_at.is_none()
+        && crate::mcp::workflow_permissions(&connection)?["defaults"]["READ"] == "ALLOW";
+    let checkpoint_files = {
+        let mut query = connection.prepare(
+            "SELECT c.id,c.created_at,json_extract(e.value,'$.value')
+            FROM goal_checkpoints c,json_each(c.evidence_json) e
+            WHERE c.goal_id=?1 AND json_extract(e.value,'$.value') LIKE 'file-checkpoint:%'
+            ORDER BY c.revision DESC LIMIT 100",
+        )?;
+        query
+            .query_map([&goal_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    drop(connection);
+    let mut artifacts = vec![];
+    let mut changes = vec![];
+    let files = may_read
+        .then(|| crate::files::WorkspaceFiles::open(registration.workspace).ok())
+        .flatten();
+    if let Some((report, at)) = run {
+        let report: Value = serde_json::from_str(&report).unwrap_or(Value::Null);
+        for gate in report["engineeringChecks"].as_array().into_iter().flatten() {
+            let status = match gate["state"].as_str() {
+                Some("completed") if gate["exitCode"] == 0 => "passed",
+                Some("failed") => "failed",
+                Some("running") => "running",
+                _ => "unknown",
+            };
+            checks.push(json!({"name":gate["gate"],"status":status}));
+        }
+        for missing in report["unverified"].as_array().into_iter().flatten() {
+            checks.push(json!({"name":missing,"status":"unknown"}));
+        }
+        for (i, entry) in report["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(8)
+            .enumerate()
+        {
+            let (Some(path), Some(expected)) = (entry["path"].as_str(), entry["sha256"].as_str())
+            else {
+                continue;
+            };
+            let mut artifact = entry.clone();
+            artifact["verification"] = json!(verify_artifact(files.as_ref(), path, expected));
+            changes.push(json!({"operationId":format!("{goal_id}-{i}"),"path":path,"action":"created","observedAt":at}));
+            artifacts.push(artifact);
+        }
+    }
+    // Only native, authenticated checkpoints attest a file change. A free-form
+    // evidence note and a completed Goal do not establish a current file hash.
+    if may_read {
+        for (checkpoint, at, reference) in checkpoint_files {
+            let Some(id) = reference.strip_prefix("file-checkpoint:") else {
+                continue;
+            };
+            if let Ok((item, _)) = crate::file_checkpoints::recover(store, &workspace_id, id) {
+                changes.push(json!({"operationId":format!("{checkpoint}-{id}"),"path":item.path,"action":"checkpoint","observedAt":at}));
+            }
+        }
+    }
     let mut progress = json!({
         "currentPhase": phase,
         "nextAction": next_action,
@@ -612,13 +834,14 @@ pub(crate) fn task_result(store: &Store, args: TaskResultArgs) -> Result<Value> 
         progress["terminalSummary"] = Value::String(terminal);
     }
     Ok(json!({
-        "workspaceId": workspace_id,
+        "workspaceId": args.workspace_id,
+        "sourceWorkspaceId": workspace_id,
         "goalId": goal_id,
         "goalRevision": revision,
         "status": status,
         "progress": progress,
-        "observedChanges": [],
-        "artifacts": [],
+        "observedChanges": changes,
+        "artifacts": artifacts,
         "checks": checks,
         "blockers": blockers,
         "lastCheckpointId": last_checkpoint.map(|(id, _)| id),
@@ -626,11 +849,55 @@ pub(crate) fn task_result(store: &Store, args: TaskResultArgs) -> Result<Value> 
     }))
 }
 
+// A task reference in an arbitrary checkpoint is never proof of ownership.
+// Also check outside the displayed page before allowing a destructive action.
+fn provider_state(
+    store: &Store,
+    db: &rusqlite::Connection,
+    workspace: &str,
+    goal: &str,
+    task: &Value,
+) -> Result<Value> {
+    let id = task["taskId"].as_str().unwrap_or_default();
+    let provider = task["provider"].as_str().unwrap_or_default();
+    let shared:bool=task["role"]=="supporting_service" || db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goals g, json_each(CASE WHEN json_valid(g.tracked_tasks_json) THEN g.tracked_tasks_json ELSE '[]' END) t
+         WHERE g.workspace_id=?1 AND g.status IN ('active','blocked') AND g.id<>?2
+         AND json_extract(t.value,'$.taskId')=?3 AND json_extract(t.value,'$.provider')=?4)",
+         params![workspace,goal,id,provider],|r|r.get(0))?;
+    if shared {
+        return Ok(json!({"ownership":"shared","canCancel":false}));
+    }
+    let mut result = json!({"ownership":"unknown","canCancel":false});
+    let active: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goals WHERE id=?1 AND workspace_id=?2 AND status='active')",
+        params![goal, workspace],
+        |r| r.get(0),
+    )?;
+    if provider == "process" {
+        if let Some(process)=store.mcp_processes.goal_process(workspace,goal,id)?{
+            result=process;
+        } else if id==goal && let Some(state)=db.query_row(
+            "SELECT r.state FROM native_workflow_runs r JOIN goals g ON r.goal_id=g.id AND r.workspace_id=g.workspace_id
+             WHERE r.workspace_id=?1 AND r.goal_id=?2 AND g.owner_client_id=?3 AND r.finished_at IS NULL",
+             params![workspace,goal,crate::workflows::runs::OWNER],|r|r.get::<_,String>(0)).optional()?{
+            result=json!({"ownership":"owned","canCancel":matches!(state.as_str(),"queued"|"running"),"state":state,"workflow":true});
+        }
+    } else if provider == "shell" && store.shell_jobs.owned(workspace, goal, id, false) {
+        result = json!({"ownership":"owned","canCancel":true,"state":"running"});
+    }
+    if !active || task["role"] != "blocking_job" || task["cancelWithGoal"] != true {
+        result["canCancel"] = json!(false)
+    }
+    Ok(result)
+}
+
 pub(crate) fn resource_snapshot(store: &Store, args: ResourceSnapshotArgs) -> Result<Value> {
     if args.workspace_id.is_empty() || args.workspace_id.len() > 128 {
         return Err(RuntimeError::Input("Workspace not registered".to_owned()));
     }
     let connection = store.connection()?;
+    crate::store::workspace_registration(&connection, &args.workspace_id)?;
     let goals: Vec<(String, String)> = if let Some(goal_id) = &args.goal_id {
         connection
             .prepare_cached(
@@ -647,8 +914,8 @@ pub(crate) fn resource_snapshot(store: &Store, args: ResourceSnapshotArgs) -> Re
     } else {
         connection
             .prepare_cached(
-                "SELECT id, tracked_tasks_json FROM goals WHERE workspace_id = ?1
-                 ORDER BY updated_at DESC LIMIT 100",
+                "SELECT id, tracked_tasks_json FROM goals WHERE workspace_id = ?1 AND tracked_tasks_json IS NOT NULL
+                 AND tracked_tasks_json <> '[]' ORDER BY (status='active') DESC,updated_at DESC,id DESC LIMIT 101",
             )?
             .query_map([&args.workspace_id], |row| {
                 Ok((
@@ -664,36 +931,40 @@ pub(crate) fn resource_snapshot(store: &Store, args: ResourceSnapshotArgs) -> Re
     }
     let mut resources = Vec::new();
     let mut seen = BTreeSet::new();
-    for (goal_id, tracked) in goals {
+    let mut truncated = goals.len() > 100;
+    'page: for (goal_id, tracked) in goals.into_iter().take(100) {
         let tasks: Value = serde_json::from_str(&tracked).unwrap_or_else(|_| json!([]));
         for task in tasks.as_array().into_iter().flatten() {
             let task_id = task["taskId"].as_str().unwrap_or_default();
             let provider = task["provider"].as_str().unwrap_or("process");
             let role = task["role"].as_str().unwrap_or("blocking_job");
-            if task_id.is_empty() || !seen.insert((goal_id.clone(), task_id.to_owned())) {
+            if task_id.is_empty()
+                || !seen.insert((goal_id.clone(), provider.to_owned(), task_id.to_owned()))
+            {
                 continue;
             }
-            resources.push(json!({
-                "taskId": task_id,
-                "provider": provider,
-                "goalId": goal_id,
-                "role": role,
-                "ownership": if role == "supporting_service" { "shared" } else { "unknown" },
-                "canCancel": false,
-            }));
             if resources.len() == 200 {
-                break;
+                truncated = true;
+                break 'page;
             }
-        }
-        if resources.len() == 200 {
-            break;
+            let mut row = provider_state(store, &connection, &args.workspace_id, &goal_id, task)?;
+            row["taskId"] = json!(task_id);
+            row["goalId"] = json!(goal_id);
+            row["provider"] = json!(provider);
+            row["role"] = json!(role);
+            resources.push(row);
         }
     }
+    drop(connection);
+    let sample = crate::process_metrics::sample(None)
+        .map(|s| json!({"rssBytes":s.bytes,"cpuAveragePercent":s.cpu}));
     Ok(json!({
         "workspaceId": args.workspace_id,
         "sampledAt": now(),
         "stale": false,
-        "coverage": "unknown",
+        "coverage": if truncated||sample.is_some()||!resources.is_empty(){"partial"}else{"unknown"},
+        "truncated":truncated,
+        "nativeRuntime":sample,
         "contextScope": "unavailable",
         "resources": resources,
         "context": {
@@ -1703,9 +1974,10 @@ pub(crate) fn cancel_goal_task(store: &Store, args: CancelTaskArgs) -> Result<Va
         ));
     }
     let connection = store.connection()?;
+    crate::store::workspace_registration(&connection, &args.workspace_id)?;
     let tracked: Option<String> = connection
         .query_row(
-            "SELECT tracked_tasks_json FROM goals WHERE id = ?1 AND workspace_id = ?2",
+            "SELECT COALESCE(tracked_tasks_json,'[]') FROM goals WHERE id = ?1 AND workspace_id = ?2",
             params![args.goal_id, args.workspace_id],
             |row| row.get(0),
         )
@@ -1722,14 +1994,50 @@ pub(crate) fn cancel_goal_task(store: &Store, args: CancelTaskArgs) -> Result<Va
     }) else {
         return Ok(json!({ "taskId": args.task_id, "status": "not_found" }));
     };
-    if task["role"].as_str() != Some("blocking_job") || task["cancelWithGoal"] != true {
-        return Ok(json!({ "taskId": args.task_id, "status": "skipped" }));
+    let state = provider_state(store, &connection, &args.workspace_id, &args.goal_id, task)?;
+    let outcome = |status: &str| Ok(json!({"taskId":args.task_id,"status":status}));
+    if state["canCancel"] != true {
+        return outcome(
+            if matches!(
+                state["state"].as_str(),
+                Some("exited" | "stopped" | "failed")
+            ) {
+                "already_terminal"
+            } else {
+                "skipped"
+            },
+        );
     }
-    Ok(json!({
-        "taskId": args.task_id,
-        "status": "failed",
-        "error": "The native runtime does not own a live cancellable provider for this tracked task",
-    }))
+    if state["workflow"] == true {
+        let requested =
+            crate::workflows::runs::request_stop(&connection, &args.workspace_id, &args.goal_id)?;
+        return outcome(if requested {
+            "cancellation_requested"
+        } else {
+            "skipped"
+        });
+    }
+    if args.provider == "shell" {
+        let requested =
+            store
+                .shell_jobs
+                .owned(&args.workspace_id, &args.goal_id, &args.task_id, true);
+        return outcome(if requested {
+            "cancellation_requested"
+        } else {
+            "not_found"
+        });
+    }
+    if args.provider == "process"
+        && store.mcp_processes.stop_goal_process(
+            &args.workspace_id,
+            &args.goal_id,
+            &args.task_id,
+        )?
+    {
+        return outcome("cancelled");
+    }
+    outcome("skipped")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1842,6 +2150,7 @@ pub(crate) fn recovery_summary(store: &Store, args: RecoverySummaryArgs) -> Resu
             "Recovery workspace ID is invalid".to_owned(),
         ));
     }
+    crate::store::workspace_registration(&*store.connection()?, &args.workspace_id)?;
     let profile = Dir::open_ambient_dir(store.profile_dir(), ambient_authority())?;
     let root = Path::new("recovery-trash");
     let workspace_root = root.join(&args.workspace_id);
@@ -1960,6 +2269,126 @@ mod task_restore_tests {
         assert!(result["rollbackCheckpointId"].is_string());
         assert_eq!(std::fs::read(root.path().join("a.txt"))?, b"before");
         assert_eq!(std::fs::read(root.path().join("b.txt"))?, b"before");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    use crate::{files::WorkspaceFiles, mcp::McpHost, store::write_setting};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn only_same_session_unique_owned_process_can_be_stopped() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        let project = store.register_workspace(root.path())?;
+        let workspace = &project.id;
+        let actor = "desktop-mcp-http";
+        {
+            let db = store.connection()?;
+            write_setting(&db, "permission_profile", "full")?;
+            write_setting(&db, "desktop_full_bypass_all", "true")?;
+        }
+        let owner = McpHost::new(WorkspaceFiles::open(project.clone())?, store.clone(), actor);
+        let foreign = McpHost::new(WorkspaceFiles::open(project.clone())?, store.clone(), actor);
+        let create = |key: &str| {
+            store.run_goal(workspace,actor,serde_json::from_value(json!({
+            "goalKey":key,"objective":"Measure a fixture process","scheduledContinuation":"off"
+        })).unwrap())
+        };
+        let goal = create("ours")?;
+        let id = goal["goalId"].as_str().unwrap();
+        let command = if cfg!(windows) {
+            json!({"executable":"ping.exe","args":["-n","45","127.0.0.1"]})
+        } else {
+            json!({"executable":"/bin/sleep","args":["45"]})
+        };
+        let started = owner
+            .invoke("process_start".into(), command.as_object().unwrap().clone())
+            .await
+            .structured_content
+            .unwrap();
+        let task_id = started["processId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"));
+        let tracked = json!([{"provider":"process","taskId":task_id,"role":"blocking_job","cancelWithGoal":true}]);
+        let cp = |g: &Value, tasks: &Value| {
+            json!({"goalId":g["goalId"],"expectedRevision":g["revision"],"currentPhase":"measure",
+            "summary":"fixture","nextAction":"check ownership","trackedTasks":tasks})
+        };
+        let snapshot = || {
+            resource_snapshot(
+                &store,
+                ResourceSnapshotArgs {
+                    workspace_id: workspace.clone(),
+                    goal_id: Some(id.into()),
+                },
+            )
+        };
+        let stop = |confirmed| {
+            cancel_goal_task(
+                &store,
+                CancelTaskArgs {
+                    workspace_id: workspace.clone(),
+                    goal_id: id.into(),
+                    task_id: task_id.into(),
+                    provider: "process".into(),
+                    user_confirmed: confirmed,
+                },
+            )
+        };
+        let first = foreign
+            .invoke(
+                "checkpoint_goal".into(),
+                cp(&goal, &tracked).as_object().unwrap().clone(),
+            )
+            .await
+            .structured_content
+            .unwrap();
+        assert!(first["revision"].is_number(), "{first}");
+        assert_eq!(snapshot()?["resources"][0]["canCancel"], false);
+        assert_eq!(stop(true)?["status"], "skipped");
+        let updated = owner
+            .invoke(
+                "checkpoint_goal".into(),
+                cp(&first, &tracked).as_object().unwrap().clone(),
+            )
+            .await
+            .structured_content
+            .unwrap();
+        assert!(updated["revision"].is_number(), "{updated}");
+        let measured = snapshot()?;
+        assert_eq!(measured["resources"][0]["canCancel"], true, "{measured}");
+        assert!(
+            measured["resources"][0]["workingSetBytes"].is_number(),
+            "{measured}"
+        );
+        assert!(
+            measured["nativeRuntime"]["rssBytes"]
+                .as_u64()
+                .is_some_and(|v| v > 0)
+        );
+        assert!(stop(false).is_err());
+        let other = create("shared")?;
+        let shared = store.checkpoint_goal(
+            workspace,
+            actor,
+            serde_json::from_value(cp(&other, &tracked)).unwrap(),
+        )?;
+        assert_eq!(snapshot()?["resources"][0]["ownership"], "shared");
+        assert_eq!(stop(true)?["status"], "skipped");
+        store.checkpoint_goal(
+            workspace,
+            actor,
+            serde_json::from_value(cp(&shared, &json!([]))).unwrap(),
+        )?;
+        assert_eq!(stop(true)?["status"], "cancelled");
+        assert_eq!(stop(true)?["status"], "already_terminal");
+        assert_eq!(snapshot()?["resources"][0]["state"], "stopped");
+        assert!(!store.mcp_processes.has_active_in_workspace(workspace)?);
         Ok(())
     }
 }
