@@ -34,7 +34,7 @@ pub(super) fn validate(req: &Value) -> Result<()> {
     window_id(req)?;
     if req["max_items"]
         .as_u64()
-        .is_some_and(|v| !(1..=500).contains(&v))
+        .is_some_and(|v| !(1..=super::MAX_UI_ITEMS).contains(&v))
     {
         return Err(invalid("max_items must be between 1 and 500"));
     }

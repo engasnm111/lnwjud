@@ -22,6 +22,9 @@ mod raster;
 
 type Object = Map<String, Value>;
 static INTERACTION: Mutex<()> = Mutex::new(());
+const MAX_DEPTH: u64 = 12;
+const MAX_ITEMS: u64 = 2000;
+const MAX_UI_ITEMS: u64 = 500;
 
 macro_rules! actions {
     ($name:ident, $($action:ident),+ $(,)?) => {
@@ -124,7 +127,7 @@ actions!(Audio, Inspect, Play);
 // The typed decoder validates the original JSON object. Pass that same object
 // on so provider-specific fields retain their spelling and omitted defaults.
 macro_rules! request {
-    ($name:ident, $($field:ident : $ty:ty),+ $(,)?) => {
+    ($name:ident, $($(#[$attr:meta])* $field:ident : $ty:ty),+ $(,)?) => {
         #[derive(Deserialize, JsonSchema)]
         #[serde(deny_unknown_fields)]
         #[allow(non_snake_case, dead_code)]
@@ -132,11 +135,16 @@ macro_rules! request {
             workspaceId: Option<String>,
             approvalId: Option<String>,
             timeout_seconds: Option<f64>,
-            $($field: $ty),+
+            $($(#[$attr])* $field: $ty),+
         }
     }
 }
-request!(AccessibilityRequest, action: Ax, parameters: Option<Object>, display_id: Option<String>,
+request!(AccessibilityRequest, action: Ax,
+    #[schemars(extend("properties" = {
+        "max_depth": {"type": ["integer","null"], "minimum": 0, "maximum": MAX_DEPTH},
+        "max_items": {"type": ["integer","null"], "minimum": 1, "maximum": MAX_ITEMS}
+    }))]
+    parameters: Option<Object>, display_id: Option<String>,
     postcondition: Option<Object>, previousHash: Option<String>);
 request!(InputRequest, operation: Input, parameters: Option<Object>, session_id: Option<String>,
     display_id: Option<String>, expected_window_id: Option<String>, postcondition: Option<Object>);
@@ -146,20 +154,25 @@ request!(VisionRequest, action: Vision, session_id: Option<String>, region: Opti
     image_base64: Option<String>, marks: Option<Vec<Object>>, text: Option<String>, exact: Option<bool>,
     min_confidence: Option<f64>, language: Option<String>, previousHash: Option<String>);
 request!(CaptureRequest, capture: Option<Capture>, region: Option<Object>, app: Option<Object>,
-    window_index: Option<u32>, display_id: Option<String>, max_depth: Option<u8>,
-    max_items: Option<usize>, max_marks: Option<usize>, ttl_seconds: Option<u64>);
+    window_index: Option<u32>, display_id: Option<String>,
+    #[schemars(range(max = MAX_DEPTH))] max_depth: Option<u8>,
+    #[schemars(range(min = 1, max = MAX_ITEMS))] max_items: Option<usize>,
+    max_marks: Option<usize>, ttl_seconds: Option<u64>);
 request!(TargetRequest, observationId: String, markId: String, observationHash: Option<String>,
     action: Option<Target>, value: Option<String>);
 request!(ComputerRequest, action: Computer, app: Option<Object>, window_index: Option<u32>,
     capture: Option<Capture>, region: Option<Object>, display_id: Option<String>, target: Option<Object>,
     text: Option<String>, key: Option<Value>, modifiers: Option<Vec<String>>, delta_y: Option<i32>,
-    from: Option<Object>, to: Option<Object>, max_depth: Option<u8>, max_items: Option<usize>,
+    from: Option<Object>, to: Option<Object>,
+    #[schemars(range(max = MAX_DEPTH))] max_depth: Option<u8>,
+    #[schemars(range(min = 1, max = MAX_ITEMS))] max_items: Option<usize>,
     max_marks: Option<usize>, ttl_seconds: Option<u64>, expected_window_id: Option<String>);
 
 request!(ScreenshotRequest, window_id: String, previousHash: Option<String>, referenceOnly: Option<bool>);
 request!(RecordingRequest, window_id: String, output_path: String, frames: u8, interval_ms: u16);
 request!(UiRequest, window_id: String, previousHash: Option<String>,
-    max_depth: Option<u8>, max_items: Option<u16>);
+    #[schemars(range(max = MAX_DEPTH))] max_depth: Option<u8>,
+    #[schemars(range(min = 1, max = MAX_UI_ITEMS))] max_items: Option<u16>);
 request!(CompareRequest, baseline_base64: Option<String>, actual_base64: Option<String>,
     left_base64: Option<String>, right_base64: Option<String>, tolerance: Option<u8>,
     baselineId: Option<String>, actualId: Option<String>);
@@ -209,7 +222,7 @@ pub(super) fn tools() -> [ToolContract; 19] {
         ),
         schema_tool::<CompareRequest>(
             "compare_screenshot",
-            "Compare two PNGs locally. For large images use baselineId and actualId from separate capture_screenshot calls with referenceOnly=true. Consumes both references. Small images can use baseline_base64/actual_base64 or left_base64/right_base64. Returns hashes, pixel difference count and bounds. Optional tolerance is 0–255 per RGBA channel.",
+            "Compare two PNGs locally. Use baselineId and actualId from separate capture_screenshot calls with referenceOnly=true. Use the same session and workspaceId before the earlier expiresAt. Consumes both references. Small images can use baseline_base64/actual_base64 or left_base64/right_base64. Returns hashes, pixel difference count and bounds. Optional tolerance is 0–255 per RGBA channel.",
         ),
         schema_tool::<UiRequest>(
             "capture_ui_state",
@@ -390,10 +403,10 @@ pub(super) fn validate(name: &str, req: &Value) -> Result<()> {
         || req["ttl_seconds"]
             .as_u64()
             .is_some_and(|v| !(1..=300).contains(&v))
-        || req["max_depth"].as_u64().is_some_and(|v| v > 12)
+        || req["max_depth"].as_u64().is_some_and(|v| v > MAX_DEPTH)
         || req["max_items"]
             .as_u64()
-            .is_some_and(|v| !(1..=2000).contains(&v))
+            .is_some_and(|v| !(1..=MAX_ITEMS).contains(&v))
     {
         return Err(invalid("Desktop request limit out of range"));
     }
@@ -474,8 +487,8 @@ pub(super) fn validate(name: &str, req: &Value) -> Result<()> {
             if op == "set_value" && !p["value"].is_string() {
                 return Err(invalid("A string value is required"));
             }
-            for (key, max) in [("max_depth", 12), ("max_items", 2000)] {
-                if !p[key].is_null() && p[key].as_u64().is_none_or(|n| n > max) {
+            for (key, range) in [("max_depth", 0..=MAX_DEPTH), ("max_items", 1..=MAX_ITEMS)] {
+                if !p[key].is_null() && p[key].as_u64().is_none_or(|n| !range.contains(&n)) {
                     return Err(invalid("Invalid observation limit"));
                 }
             }
@@ -1032,6 +1045,52 @@ fn sequence(ctx: &Interaction<'_>, request: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_observation_limits_match_desktop_preflight() {
+        for contract in tools() {
+            let name = contract.name.as_ref();
+            let (mut request, max_items) = match name {
+                "accessibility" => (json!({"action":"inspect_elements","parameters":{}}), 2000),
+                "computer_use" => (json!({"action":"inspect"}), 2000),
+                "vision_annotated_capture" => {
+                    (json!({"capture":"window","app":{"window_id":"42"}}), 2000)
+                }
+                "capture_ui_state" | "visual_context" | "layout_metadata" | "form_context"
+                | "debug_ui" => (json!({"window_id":"42"}), 500),
+                _ => continue,
+            };
+            let properties = &contract.input_schema["properties"];
+            let limits = if name == "accessibility" {
+                &properties["parameters"]["properties"]
+            } else {
+                properties
+            };
+            assert_eq!(limits["max_depth"]["maximum"], 12, "{name}");
+            assert_eq!(limits["max_items"]["minimum"], 1, "{name}");
+            assert_eq!(limits["max_items"]["maximum"], max_items, "{name}");
+            for (depth, count, accepted) in [
+                (18, 150, false),
+                (12, 150, true),
+                (0, max_items, true),
+                (12, 0, false),
+                (12, max_items + 1, false),
+            ] {
+                let input = if name == "accessibility" {
+                    &mut request["parameters"]
+                } else {
+                    &mut request
+                };
+                input["max_depth"] = json!(depth);
+                input["max_items"] = json!(count);
+                assert_eq!(
+                    validate(name, &request).is_ok(),
+                    accepted,
+                    "{name} {request}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn routes_only_explicit_targets_and_checks_every_step() {
