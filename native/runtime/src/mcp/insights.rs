@@ -29,6 +29,20 @@ struct Context {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SymbolChanges {
+    workspace_id: Option<String>,
+    #[schemars(length(min = 1, max = 1024))]
+    query: Option<String>,
+    /// Maximum symbols returned. Inspect at least 24 files, or this many if larger.
+    #[schemars(range(min = 1, max = 100))]
+    limit: Option<usize>,
+    /// Start at this file in Git status order. Use nextFileOffset while the tree is unchanged.
+    #[serde(default)]
+    file_offset: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct History {
     workspace_id: Option<String>,
     #[schemars(range(min = 1, max = 100))]
@@ -94,10 +108,6 @@ const CONTEXTS: &[(&str, &str)] = &[
         "change_context",
         "Relate changed files to indexed imports, exports and tests that depend on them.",
     ),
-    (
-        "changed_symbols",
-        "Find declarations added, removed or modified in staged, working-tree and untracked changes.",
-    ),
 ];
 const HISTORY: &[(&str, &str)] = &[
     (
@@ -132,6 +142,10 @@ pub(super) fn tools() -> Vec<ToolContract> {
             "coverage_context",
             "Summarize measured coverage and uncovered counts from an existing Istanbul, LCOV or Cobertura report.",
         ),
+        read_tool::<SymbolChanges>(
+            "changed_symbols",
+            "Find changed declarations in patches and untracked files. Pass nextFileOffset as fileOffset to inspect later files.",
+        ),
     ];
     tools.extend(
         CONTEXTS
@@ -149,7 +163,7 @@ pub(super) fn tools() -> Vec<ToolContract> {
 pub(super) fn permission(name: &str) -> Option<Permission> {
     (matches!(
         name,
-        "project_snapshot" | "search_all" | "path_context" | "coverage_context"
+        "project_snapshot" | "search_all" | "path_context" | "coverage_context" | "changed_symbols"
     ) || CONTEXTS
         .iter()
         .chain(HISTORY)
@@ -165,6 +179,16 @@ fn checked_limit(limit: Option<usize>, max: usize) -> Result<usize> {
         )));
     }
     Ok(limit)
+}
+
+fn checked_query(query: Option<&str>) -> Result<Option<&str>> {
+    let query = query.map(str::trim);
+    if query.is_some_and(|q| q.is_empty() || q.chars().count() > 1024) {
+        return Err(RuntimeError::Input(
+            "Supply a non-empty query up to 1024 characters".into(),
+        ));
+    }
+    Ok(query)
 }
 
 fn rows(value: &Value) -> &[Value] {
@@ -210,6 +234,16 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             host.check_workspace(input.workspace_id.as_deref())?;
             coverage::report(&reader, input.path.as_deref())?
         }
+        "changed_symbols" => {
+            let input: SymbolChanges = decode_tool(name, arguments)?;
+            host.check_workspace(input.workspace_id.as_deref())?;
+            changes::changed_symbols(
+                &reader,
+                checked_query(input.query.as_deref())?,
+                checked_limit(input.limit, 100)?,
+                input.file_offset,
+            )?
+        }
         _ if HISTORY.iter().any(|&(tool, _)| tool == name) => {
             let input: History = decode_tool(name, arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
@@ -218,12 +252,7 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
         _ => {
             let input: Context = decode_tool(name, arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
-            let query = input.query.as_deref().map(str::trim);
-            if query.is_some_and(|q| q.is_empty() || q.chars().count() > 1024) {
-                return Err(RuntimeError::Input(
-                    "Supply a non-empty query up to 1024 characters".into(),
-                ));
-            }
+            let query = checked_query(input.query.as_deref())?;
             let limit = checked_limit(input.limit, 100)?;
             match name {
                 "frontend_context" | "backend_context" | "debug_context" | "dev_context" => {
