@@ -2178,6 +2178,21 @@ impl ProfileHost {
                 checkpoint_id,
                 user_confirmed,
             } => {
+                let selected = match host.project_snapshot() {
+                    Ok(snapshot) => snapshot.selected_workspace_id,
+                    Err(error) => return (desktop_reply(request_id, Err(error)), resume_tunnel),
+                };
+                if selected.as_deref() != Some(workspace_id.as_str()) {
+                    return (
+                        desktop_reply(
+                            request_id,
+                            Err(RuntimeError::Denied(
+                                "Checkpoint does not belong to the selected workspace".to_owned(),
+                            )),
+                        ),
+                        resume_tunnel,
+                    );
+                }
                 let result = host
                     .registered_files(&workspace_id)
                     .and_then(|files| {

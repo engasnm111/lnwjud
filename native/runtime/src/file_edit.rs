@@ -183,9 +183,20 @@ pub(crate) fn restore_confirmed(
             "Restoring a checkpoint requires explicit confirmation".to_owned(),
         ));
     }
+    if actor != "desktop" || workspace_id != files.workspace().id {
+        return Err(RuntimeError::Denied(
+            "Desktop confirmation does not match this workspace".into(),
+        ));
+    }
     let (checkpoint, content) =
         file_checkpoints::recover(store, &files.workspace().id, &checkpoint_id)?;
-    write(
+    if checkpoint.replacement_sha256 == file_checkpoints::REMOVED {
+        return Err(RuntimeError::Input("Choose an edit checkpoint".into()));
+    }
+    // The native confirmation is for this immutable checkpoint, including
+    // both hashes. Recheck the destination under the write transaction.
+    // MCP restore() above still requires its own bound approval.
+    write_checked(
         store,
         files,
         actor,
@@ -198,6 +209,7 @@ pub(crate) fn restore_confirmed(
             approval_id: None,
             require_approval: false,
         },
+        WriteAuthority::ApprovedSet,
     )
 }
 
@@ -701,6 +713,72 @@ impl Drop for Temporary<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_checkpoint_restores_exact_bytes_only_after_confirmation_and_hash_match() -> Result<()>
+    {
+        let project = tempfile::tempdir()?;
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        let workspace = store.register_workspace(project.path())?;
+        let id = workspace.id.clone();
+        let files = WorkspaceFiles::open(workspace)?;
+        let path = Path::new("ข้อความ.txt");
+        let target = project.path().join(path);
+        let previous = "ก่อนแก้\n".as_bytes();
+        let next = b"after";
+        let checkpoint = file_checkpoints::stage(
+            &store,
+            &id,
+            path,
+            previous,
+            &hex::encode(Sha256::digest(previous)),
+            &hex::encode(Sha256::digest(next)),
+        )?
+        .retain();
+        let rows = file_checkpoints::desktop_list(&store, &id)?;
+        assert_eq!(rows[0]["files"][0]["size"], previous.len());
+        let apply = |actor, workspace: &str, confirmed| {
+            restore_confirmed(
+                &store,
+                &files,
+                actor,
+                workspace.into(),
+                checkpoint.to_string(),
+                confirmed,
+            )
+        };
+        std::fs::write(&target, next)?;
+        assert!(matches!(
+            apply("desktop", &id, false),
+            Err(RuntimeError::Input(_))
+        ));
+        assert!(matches!(
+            apply("desktop", "another", true),
+            Err(RuntimeError::Denied(_))
+        ));
+        assert!(matches!(
+            apply("mcp", &id, true),
+            Err(RuntimeError::Denied(_))
+        ));
+        assert_eq!(std::fs::read(&target)?, next);
+        std::fs::write(&target, "newer")?;
+        assert!(matches!(
+            apply("desktop", &id, true),
+            Err(RuntimeError::Conflict(_))
+        ));
+        assert_eq!(std::fs::read(&target)?, b"newer");
+        std::fs::write(&target, next)?;
+        let restored = apply("desktop", &id, true)?;
+        assert_eq!(std::fs::read(&target)?, previous);
+        assert!(pending(&store)?.is_empty());
+        let rollback = restored.checkpoint_id.unwrap();
+        assert_eq!(
+            file_checkpoints::recover(&store, &id, &rollback.to_string())?.1,
+            "after"
+        );
+        Ok(())
+    }
 
     #[test]
     fn approval_is_preserved_only_before_dispatch_and_never_reused() -> Result<()> {

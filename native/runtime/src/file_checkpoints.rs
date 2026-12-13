@@ -33,6 +33,9 @@ pub(crate) struct Checkpoint {
     pub(crate) previous_sha256: String,
     pub(crate) replacement_sha256: String,
     created_at: String,
+    // Derived on read so existing encrypted checkpoints keep their original header.
+    #[serde(skip)]
+    previous_bytes: u64,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -105,6 +108,7 @@ pub(crate) fn stage(
         path: path.to_path_buf(),
         previous_sha256: previous_sha.to_owned(),
         replacement_sha256: replacement_sha.to_owned(),
+        previous_bytes: previous.len() as u64,
         created_at: time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| RuntimeError::Unavailable)?,
@@ -303,7 +307,7 @@ pub(crate) fn desktop_list(store: &Store, workspace: &str) -> Result<Vec<serde_j
                 "files": [{
                     "path": checkpoint.path.to_string_lossy(),
                     "contentSha256": checkpoint.previous_sha256,
-                    "size": 0,
+                    "size": checkpoint.previous_bytes,
                 }],
             })
         })
@@ -364,11 +368,17 @@ fn read_header(path: &Path, workspace: &str, id: Uuid) -> Result<(Checkpoint, Ve
     }
     let mut associated = vec![0; length];
     file.read_exact(&mut associated)?;
-    let header: Checkpoint =
+    let mut header: Checkpoint =
         serde_json::from_slice(&associated).map_err(|_| invalid_checkpoint())?;
     if header.checkpoint_id != id || header.workspace_id != workspace {
         return Err(invalid_checkpoint());
     }
+    // AES-GCM appends a 16-byte tag and does not pad the plaintext.
+    header.previous_bytes = metadata
+        .len()
+        .checked_sub((4 + length + NONCE_LEN + 16) as u64)
+        .filter(|size| *size <= MAX_CONTENT as u64)
+        .ok_or_else(invalid_checkpoint)?;
     Ok((header, associated, file))
 }
 
