@@ -172,8 +172,7 @@ fn current_release_flavor(desktop: &Desktop) -> app_updates::ReleaseFlavor {
     }
     #[cfg(target_os = "linux")]
     {
-        let appimage =
-            app_updates::appimage::supported() || std::env::var_os("APPIMAGE").is_some();
+        let appimage = app_updates::appimage::supported() || std::env::var_os("APPIMAGE").is_some();
         match (appimage, cfg!(target_arch = "aarch64")) {
             (true, true) => app_updates::ReleaseFlavor::LinuxAppImageArm64,
             (true, false) => app_updates::ReleaseFlavor::LinuxAppImageX64,
@@ -240,9 +239,9 @@ impl ShellCommand {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty() && s.len() <= 4096)
                     .ok_or_else(invalid)?;
-                return Ok(Some(Self::ImportExistingProfileIntoPortable(PathBuf::from(
-                    source,
-                ))));
+                return Ok(Some(Self::ImportExistingProfileIntoPortable(
+                    PathBuf::from(source),
+                )));
             }
             "importExistingProfileIntoPortable" => return Err(invalid()),
             "exportWorkLog" => {
@@ -575,7 +574,10 @@ impl ShellCommand {
                     })
                     .await
                     .map_err(|_| {
-                        IpcError::new("INTERNAL_ERROR", "Could not inspect portable profile status")
+                        IpcError::new(
+                            "INTERNAL_ERROR",
+                            "Could not inspect portable profile status",
+                        )
                     })??;
                     return serde_json::to_value(status).map_err(|_| {
                         IpcError::new("INTERNAL_ERROR", "Could not encode portable profile status")
@@ -596,7 +598,10 @@ impl ShellCommand {
                     })
                     .await
                     .map_err(|_| {
-                        IpcError::new("INTERNAL_ERROR", "Could not update portable migration state")
+                        IpcError::new(
+                            "INTERNAL_ERROR",
+                            "Could not update portable migration state",
+                        )
                     })??;
                     return Ok(serde_json::json!({ "dismissed": dismissed }));
                 }
@@ -627,7 +632,10 @@ impl ShellCommand {
                         ));
                     }
                     let _import = desktop.importing_profile.try_lock().map_err(|_| {
-                        IpcError::new("CONFLICT", "A portable profile import is already in progress")
+                        IpcError::new(
+                            "CONFLICT",
+                            "A portable profile import is already in progress",
+                        )
                     })?;
                     let staged = async_runtime::spawn_blocking(move || {
                         lnwjud_runtime::desktop_profile::stage_portable_profile_import(
@@ -1350,7 +1358,11 @@ fn choose_legacy_profile_interactively(
                 continue;
             }
             MessageDialogResult::No if index + 1 < candidates.len() => continue,
-            _ => return Err("Profile selection was cancelled. No existing data was changed.".into()),
+            _ => {
+                return Err(
+                    "Profile selection was cancelled. No existing data was changed.".into(),
+                );
+            }
         }
     }
     Err("No legacy profile was selected.".into())
@@ -1691,7 +1703,10 @@ mod tests {
         }
         let import_ok = json!({"command":"importExistingProfileIntoPortable","sourcePath":"C:/Users/Test/AppData/Roaming/lnwjud"});
         assert!(matches!(
-            ShellCommand::from_request("importExistingProfileIntoPortable", import_ok.as_object().unwrap()),
+            ShellCommand::from_request(
+                "importExistingProfileIntoPortable",
+                import_ok.as_object().unwrap()
+            ),
             Ok(Some(ShellCommand::ImportExistingProfileIntoPortable(_)))
         ));
         for invalid in [

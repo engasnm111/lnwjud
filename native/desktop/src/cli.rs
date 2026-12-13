@@ -1,9 +1,9 @@
+#[cfg(any(windows, target_os = "linux"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
-#[cfg(any(windows, target_os = "linux"))]
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
 use lnwjud_runtime::desktop_profile;
@@ -501,9 +501,11 @@ mod tests {
             Some(candidate.clone())
         );
         // A path without the update marker is never treated as staged.
-        assert!(profile(Some(original.data_path.clone()))
-            .pending_staged_app_profile(false)
-            .is_err());
+        assert!(
+            profile(Some(original.data_path.clone()))
+                .pending_staged_app_profile(false)
+                .is_err()
+        );
 
         staged.promote().unwrap();
         assert_eq!(profile(None).resolve().unwrap(), candidate);

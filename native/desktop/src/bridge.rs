@@ -153,10 +153,7 @@ impl RuntimeSession {
         }
     }
 
-    fn try_send_pending(
-        &self,
-        pending: Pending,
-    ) -> IpcResult<std::result::Result<(), Pending>> {
+    fn try_send_pending(&self, pending: Pending) -> IpcResult<std::result::Result<(), Pending>> {
         let commands = {
             let guard = self
                 .active
@@ -173,9 +170,10 @@ impl RuntimeSession {
         };
         match commands.try_send(pending) {
             Ok(()) => Ok(Ok(())),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                Err(IpcError::new("RESOURCE_LIMIT", "The desktop runtime is busy"))
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err(IpcError::new(
+                "RESOURCE_LIMIT",
+                "The desktop runtime is busy",
+            )),
             Err(mpsc::error::TrySendError::Closed(pending)) => Ok(Err(pending)),
         }
     }
