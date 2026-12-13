@@ -1691,6 +1691,14 @@ mod tests {
         Ok(())
     }
 
+    fn long_running_process() -> Value {
+        if cfg!(windows) {
+            json!({"executable":"ping.exe","args":["-n","30","127.0.0.1"]})
+        } else {
+            json!({"executable":"/bin/sleep","args":["30"]})
+        }
+    }
+
     #[tokio::test]
     async fn development_mutations_need_no_worker_lease_and_process_handles_are_connection_scoped()
     -> Result<()> {
@@ -1711,12 +1719,8 @@ mod tests {
         let call = |name: &str, arguments: Value| {
             host.invoke(name.to_owned(), arguments.as_object().unwrap().clone())
         };
-        let executable = std::env::current_exe()?;
-        let started = call(
-            "process_start",
-            json!({"executable": executable, "args":["--list"]}),
-        )
-        .await;
+        // A short-lived command can exit before the owner asks to stop it.
+        let started = call("process_start", long_running_process()).await;
         assert!(!started.is_error.unwrap_or_default(), "{started:?}");
         let process_id = started.structured_content.unwrap()["processId"]
             .as_str()
@@ -1813,14 +1817,7 @@ mod tests {
         let started = host
             .invoke(
                 "process_start".to_owned(),
-                if cfg!(windows) {
-                    json!({"executable":"ping.exe","args":["-n","30","127.0.0.1"]})
-                } else {
-                    json!({"executable":"/bin/sleep","args":["30"]})
-                }
-                .as_object()
-                .unwrap()
-                .clone(),
+                long_running_process().as_object().unwrap().clone(),
             )
             .await;
         assert!(!started.is_error.unwrap_or_default(), "{started:?}");

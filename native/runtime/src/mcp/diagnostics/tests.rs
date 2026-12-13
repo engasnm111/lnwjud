@@ -116,7 +116,17 @@ fn nested_diagnostics_stay_in_the_selected_active_project() -> Result<()> {
         );
     };
     denied("workspace_info", json!({"workspaceId":first}));
-    denied("read_file", json!({"path":primary.path().join("note.txt")}));
+    // macOS temporary paths can use /var while registration records /private/var.
+    let other_project = host.files.workspace().real_root_path.join("note.txt");
+    denied("read_file", json!({"path":other_project}));
+    let outside = dunce::canonicalize(profile.path())?.join("note.txt");
+    assert_eq!(
+        scoped
+            .read_child("read_file", json!({"path":outside}))
+            .unwrap_err()
+            .code(),
+        "PATH_OUTSIDE_WORKSPACE"
+    );
     set_tool_availability(&host.store, "system_info", Some(false))?;
     denied("system_info", json!({}));
     set_tool_availability(&host.store, "system_info", None)?;
