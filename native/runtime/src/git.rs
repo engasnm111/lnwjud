@@ -16,6 +16,9 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::{Result, RuntimeError, files::WorkspaceFiles};
 
+#[cfg(test)]
+mod desktop_tests;
+
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_BYTES: usize = 1024 * 1024;
 const MAX_STATUS: usize = 5_000;
@@ -213,26 +216,8 @@ pub(crate) fn desktop_summary(files: &WorkspaceFiles) -> Result<serde_json::Valu
     }))
 }
 
-pub(crate) fn desktop_diff(
-    files: &WorkspaceFiles,
-    path: PathBuf,
-    staged: bool,
-) -> Result<serde_json::Value> {
-    let result = diff(
-        files,
-        GitDiffArgs {
-            workspace_id: files.workspace().id.clone(),
-            path: Some(path.clone()),
-            staged,
-            max_bytes: None,
-        },
-    )?;
-    Ok(serde_json::json!({
-        "path": path,
-        "patch": result.patch,
-        "truncated": result.truncated,
-    }))
-}
+mod desktop;
+pub(crate) use desktop::{desktop_diff, desktop_project_summary};
 
 fn status_entries(repo: &Repository) -> Result<git2::Statuses<'_>> {
     let mut options = StatusOptions::new();

@@ -14,11 +14,11 @@
     "projects": {
       "th": {
         "title": "นำโปรเจกต์ออกได้โดยเก็บประวัติ",
-        "description": "นำโปรเจกต์ที่จบงานแล้วออกจากรายการได้โดยเก็บโฟลเดอร์ ไฟล์ Git และประวัติงานไว้ หากยังมีงานค้าง แอปจะแจ้งให้จัดการก่อน"
+        "description": "ถอดทะเบียนโปรเจกต์ได้โดยเก็บโฟลเดอร์ ไฟล์ Git และประวัติงานไว้ หากมีงานค้าง แอปจะแจ้งให้จัดการก่อน หน้า Git เปิดดูข้อความ รูปภาพ และเนื้อหา Word, PDF, Excel กับ PowerPoint ได้ตั้งแต่ก่อนเพิ่มไฟล์เข้า Git"
       },
       "en": {
         "title": "Remove a project and keep its history",
-        "description": "Unregister a project after its work ends. Its files, Git repository and past jobs stay intact. The app explains when pending work prevents removal."
+        "description": "Unregister a project while keeping its files, Git repository and past jobs. The app explains when pending work prevents removal. The Git view now previews text, images and content from Word, PDF, Excel and PowerPoint files even before you stage them."
       }
     },
     "office": {

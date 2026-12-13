@@ -67,6 +67,45 @@ const WORD: &str = r#"<w:document xmlns:w="urn:word"><w:body>
     </w:body></w:document>"#;
 
 #[test]
+fn git_document_previews_use_guarded_bytes_and_distinguish_index_from_disk() -> Result<()> {
+    let f = Fixture::new()?;
+    let root = f.project.path();
+    let repo = git2::Repository::init(root).unwrap();
+    let preview = |path:&str, staged:bool| crate::git::desktop_diff(&f.host.files, path.into(), staged);
+    f.package("ใหม่.DOCX", &[("word/document.xml", WORD)])?;
+    let first = preview("ใหม่.DOCX", false)?;
+    assert_eq!(first["newDocument"]["sections"][0]["text"],"หัวข้อ\nFirst\tSecond");
+    assert!(first.get("oldDocument").is_none());
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("ใหม่.DOCX")).unwrap();
+    index.write().unwrap();
+    f.package("ใหม่.DOCX", &[("word/document.xml", &WORD.replace("First","revised"))])?;
+    let staged = preview("ใหม่.DOCX", true)?;
+    let work = preview("ใหม่.DOCX", false)?;
+    assert_eq!(staged["newDocument"], first["newDocument"]);
+    assert_eq!(work["oldDocument"], first["newDocument"]);
+    assert_eq!(work["newDocument"]["sections"][0]["text"],"หัวข้อ\nrevised\tSecond");
+    f.pdf("new.pdf","Git Preview");
+    let pdf=preview("new.pdf",false)?;
+    assert!(pdf["newDocument"]["sections"][0]["text"].as_str().unwrap().contains("Git Preview"));
+    f.package("new.xlsx",&[
+        ("xl/workbook.xml",r#"<workbook xmlns:r="urn:r"><sheets><sheet name="สินค้า" r:id="r1"/></sheets></workbook>"#),
+        ("xl/_rels/workbook.xml.rels",r#"<Relationships><Relationship Id="r1" Target="/xl/worksheets/sheet1.xml"/></Relationships>"#),
+        ("xl/worksheets/sheet1.xml",r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ชา</t></is></c><c r="C1"><f>1+1</f><v>7</v></c></row></sheetData></worksheet>"#),
+    ])?;
+    let book=preview("new.xlsx",false)?;
+    assert_eq!(book["newDocument"]["sections"][0]["name"],"สินค้า");
+    assert_eq!(book["newDocument"]["sections"][0]["rows"],json!([["ชา",null,7.0]]));
+    for name in ["bad.docx","bad.pdf","bad.xlsx"] {
+        fs::write(root.join(name), b"unreadable")?;
+        let bad=preview(name,false)?;
+        assert_eq!(bad["newDocument"]["error"], "unreadable");
+        assert!(bad.get("newContent").is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn merging_word_text_requires_exact_approval_and_a_new_destination() -> Result<()> {
     let f = Fixture::new()?;
     let mut request = json!({"workspaceId":f.host.files.workspace().id,"file_path":"first.docx",

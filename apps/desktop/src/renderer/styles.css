@@ -2065,6 +2065,76 @@ button.titlebar-whats-new {
   min-width: 0;
 }
 
+.git-document-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 1px;
+  background: var(--border-subtle);
+}
+
+.git-document {
+  background: var(--bg);
+  min-width: 0;
+  max-height: 66vh;
+  overflow: auto;
+  padding: 0 16px 16px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.git-document header {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  padding: 10px 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.git-document header span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.git-document article {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  margin-top: 8px;
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.git-document h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--gold-primary);
+}
+
+.git-document article p {
+  white-space: pre-wrap;
+  tab-size: 4;
+  margin: 0;
+}
+
+.git-sheet { overflow: auto; }
+.git-sheet table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.git-sheet th, .git-sheet td {
+  border: 1px solid var(--border-subtle);
+  padding: 5px 10px;
+  white-space: pre;
+}
+.git-sheet th { background: var(--bg); color: var(--muted); }
+.git-sheet td { min-width: 72px; }
+
+@media (max-width: 900px) {
+  .git-document-grid { grid-auto-flow: row; }
+}
+
 .image-diff-container {
   min-width: 0;
 }

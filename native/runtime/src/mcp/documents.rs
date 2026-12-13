@@ -16,6 +16,8 @@ use std::{
 };
 
 mod excel;
+mod preview;
+pub(crate) use preview::git_preview;
 mod merge;
 mod openxml;
 mod pdf;

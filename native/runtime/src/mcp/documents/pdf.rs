@@ -31,25 +31,29 @@ impl Pages {
         if bytes.len() as u64 > MAX_FILE {
             return Err(limit());
         }
+        Self::decode(&bytes, first, count, || read.check())
+    }
+
+    fn decode(bytes: &[u8], first: u32, count: u32, check: impl Fn() -> Result<()>) -> Result<Self> {
         let malformed =
             || invalid("Expected a readable, unencrypted PDF with supported text encoding");
         if !bytes.starts_with(b"%PDF-") {
             return Err(malformed());
         }
-        read.check()?;
+        check()?;
         let options = LoadOptions {
             strict: true,
             max_decompressed_size: Some(MAX_STREAM),
             ..Default::default()
         };
-        let doc = Document::load_mem_with_options(&bytes, options).map_err(|_| malformed())?;
+        let doc = Document::load_mem_with_options(bytes, options).map_err(|_| malformed())?;
         if doc.is_encrypted() || doc.was_encrypted() {
             return Err(malformed());
         }
         if doc.objects.len() > 100_000 {
             return Err(limit());
         }
-        read.check()?;
+        check()?;
         let pages: Vec<_> = doc.page_iter().take(MAX_PAGES + 1).collect();
         if pages.len() > MAX_PAGES {
             return Err(limit());
@@ -65,7 +69,7 @@ impl Pages {
             .skip(first as usize - 1)
             .take(count as usize)
         {
-            read.check()?;
+            check()?;
             if doc.get_page_fonts(id).map_err(|_| malformed())?.len() > 128 {
                 return Err(limit());
             }
@@ -89,6 +93,12 @@ impl Pages {
     fn complete(&self) -> bool {
         self.first == 1 && self.text.len() == self.count
     }
+}
+
+pub(super) fn preview(bytes:&[u8], check: impl Fn() -> Result<()>) -> Result<(Vec<String>,bool)> {
+    let pages = Pages::decode(bytes, 1, 16, check)?;
+    let more = !pages.complete();
+    Ok((pages.text,more))
 }
 
 fn tables(text: &str, page: u32) -> Vec<Value> {

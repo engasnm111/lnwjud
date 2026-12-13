@@ -45,6 +45,7 @@ mod dev;
 pub(crate) use dev::Processes as ManagedMcpProcesses;
 mod discovery;
 mod git_tools;
+pub(crate) use documents::git_preview;
 mod logs;
 mod policy;
 mod workspace_files;

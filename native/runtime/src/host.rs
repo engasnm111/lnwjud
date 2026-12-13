@@ -2901,7 +2901,7 @@ impl ProfileHost {
             } => (
                 request_id,
                 host.registered_files(&workspace_id)
-                    .and_then(|files| crate::git::desktop_summary(&files)),
+                    .and_then(|files| crate::git::desktop_project_summary(&files)),
             ),
             DesktopRequest::GetGitDiff {
                 request_id,

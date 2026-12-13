@@ -802,6 +802,22 @@ export interface GitImagePreview {
   readonly byteLength: number;
 }
 
+export type GitDocumentPreview =
+  | { readonly error: 'too_large' | 'unreadable' }
+  | {
+    readonly kind: 'pdf' | 'word' | 'slides';
+    readonly sections: readonly { readonly text: string }[];
+    readonly truncated: boolean;
+  }
+  | {
+    readonly kind: 'excel';
+    readonly sections: readonly {
+      readonly name: string;
+      readonly rows: readonly (readonly (string | number | boolean | null)[])[];
+    }[];
+    readonly truncated: boolean;
+  };
+
 export interface GitFilePreviewInfo {
   readonly kind: 'text' | 'image' | 'binary' | 'too_large' | 'missing';
   readonly sizeBytes: number | null;
@@ -815,6 +831,8 @@ export interface GetGitDiffResponse {
   readonly patch: string;
   readonly oldContent?: string;
   readonly newContent?: string;
+  readonly oldDocument?: GitDocumentPreview;
+  readonly newDocument?: GitDocumentPreview;
   readonly oldImage?: GitImagePreview;
   readonly newImage?: GitImagePreview;
   readonly imagePreviewError?: 'too_large' | 'unsupported';

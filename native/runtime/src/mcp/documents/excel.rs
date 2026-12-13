@@ -99,7 +99,7 @@ fn literal(cell: Node<'_, '_>, shared: &[String]) -> Result<Value> {
 }
 
 fn read_range(
-    read: &Read<'_>,
+    check: impl Fn() -> Result<()>,
     sheet: &roxmltree::Document<'_>,
     shared: &[String],
     range: Range,
@@ -107,7 +107,7 @@ fn read_range(
     let mut values = vec![vec![Value::Null; range.columns]; range.rows];
     let mut bytes = 0;
     for cell in sheet.descendants().filter(|n| n.has_tag_name("c")) {
-        read.check()?;
+        check()?;
         let (row, column) = cell
             .attribute("r")
             .and_then(position)
@@ -204,7 +204,16 @@ pub(super) fn inspect(
         "mergedRanges":sheet.descendants().filter(|n| n.has_tag_name("mergeCell")).filter_map(|n| n.attribute("ref")).take(128).collect::<Vec<_>>(),
     });
     if let Some(range) = range {
-        let strings = if package
+        let strings = shared_strings(package)?;
+        result["values"] = read_range(|| read.check(), &sheet, &strings, range)?;
+        result["range"] = json!(req.range);
+        result["cachedValuesOnly"] = json!(true);
+    }
+    Ok(result)
+}
+
+pub(super) fn shared_strings<R: std::io::Read + std::io::Seek>(package: &mut Package<R>) -> Result<Vec<String>>{
+  Ok(if package
             .names()?
             .iter()
             .any(|name| name == "xl/sharedStrings.xml")
@@ -219,10 +228,19 @@ pub(super) fn inspect(
                 .collect::<Result<Vec<_>>>()?
         } else {
             vec![]
-        };
-        result["values"] = read_range(read, &sheet, &strings, range)?;
-        result["range"] = json!(req.range);
-        result["cachedValuesOnly"] = json!(true);
+        })
+}
+
+pub(super) fn preview(sheet:&roxmltree::Document<'_>, shared:&[String], check:impl Fn()->Result<()>) -> Result<(Value,bool)> {
+    let mut rows = 0;
+    let mut columns = 0;
+    for cell in sheet.descendants().filter(|n|n.has_tag_name("c")){
+        if !cell.children().any(|n|n.has_tag_name("v")||n.has_tag_name("is")||n.has_tag_name("f")) { continue }
+        let (row,col)=cell.attribute("r").and_then(position).ok_or_else(malformed)?;
+        rows=rows.max(row);
+        columns=columns.max(col);
     }
-    Ok(result)
+    let range=Range{top:1,left:1,rows:rows.min(200),columns:columns.min(32)};
+    let more=rows>range.rows||columns>range.columns;
+    Ok((read_range(check,sheet,shared,range)?,more))
 }
