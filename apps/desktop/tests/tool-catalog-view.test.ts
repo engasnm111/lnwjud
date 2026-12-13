@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ToolCatalogItem } from '@lnwjud/ipc-contracts';
-import { catalogStatusCounts, filterAndSortTools, toolControlCanEnable, toolControlEnabled } from '../src/renderer/features/tools/tool-catalog-view.js';
+import { catalogGroups, catalogStatusCounts, filterAndSortTools, needsGroupSetup, toolControlCanEnable, toolControlEnabled } from '../src/renderer/features/tools/tool-catalog-view.js';
 
 function item(name: string, readiness: ToolCatalogItem['readiness'], origin: ToolCatalogItem['origin'] = 'lnwjud'): ToolCatalogItem {
   return {
@@ -16,6 +16,30 @@ function item(name: string, readiness: ToolCatalogItem['readiness'], origin: Too
 const baseFilters = { origin: 'lnwjud' as const, query: '', readiness: 'all' as const, availability: 'all' as const, category: 'all' as const, permission: 'all' as const, profileDecision: 'all' as const };
 
 describe('tool catalog renderer model', () => {
+  it('counts the whole group while excluding preserved individual choices from the visibility change', () => {
+    const group = { id: 'browser' as const, enabled: false, supported: true, requiresOptIn: true };
+    const gated: ToolCatalogItem = {
+      ...item('dom_snapshot', 'needs_setup'), toolGroup: group, systemEligible: false,
+      effectiveExposed: false, readinessReason: 'setup_required',
+    };
+    const independent: ToolCatalogItem = {
+      ...item('browser_open_url', 'ready'), toolGroup: { ...group, requiresOptIn: false }, userPreference: 'enabled',
+    };
+    const groups = catalogGroups([
+      gated, independent,
+      { ...gated, name: 'dom_click', userPreference: 'enabled' },
+      { ...gated, name: 'dom_fill', userPreference: 'disabled' },
+      { ...gated, name: 'external', origin: 'external_mcp' },
+      { ...gated, name: 'unsupported', toolGroup: { ...group, supported: false } },
+    ]);
+    expect(groups.get('browser')).toEqual({ id: 'browser', size: 4, affected: 2, enabled: false, canEnable: true });
+    expect(needsGroupSetup(gated)).toBe(true);
+    expect(needsGroupSetup(independent)).toBe(false);
+    expect(needsGroupSetup({ ...gated, profileDecision: 'DENY' })).toBe(false);
+    expect(needsGroupSetup({ ...gated, toolGroup: { ...group, enabled: true } })).toBe(false);
+    expect(needsGroupSetup({ ...gated, toolGroup: { ...group, supported: false } })).toBe(false);
+  });
+
   it('sorts issues before ready tools and filters without hard-coded inventory counts', () => {
     const items = [item('ready-one', 'ready'), item('blocked-one', 'blocked'), item('setup-one', 'needs_setup')];
     expect(filterAndSortTools(items, baseFilters).map((entry) => entry.name)).toEqual(['blocked-one', 'setup-one', 'ready-one']);

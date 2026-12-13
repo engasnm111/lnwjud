@@ -255,13 +255,18 @@ impl McpHost {
         Ok(())
     }
 
-    fn scoped_for_call(&self, name: &str, arguments: &Map<String, Value>) -> Result<Self> {
+    fn scoped_for_call(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+        parent_workspace: Option<&str>,
+    ) -> Result<Self> {
         if !matches!(self.scope, WorkspaceScope::ActiveProjects) {
             self.check_active_project()?;
             return Ok(self.clone());
         }
         let active = profile_ipc::active_workspaces(&self.store)?;
-        let cursor_project = if matches!(
+        let linked_project = if matches!(
             name,
             "read_file_page_continue"
                 | "workspace_context_continue"
@@ -274,10 +279,28 @@ impl McpHost {
                     workspace_files::continuation_workspace(&self.store, self.session_id(), token)
                 })
                 .transpose()?
+        } else if matches!(
+            name,
+            "checkpoint_goal"
+                | "update_goal_acceptance"
+                | "revise_goal_intent"
+                | "finish_goal"
+                | "get_goal"
+        ) && parent_workspace.is_none()
+            && arguments.get("workspaceId").is_none_or(Value::is_null)
+            && let Some(id) = arguments.get("goalId").and_then(Value::as_str)
+        {
+            // Older clients send only the globally unique goal ID. Keep the owning
+            // project subject to the same active-project checks as an explicit ID.
+            self.store.owned_goal_workspace(self.actor, id)?
         } else {
             None
         };
-        let project = select_project(&active, arguments, cursor_project.as_deref())?;
+        let project = select_project(
+            &active,
+            arguments,
+            linked_project.as_deref().or(parent_workspace),
+        )?;
         let mut host = self.clone();
         if project != self.files.workspace() {
             host.files = Arc::new(WorkspaceFiles::open(project.clone())?);
@@ -479,7 +502,16 @@ impl McpHost {
     }
 
     fn admit(&self, name: &str, arguments: &Map<String, Value>) -> Result<(Self, policy::Policy)> {
-        let host = self.scoped_for_call(name, arguments)?;
+        self.admit_in_workspace(name, arguments, None)
+    }
+
+    fn admit_in_workspace(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+        parent_workspace: Option<&str>,
+    ) -> Result<(Self, policy::Policy)> {
+        let host = self.scoped_for_call(name, arguments, parent_workspace)?;
         let database = host.store.connection()?;
         let policy = policy::Policy::read(&database, host.actor)?;
         policy.admit(name, arguments)?;
@@ -543,7 +575,8 @@ impl McpHost {
             ));
         }
         self.check_workspace(args.get("workspaceId").and_then(Value::as_str))?;
-        let (child, policy) = self.admit(name, &args)?;
+        let (child, policy) =
+            self.admit_in_workspace(name, &args, Some(&self.files.workspace().id))?;
         if child.files.workspace() != self.files.workspace() {
             return Err(RuntimeError::Denied("The selected project changed".into()));
         }
@@ -670,7 +703,7 @@ impl McpHost {
                 let request: ShellRequest = decode_tool(name, arguments)?;
                 self.check_workspace(request.workspace_id.as_deref())?;
                 self.verify_development_mutation()?;
-                output(shell::invoke(&self.files, request)?)
+                output(shell::invoke(&self.files, request, self.store.shell_jobs.start(&self.files.workspace().id, self.session_id(), "shell"))?)
             }
             "write_file" => {
                 let request: WriteFile = decode_tool(name, arguments)?;
@@ -772,20 +805,25 @@ impl McpHost {
                 decode_tool(name, arguments)?,
             ),
             "checkpoint_goal" => {
-                self.store
-                    .checkpoint_goal(workspace, self.actor, decode_tool(name, arguments)?)
+                let request: CheckpointGoal = decode_tool(name, arguments)?;
+                self.check_workspace(request.workspace_id.as_deref())?;
+                self.store.checkpoint_goal(workspace, self.actor, request)
             }
-            "update_goal_acceptance" => self.store.update_goal_acceptance(
-                workspace,
-                self.actor,
-                decode_tool(name, arguments)?,
-            ),
-            "revise_goal_intent" => {
+            "update_goal_acceptance" => {
+                let request: UpdateAcceptance = decode_tool(name, arguments)?;
+                self.check_workspace(request.workspace_id.as_deref())?;
                 self.store
-                    .revise_goal_intent(workspace, self.actor, decode_tool(name, arguments)?)
+                    .update_goal_acceptance(workspace, self.actor, request)
+            }
+            "revise_goal_intent" => {
+                let request: ReviseIntent = decode_tool(name, arguments)?;
+                self.check_workspace(request.workspace_id.as_deref())?;
+                self.store
+                    .revise_goal_intent(workspace, self.actor, request)
             }
             "finish_goal" => {
                 let request: FinishGoal = decode_tool(name, arguments)?;
+                self.check_workspace(request.workspace_id.as_deref())?;
                 let _mutation = if matches!(request.status, FinishStatus::Completed) {
                     self.verify_idle_workspace()?;
                     Some(self.store.enter_mutation(workspace)?)
@@ -846,13 +884,15 @@ impl McpHost {
                 || desktop::validate(&name, &Value::Object(input.clone())).is_ok());
         preview["validInput"] = json!(valid);
         preview["validation"] = json!("requestTypeAndWorkspace");
-        let scope = self.scoped_for_call(&name, &input).and_then(|scoped| {
-            scoped.check_workspace(input.get("workspaceId").and_then(Value::as_str))?;
-            if valid && desktop::handles(&name) {
-                desktop::check_dependencies(&scoped, &name, &Value::Object(input.clone()))?;
-            }
-            Ok(())
-        });
+        let scope = self
+            .scoped_for_call(&name, &input, None)
+            .and_then(|scoped| {
+                scoped.check_workspace(input.get("workspaceId").and_then(Value::as_str))?;
+                if valid && desktop::handles(&name) {
+                    desktop::check_dependencies(&scoped, &name, &Value::Object(input.clone()))?;
+                }
+                Ok(())
+            });
         if !valid {
             preview["decision"] = json!("deny");
             preview["hostApprovalRequired"] = json!(false);
@@ -922,7 +962,7 @@ impl ServerHandler for McpHost {
 fn select_project<'a>(
     active_projects: &'a [Workspace],
     arguments: &Map<String, Value>,
-    cursor_workspace: Option<&str>,
+    bound_workspace: Option<&str>,
 ) -> Result<&'a Workspace> {
     let requested = arguments
         .get("workspaceId")
@@ -935,12 +975,12 @@ fn select_project<'a>(
                 .ok_or_else(|| RuntimeError::Input("Choose a valid workspaceId".to_owned()))
         })
         .transpose()?;
-    if matches!((requested, cursor_workspace), (Some(requested), Some(cursor)) if requested != cursor)
+    if matches!((requested, bound_workspace), (Some(requested), Some(bound)) if requested != bound)
     {
         return Err(outside_projects());
     }
     let explicit = requested
-        .or(cursor_workspace)
+        .or(bound_workspace)
         .map(|id| {
             active_projects
                 .iter()
@@ -1651,6 +1691,14 @@ mod tests {
         Ok(())
     }
 
+    fn long_running_process() -> Value {
+        if cfg!(windows) {
+            json!({"executable":"ping.exe","args":["-n","30","127.0.0.1"]})
+        } else {
+            json!({"executable":"/bin/sleep","args":["30"]})
+        }
+    }
+
     #[tokio::test]
     async fn development_mutations_need_no_worker_lease_and_process_handles_are_connection_scoped()
     -> Result<()> {
@@ -1671,12 +1719,8 @@ mod tests {
         let call = |name: &str, arguments: Value| {
             host.invoke(name.to_owned(), arguments.as_object().unwrap().clone())
         };
-        let executable = std::env::current_exe()?;
-        let started = call(
-            "process_start",
-            json!({"executable": executable, "args":["--list"]}),
-        )
-        .await;
+        // A short-lived command can exit before the owner asks to stop it.
+        let started = call("process_start", long_running_process()).await;
         assert!(!started.is_error.unwrap_or_default(), "{started:?}");
         let process_id = started.structured_content.unwrap()["processId"]
             .as_str()
@@ -1773,14 +1817,7 @@ mod tests {
         let started = host
             .invoke(
                 "process_start".to_owned(),
-                if cfg!(windows) {
-                    json!({"executable":"ping.exe","args":["-n","30","127.0.0.1"]})
-                } else {
-                    json!({"executable":"/bin/sleep","args":["30"]})
-                }
-                .as_object()
-                .unwrap()
-                .clone(),
+                long_running_process().as_object().unwrap().clone(),
             )
             .await;
         assert!(!started.is_error.unwrap_or_default(), "{started:?}");

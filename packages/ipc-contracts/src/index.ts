@@ -229,6 +229,8 @@ export type RemediationAction =
   | { readonly kind: 'set_user_setting'; readonly setting: 'codexToolsEnabled'; readonly value: boolean }
   | { readonly kind: 'recheck'; readonly requirementIds: readonly string[] };
 
+export type ToolGroupId = 'browser' | 'office' | 'wsl' | 'codex' | 'ecc';
+
 export interface ToolCatalogItem {
   readonly name: string;
   readonly origin: ToolOrigin;
@@ -253,6 +255,12 @@ export interface ToolCatalogItem {
   readonly systemEligible: boolean;
   /** Effective MCP exposure after system eligibility, product defaults, and user preference are combined. */
   readonly effectiveExposed: boolean;
+  readonly toolGroup?: {
+    readonly id: ToolGroupId;
+    readonly enabled: boolean;
+    readonly supported: boolean;
+    readonly requiresOptIn: boolean;
+  };
   readonly stale: boolean;
   readonly checkedAt: string | null;
   readonly supportsCancel: boolean | null;
@@ -1463,6 +1471,7 @@ export interface LnwjudApi {
   getToolCatalog(request: GetToolCatalogRequest): Promise<IpcResponseMap[typeof ipcChannels.getToolCatalog]>;
   recheckToolCatalog(request: RecheckToolCatalogRequest): Promise<IpcResponseMap[typeof ipcChannels.recheckToolCatalog]>;
   setToolAvailability(request: SetToolAvailabilityRequest): Promise<IpcResponseMap[typeof ipcChannels.setToolAvailability]>;
+  setToolGroupEnabled?(request: { readonly group: ToolGroupId; readonly enabled: boolean }): Promise<void>;
   resetToolAvailability(request: ResetToolAvailabilityRequest): Promise<IpcResponseMap[typeof ipcChannels.resetToolAvailability]>;
   openToolSetupTarget(request: OpenToolSetupTargetRequest): Promise<IpcResponseMap[typeof ipcChannels.openToolSetupTarget]>;
   copyToolCommand(request: CopyToolCommandRequest): Promise<IpcResponseMap[typeof ipcChannels.copyToolCommand]>;

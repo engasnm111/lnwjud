@@ -14,14 +14,6 @@ struct Observation {
 
 static OBSERVATIONS: Mutex<VecDeque<Observation>> = Mutex::new(VecDeque::new());
 
-fn owner(ctx: &Interaction<'_>) -> Result<String> {
-    digest(&(
-        ctx.host.actor,
-        ctx.host.session_id(),
-        &ctx.host.files.workspace().id,
-    ))
-}
-
 fn elements<'a>(node: &'a Value, result: &mut Vec<&'a Value>) {
     if !node.is_object() || result.len() >= 2000 {
         return;
@@ -109,15 +101,36 @@ fn scope_for_window(window: &Value) -> Result<Value> {
         .ok_or_else(|| {
             RuntimeError::Conflict("Select an active window before making marks".into())
         })?;
-    let mut scope = if cfg!(windows) {
-        json!({"hwnd":id})
-    } else {
-        json!({"window_id":id})
-    };
-    if let Some(pid) = window["window"]["pid"].as_u64() {
+    let mut scope = json!({"window_id":id});
+    if let Some(pid) = window["window"]["process_id"]
+        .as_u64()
+        .or_else(|| window["window"]["pid"].as_u64())
+        .filter(|pid| *pid > 0)
+    {
         scope["pid"] = json!(pid);
     }
     Ok(scope)
+}
+
+fn matches_window(scope: &Value, req: &Value) -> bool {
+    // get_active returns a decimal string. Native selectors can also be integers.
+    let matches_id = |key: &str, value: &Value| {
+        scope[key].as_u64().is_some_and(|id| {
+            value.as_u64() == Some(id) || value.as_str().is_some_and(|s| s == id.to_string())
+        })
+    };
+    req.get("window_index").is_none()
+        && req
+            .get("expected_window_id")
+            .is_none_or(|v| matches_id("window_id", v))
+        && req["app"].as_object().is_none_or(|app| {
+            app.iter().all(|(key, value)| match key.as_str() {
+                "window_id" | "pid" => matches_id(key, value),
+                "hwnd" if cfg!(windows) => matches_id("window_id", value),
+                "process_id" if cfg!(windows) => matches_id("pid", value),
+                _ => false,
+            })
+        })
 }
 
 fn active(ctx: &Interaction<'_>) -> Result<Value> {
@@ -137,11 +150,7 @@ pub(super) fn snapshot(ctx: &Interaction<'_>, req: &Value) -> Result<Value> {
     let mut scope = active(ctx)?;
     // Marked actions are pinned to a stable ID, never an unchecked index or a
     // selector that may point to another window by the time of the click.
-    if req.get("window_index").is_some()
-        || req["app"]
-            .as_object()
-            .is_some_and(|p| p.iter().any(|(key, val)| scope.get(key) != Some(val)))
-    {
+    if !matches_window(&scope, req) {
         return Err(invalid(
             "Activate the target window first and use its current ID for a marked snapshot",
         ));
@@ -209,7 +218,7 @@ pub(super) fn snapshot(ctx: &Interaction<'_>, req: &Value) -> Result<Value> {
         }
         observations.push_back(Observation {
             id: id.clone(),
-            owner: owner(ctx)?,
+            owner: ctx.owner()?,
             hash: hash.clone(),
             expires: Instant::now() + Duration::from_secs(ttl),
             selectors,
@@ -234,7 +243,7 @@ fn stale() -> RuntimeError {
 }
 
 pub(super) fn act(ctx: &Interaction<'_>, req: &Value) -> Result<Value> {
-    let identity = owner(ctx)?;
+    let identity = ctx.owner()?;
     let index = req["markId"]
         .as_str()
         .and_then(|v| v.parse::<usize>().ok())
@@ -288,6 +297,48 @@ pub(super) fn act(ctx: &Interaction<'_>, req: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_match_the_public_active_id_and_bind_the_process() {
+        let active = json!({"window_id":"18024822","window":{"hwnd":18024822,"process_id":31}});
+        let scope = scope_for_window(&active).unwrap();
+        assert_eq!(scope, json!({"window_id":18024822,"pid":31}));
+        for id in [json!(18024822), active["window_id"].clone()] {
+            assert!(matches_window(
+                &scope,
+                &json!({"capture":"window","app":{"window_id":id}})
+            ));
+        }
+        assert_eq!(
+            matches_window(&scope, &json!({"app":{"hwnd":18024822,"process_id":31}})),
+            cfg!(windows)
+        );
+        assert_ne!(
+            scope,
+            scope_for_window(&json!({"window_id":"18024822","window":{"pid":32}})).unwrap()
+        );
+    }
+
+    #[test]
+    fn marks_refuse_stale_or_ambiguous_window_constraints() {
+        let scope = json!({"window_id":42,"pid":31});
+        for req in [
+            json!({"window_index":0}),
+            json!({"expected_window_id":"41","app":{"window_id":"42"}}),
+            json!({"app":{"window_id":"042"}}),
+            json!({"app":{"window_id":41}}),
+            json!({"app":{"window_id":42,"hwnd":41}}),
+            json!({"app":{"window_id":42,"pid":32}}),
+            json!({"app":{"window_id":42,"title":"other"}}),
+        ] {
+            assert!(!matches_window(&scope, &req), "{req}");
+        }
+        assert!(!matches_window(
+            &json!({"window_id":42}),
+            &json!({"app":{"pid":31}})
+        ));
+    }
+
     #[test]
     fn duplicate_and_offscreen_controls_never_get_a_mark() {
         let button = json!({"name":"Submit","bounds":{"x":20,"y":10,"width":40,"height":18}});

@@ -85,6 +85,7 @@ impl LiveLogs {
         };
         entries.extend(self.runtime_entries(store)?);
         self.record_work_log(entries);
+        self.observe_processes(store);
         self.observe_tunnel(tunnel);
         Ok(())
     }
@@ -97,6 +98,7 @@ impl LiveLogs {
     ) -> Result<Value> {
         let entries = self.runtime_entries(store)?;
         self.record_work_log(entries);
+        self.observe_processes(store);
         self.observe_tunnel(tunnel);
         // IDs are handed out from 1 in each runtime process, so a cursor at or
         // past the next ID cannot have come from this process: it was captured
@@ -165,6 +167,28 @@ impl LiveLogs {
                     "lastActivityAt": last.timestamp,
                 }),
             );
+        }
+        let mut known: HashSet<String> = sessions
+            .iter()
+            .filter_map(|s| s["sessionId"].as_str().map(str::to_owned))
+            .collect();
+        for line in self
+            .lines
+            .iter()
+            .rev()
+            .filter(|line| line.source == Source::Process)
+        {
+            if let Some(id) = &line.session_id
+                && known.insert(id.clone())
+            {
+                let first = self
+                    .lines
+                    .iter()
+                    .find(|other| other.session_id == line.session_id)
+                    .unwrap_or(line);
+                sessions.push(json!({"sessionId":id,"workspaceId":line.workspace_id,
+                    "startedAt":first.timestamp,"lastActivityAt":line.timestamp}));
+            }
         }
         Ok(json!({
             "lines": self.lines,
@@ -342,6 +366,29 @@ impl LiveLogs {
                         "resultCode": if started { None } else { Some(result) },
                     })
                 }),
+            });
+        }
+    }
+
+    fn observe_processes(&mut self, store: &Store) {
+        store.mcp_processes.refresh_all();
+        store.desktop_processes.refresh_all();
+        let mut events = store.mcp_processes.events.drain();
+        events.append(&mut store.desktop_processes.events.drain());
+        events.append(&mut store.shell_jobs.events.drain());
+        events
+            .make_contiguous()
+            .sort_by_key(|event| event.timestamp);
+        for event in events {
+            self.push(Line {
+                id: 0,
+                source: Source::Process,
+                timestamp: event.timestamp.format(&Rfc3339).unwrap_or_default(),
+                level: if event.failed { "error" } else { "info" },
+                text: event.text,
+                workspace_id: Some(event.workspace),
+                session_id: event.session,
+                correlation: None,
             });
         }
     }

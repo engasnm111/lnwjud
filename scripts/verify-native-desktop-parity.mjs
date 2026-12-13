@@ -207,6 +207,7 @@ const { values } = parseArgs({ options: {
   runtime: { type: 'string' },
   output: { type: 'string' },
   production: { type: 'boolean' },
+  'local-release': { type: 'boolean' },
   target: { type: 'string' },
   'source-commit': { type: 'string' },
   'ci-run-id': { type: 'string' },
@@ -216,7 +217,13 @@ if (!values.desktop || !values.runtime || !values.output) {
   process.stderr.write('Supply --desktop, --runtime, and --output.\n');
   process.exit(2);
 }
-const production = Boolean(values.production);
+const localRelease = Boolean(values['local-release']);
+const platform = `${process.platform}-${process.arch}`;
+const target = values.target ?? platform;
+if (localRelease && (values.production || process.env.GITHUB_ACTIONS === 'true' || target !== platform
+    || values['ci-run-id'] !== undefined || values['ci-run-attempt'] !== undefined)) {
+  throw new Error('Local release parity requires the current platform and no CI identity.');
+}
 const desktop = resolve(values.desktop);
 const runtime = resolve(values.runtime);
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -232,22 +239,24 @@ if (JSON.stringify(mcp.names) !== JSON.stringify(catalogNames)) {
   throw new Error('config/native-tool-catalog.json does not match the runtime tools/list contract.');
 }
 const desktopResult = await desktopIpc(runtime);
-if (production) {
+if (values.production || localRelease) {
   if (!info.releaseReady) {
     throw new Error('Production parity requires a release-ready native desktop (LNWJUD_DESKTOP_RELEASE_READY=1).');
   }
   const sourceCommit = values['source-commit'];
   const ciRunId = values['ci-run-id'];
   const ciRunAttempt = values['ci-run-attempt'];
-  const target = values.target ?? `${process.platform}-${process.arch}`;
-  if (!/^[a-f0-9]{40}$/.test(sourceCommit ?? '') || !/^[1-9][0-9]*$/.test(ciRunId ?? '') || !/^[1-9][0-9]*$/.test(ciRunAttempt ?? '')) {
-    throw new Error('Production parity requires valid --source-commit, --ci-run-id, and --ci-run-attempt values.');
+  if (!/^[a-f0-9]{40}$/.test(sourceCommit ?? '')) {
+    throw new Error('Release parity requires a valid --source-commit.');
+  }
+  if (!localRelease && (!/^[1-9][0-9]*$/.test(ciRunId ?? '') || !/^[1-9][0-9]*$/.test(ciRunAttempt ?? ''))) {
+    throw new Error('Production parity requires valid --ci-run-id and --ci-run-attempt values.');
   }
   const repoRoot = resolve(import.meta.dirname, '..');
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
   const dirty = execFileSync('git', ['status', '--porcelain=v1', '--untracked-files=normal'], { cwd: repoRoot, encoding: 'utf8' }).trim();
   if (head !== sourceCommit || dirty.length > 0) {
-    throw new Error('Production parity requires a clean checkout at the exact workflow commit.');
+    throw new Error('Release parity requires a clean checkout at the exact source commit.');
   }
   const wired = new Set(rendererApiMethods(await readFile(new URL('../apps/desktop/src/renderer/native-desktop-api.ts', import.meta.url), 'utf8')));
   const missingIpc = ipc.filter((name) => !wired.has(name));
@@ -272,8 +281,9 @@ if (production) {
     target,
     sourceCommit,
     sourceDirty: false,
-    ciRunId,
-    ciRunAttempt,
+    // The release collector requires the hosted run ID and attempt. A local
+    // installer can be tested with the same checks but cannot be published.
+    ...(localRelease ? { origin: 'local' } : { ciRunId, ciRunAttempt }),
     rendererSha256: info.rendererSha256,
     desktopSha256,
     runtimeSha256,
@@ -294,7 +304,7 @@ if (production) {
     },
   };
   await writeFile(resolve(values.output), `${JSON.stringify(evidence, null, 2)}\n`, { flag: 'w' });
-  process.stdout.write(`Wrote production parity receipt for ${target}: ${ipc.length} IPC methods, ${catalogNames.length} MCP tools.\n`);
+  process.stdout.write(`Wrote ${localRelease ? 'local release' : 'production'} parity receipt for ${target}: ${ipc.length} IPC methods, ${catalogNames.length} MCP tools.\n`);
 } else {
   // This is a partial audit, not a producer of release parity evidence. It can
   // inspect a trial build without falsely promoting it to a release-ready build.

@@ -59,6 +59,57 @@ const doctor: DoctorReport = {
 };
 
 describe('Tools and Doctor UX', () => {
+  it('offers a group action for gated tools and counts MCP exposure independently of readiness', () => {
+    const gated: ToolCatalogItem = {
+      ...tool, name: 'dom_snapshot', title: 'dom_snapshot', systemEligible: false, effectiveExposed: false,
+      readinessReason: 'setup_required', toolGroup: { id: 'browser', enabled: false, supported: true, requiresOptIn: true },
+    };
+    const standalone: ToolCatalogItem = {
+      ...tool, name: 'browser_open_url', title: 'browser_open_url', readiness: 'ready', effectiveExposed: false,
+      toolGroup: { id: 'browser', enabled: false, supported: true, requiresOptIn: false },
+    };
+    const markup = renderToStaticMarkup(createElement(ToolsPage, {
+      locale: 'en', snapshot: { generatedAt: checkedAt, locale: 'en', items: [gated, standalone], remediations: [] },
+      loading: false, onRefresh: async () => undefined, onRemediation: async () => undefined,
+      onSetAvailability: async () => undefined, onSetToolGroup: async () => undefined,
+    }));
+    expect(markup).toContain('Exposed to MCP 0/2');
+    expect(markup).toContain('Enable Browser group (2)');
+    expect(markup).toContain('aria-label="browser_open_url:');
+    expect(markup).not.toContain('Setup first');
+    expect(markup).not.toContain('aria-label="dom_snapshot:');
+  });
+
+  it('does not offer enabling a group for an unsupported platform or denied tool', () => {
+    const gated: ToolCatalogItem = {
+      ...tool, name: 'wsl_exec', systemEligible: false, effectiveExposed: false,
+      readiness: 'unsupported', readinessReason: 'unsupported_platform',
+      toolGroup: { id: 'wsl', enabled: false, supported: false, requiresOptIn: true },
+    };
+    const denied: ToolCatalogItem = {
+      ...gated, name: 'codex_run', readiness: 'blocked', readinessReason: 'permission_denied', profileDecision: 'DENY',
+      toolGroup: { id: 'codex', enabled: false, supported: true, requiresOptIn: true },
+    };
+    const markup = renderToStaticMarkup(createElement(ToolsPage, {
+      locale: 'th', snapshot: { generatedAt: checkedAt, locale: 'th', items: [gated, denied], remediations: [] },
+      loading: false, onRefresh: async () => undefined, onRemediation: async () => undefined,
+      onSetAvailability: async () => undefined, onSetToolGroup: async () => undefined,
+    }));
+    expect(markup).not.toContain('เปิดกลุ่ม WSL');
+    expect(markup).not.toContain('เปิดกลุ่ม Codex');
+  });
+
+  it('keeps the group action visible for retry after a failed change in tool details', () => {
+    const markup = renderToStaticMarkup(createElement(ToolDetailModal, {
+      locale: 'th', item: tool, remediations: [], onClose: () => undefined, onRemediation: () => undefined,
+      setupAction: createElement('button', null, 'เปิดกลุ่ม Codex (2)'), availabilityError: 'บันทึกการตั้งค่าไม่สำเร็จ',
+    }));
+    expect(markup).toContain('เปิดกลุ่ม Codex (2)');
+    expect(markup).toContain('บันทึกการตั้งค่าไม่สำเร็จ');
+    expect(markup).not.toContain('role="switch"');
+    expect(markup).not.toContain('tool-remediation-fallback');
+  });
+
   it('renders readable tool facts without raw ISO timestamps or boolean literals', () => {
     const markup = renderToStaticMarkup(createElement(ToolDetailModal, {
       locale: 'th', item: tool, remediations: [], onClose: () => undefined, onRemediation: () => undefined,

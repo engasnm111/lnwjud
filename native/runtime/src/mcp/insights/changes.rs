@@ -28,7 +28,7 @@ pub(super) fn context(
     let needle = query.unwrap_or_default().to_lowercase();
     let mut matching: Vec<_> = entries
         .iter()
-        .filter(|e| name == "changed_symbols" || path(e).to_lowercase().contains(&needle))
+        .filter(|e| path(e).to_lowercase().contains(&needle))
         .collect();
     let mut truncated = status["truncated"] == true || matching.len() > limit;
     let mut report = match name {
@@ -106,11 +106,6 @@ pub(super) fn context(
             }
             json!({"changes":changes,"indexFreshness":index["freshness"],
                 "indexTruncated":index["snapshot"]["truncated"]})
-        }
-        "changed_symbols" => {
-            let (symbols, cut) = changed_symbols(reader, &matching, &needle, limit)?;
-            truncated = status["truncated"] == true || cut;
-            json!({"symbols":symbols,"basis":"declaration lines in patches and untracked files"})
         }
         _ => return Err(RuntimeError::NotFound("Unknown change report".into())),
     };
@@ -206,15 +201,28 @@ fn declarations(text: &str, untracked: bool) -> BTreeMap<&str, u8> {
     symbols
 }
 
-fn changed_symbols(
+pub(super) fn changed_symbols(
     reader: &Reader<'_>,
-    changes: &[&Value],
-    needle: &str,
+    query: Option<&str>,
     limit: usize,
-) -> Result<(Vec<Value>, bool)> {
+    file_offset: usize,
+) -> Result<Value> {
+    let status = reader.read("git_status", json!({}))?;
+    let entries = rows(&status["entries"]);
+    let changes = entries.get(file_offset..).ok_or_else(|| {
+        RuntimeError::Input("fileOffset exceeds the current Git status list".into())
+    })?;
+    let needle = query.unwrap_or_default().to_lowercase();
+    let file_limit = limit.max(24);
     let mut symbols = Vec::new();
-    let mut truncated = changes.len() > 24;
-    for entry in changes.iter().take(24) {
+    let mut truncated = status["truncated"] == true;
+    let mut scanned = 0;
+    let mut symbol_limit_reached = false;
+    'files: for entry in changes.iter().take(file_limit) {
+        if symbols.len() == limit {
+            break;
+        }
+        scanned += 1;
         let file = path(entry);
         if secret_path(Path::new(file))
             || entry["oldPath"]
@@ -253,12 +261,14 @@ fn changed_symbols(
             }
             truncated |= source["truncated"] == true || source["endLine"] == 2000;
             for (symbol, flags) in declarations(text, untracked) {
-                if !(symbol.to_lowercase().contains(needle) || file.to_lowercase().contains(needle))
+                if !(symbol.to_lowercase().contains(&needle)
+                    || file.to_lowercase().contains(&needle))
                 {
                     continue;
                 }
                 if symbols.len() == limit {
-                    return Ok((symbols, true));
+                    symbol_limit_reached = true;
+                    break 'files;
                 }
                 let kind = match flags {
                     1 => "added",
@@ -270,5 +280,11 @@ fn changed_symbols(
             }
         }
     }
-    Ok((symbols, truncated))
+    let next = (scanned < changes.len()).then_some(file_offset + scanned);
+    Ok(json!({
+        "symbols":symbols, "basis":"declaration lines in patches and untracked files",
+        "query":query, "changedFiles":entries.len(), "scannedFiles":scanned,
+        "nextFileOffset":next, "symbolLimitReached":symbol_limit_reached,
+        "truncated":truncated || next.is_some() || symbol_limit_reached
+    }))
 }

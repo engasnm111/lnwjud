@@ -173,10 +173,20 @@ export async function verifyPlanning({call, send, reject, workspaceId}) {
   }
   await check('task_result', taskRef, v => {
     assert.equal(v.state, 'exited');
+    assert.equal(v.exitCode, 0);
     assert.ok(v.output.lines.some(line => line.includes(process.version)));
   });
-  await reject('task_cancel', {...taskRef, userConfirmed: false}, 'PERMISSION_DENIED');
-  await check('task_cancel', {...taskRef, userConfirmed: true}, v => assert.equal(v.stopped, true));
+  await reject('task_cancel', {...taskRef, userConfirmed: true}, 'NOT_FOUND');
+  const running = await check('task_create', {
+    executable: process.execPath, arguments: ['-e', 'setTimeout(() => {}, 30000)'],
+  }, v => assert.equal(v.state, 'running'));
+  const runningRef = {taskId: running.taskId};
+  await reject('task_cancel', {...runningRef, userConfirmed: false}, 'PERMISSION_DENIED');
+  await check('task_cancel', {...runningRef, userConfirmed: true}, v => assert.equal(v.stopped, true));
+  await check('task_result', runningRef, v => {
+    assert.equal(v.state, 'stopped');
+    assert.equal(v.exitCode, null);
+  });
 }
 
 export async function verifyDatabase({call, reject, workspace}) {

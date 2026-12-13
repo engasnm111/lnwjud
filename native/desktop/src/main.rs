@@ -694,12 +694,32 @@ async fn desktop_request(
         return command.invoke(&window, &desktop).await;
     }
     let snapshot = command == "snapshot";
-    let response = desktop.runtime.request(request).await?;
+    let log_inventory = window.label() == LOG_WINDOW && command == "listProcesses";
+    let mut response = desktop.runtime.request(request).await?;
+    if log_inventory {
+        restrict_log_inventory(&mut response)?;
+    }
     desktop.refresh_tray_locale();
     if snapshot {
         desktop.snapshot_succeeded.store(true, Ordering::Release);
     }
     Ok(response)
+}
+
+fn restrict_log_inventory(response: &mut Value) -> IpcResult<()> {
+    let invalid = || IpcError::new("INVALID_RESPONSE", "Invalid process inventory");
+    for item in response.as_array_mut().ok_or_else(invalid)? {
+        let row = item.as_object_mut().ok_or_else(invalid)?;
+        row.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "id" | "workspaceId" | "sessionId" | "executable" | "state"
+            )
+        });
+        row.insert("args".into(), Value::Array(Vec::new()));
+        row.insert("logSummary".into(), Value::String(String::new()));
+    }
+    Ok(())
 }
 
 fn renderer_may_request(label: &str, command: &str) -> bool {
@@ -717,6 +737,8 @@ fn renderer_may_request(label: &str, command: &str) -> bool {
             "snapshot"
                 | "getLogSnapshot"
                 | "getLogEvents"
+                | "listProcesses"
+                | "stopProcess"
                 | "resolveActivityTargetDetail"
                 | "searchActivityTargetDetails"
                 | "loadLogSessionHistory"
@@ -1407,6 +1429,21 @@ mod tests {
         assert!(!trusted_renderer(LOG_WINDOW, &main));
         assert!(renderer_may_request(LOG_WINDOW, "getLogSnapshot"));
         assert!(renderer_may_request(LOG_WINDOW, "exportLogs"));
+        assert!(renderer_may_request(LOG_WINDOW, "listProcesses"));
+        assert!(renderer_may_request(LOG_WINDOW, "stopProcess"));
+        assert!(!renderer_may_request(LOG_WINDOW, "startProcess"));
+        let mut rows = json!([{
+            "id": "job", "workspaceId": "work", "sessionId": null, "state": "running",
+            "executable": "node", "args": ["private"], "logSummary": "output", "cwd": "private"
+        }]);
+        restrict_log_inventory(&mut rows).unwrap();
+        assert_eq!(
+            rows,
+            json!([{
+                "id": "job", "workspaceId": "work", "sessionId": null, "state": "running",
+                "executable": "node", "args": [], "logSummary": ""
+            }])
+        );
         assert!(renderer_may_request(
             LOG_WINDOW,
             "resolveActivityTargetDetail"

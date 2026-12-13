@@ -148,6 +148,32 @@ fn test_outcomes_follow_process_exit_and_are_scoped_to_activity() -> Result<()> 
 }
 
 #[test]
+fn changed_symbols_searches_beyond_the_default_file_window()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let profile = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let _repo = git2::Repository::init(root)?;
+    for i in 0..35 {
+        fs::write(root.join(format!("note-{i}.txt")), "unrelated\n")?;
+    }
+    fs::write(root.join("type.ts"), "export interface Receipt608 {}\n")?;
+    let host = host(profile.path(), root)?;
+    let search = |args| call(&host, "changed_symbols", args);
+    let large = search(json!({"query":"Receipt608","limit":100}))?;
+    assert_eq!(large["symbols"][0]["name"], "Receipt608", "{large}");
+    assert_eq!(large["truncated"], false);
+    let first = search(json!({"query":"Receipt608"}))?;
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["nextFileOffset"], 24);
+    let second = search(json!({"query":"Receipt608","fileOffset":first["nextFileOffset"]}))?;
+    assert_eq!(second["symbols"], large["symbols"]);
+    assert!(second["nextFileOffset"].is_null());
+    assert!(search(json!({"fileOffset":999999})).is_err());
+    Ok(())
+}
+
+#[test]
 fn staged_and_working_changes_keep_distinct_declarations()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let profile = tempfile::tempdir()?;

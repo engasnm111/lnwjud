@@ -75,6 +75,98 @@ fn event_queries_are_project_scoped_and_watchers_do_not_leak_session_details() -
 }
 
 #[test]
+fn nested_diagnostics_stay_in_the_selected_active_project() -> Result<()> {
+    use crate::{
+        host::{ACTIVE_WORKSPACES, SELECTED_WORKSPACE},
+        store::write_setting,
+    };
+
+    let profile = tempfile::tempdir()?;
+    let primary = tempfile::tempdir()?;
+    let secondary = tempfile::tempdir()?;
+    let host = fixture(profile.path(), primary.path())?.with_active_projects();
+    let first = &host.files.workspace().id;
+    let second = host.store.register_workspace(secondary.path())?.id;
+    let select = |ids: Value| -> Result<()> {
+        let database = host.store.connection()?;
+        write_setting(&database, SELECTED_WORKSPACE, first)?;
+        write_setting(&database, ACTIVE_WORKSPACES, &ids.to_string())
+    };
+    select(json!([first, second]))?;
+    std::fs::write(secondary.path().join("package.json"), "{}")?;
+    let request = json!({"workspaceId":second});
+    let runtime = call(&host, "installed_runtime_context", request.clone())?;
+    assert_eq!(runtime["workspaceId"], second);
+    assert_eq!(runtime["project"]["packageManager"], "npm");
+    #[cfg(windows)]
+    assert_eq!(
+        call(&host, "windows_environment", request.clone())?["workspaceId"],
+        second
+    );
+    assert_eq!(
+        call(&host, "installed_runtime_context", json!({}))?["workspaceId"],
+        *first
+    );
+
+    let (scoped, _) = host.admit("installed_runtime_context", request.as_object().unwrap())?;
+    let denied = |name: &str, args| {
+        assert_eq!(
+            scoped.read_child(name, args).unwrap_err().code(),
+            "PERMISSION_DENIED"
+        );
+    };
+    denied("workspace_info", json!({"workspaceId":first}));
+    // macOS temporary paths can use /var while registration records /private/var.
+    let other_project = host.files.workspace().real_root_path.join("note.txt");
+    denied("read_file", json!({"path":other_project}));
+    let outside = dunce::canonicalize(profile.path())?.join("note.txt");
+    assert_eq!(
+        scoped
+            .read_child("read_file", json!({"path":outside}))
+            .unwrap_err()
+            .code(),
+        "PATH_OUTSIDE_WORKSPACE"
+    );
+    set_tool_availability(&host.store, "system_info", Some(false))?;
+    denied("system_info", json!({}));
+    set_tool_availability(&host.store, "system_info", None)?;
+    select(json!([first]))?;
+    denied("system_info", json!({}));
+    Ok(())
+}
+
+#[test]
+fn containment_does_not_infer_readiness_from_registration_or_service_state() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let root = tempfile::tempdir()?;
+    let host = fixture(profile.path(), root.path())?;
+    let result = call(
+        &host,
+        "service_context",
+        json!({"service":"LnwjudContainment"}),
+    )?;
+    #[cfg(windows)]
+    {
+        assert_eq!(result.get("endpointReady"), Some(&Value::Null));
+        assert_eq!(
+            result["imageVerified"],
+            result["status"] == "image_verified"
+        );
+        let expected = match result["serviceState"].as_str().unwrap() {
+            "running" => json!(true),
+            "stopped" | "paused" | "not_installed" => json!(false),
+            "unknown" => Value::Null,
+            state if state.ends_with("_pending") => Value::Null,
+            state => panic!("Unexpected service state {state}"),
+        };
+        assert_eq!(result.get("running"), Some(&expected));
+    }
+    #[cfg(not(windows))]
+    assert_eq!(result["status"], "unsupported_platform");
+    Ok(())
+}
+
+#[test]
 fn host_diagnostics_restrict_target_and_process_disclosure() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;

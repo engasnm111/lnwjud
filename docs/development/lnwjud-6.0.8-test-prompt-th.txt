@@ -1,4 +1,4 @@
-ทดสอบ lnwjud 6.0.8 ชุด production ใหม่บน Windows ผ่าน @lnwjud ที่เชื่อมกับแชตนี้เท่านั้น ลงมือเรียกจริงทีละช่วง A–G แล้วส่งผลภาษาไทยให้ฉันนำกลับแชตเดิม ห้ามใช้ shell ของแชต แอปอื่น หรือผลรอบเก่าแทนหลักฐานรอบนี้
+ทดสอบ lnwjud 6.0.8 ชุด Release บน Windows ผ่าน @lnwjudd หรือชื่อการเชื่อมต่อ lnwjud ที่ฉันเลือกในแชตนี้เพียงตัวเดียว ลงมือเรียกจริงทีละช่วง A–G แล้วส่งผลภาษาไทยให้ฉันนำกลับแชตเดิม ห้ามใช้ shell ของแชต แอปอื่น หรือผลรอบเก่าแทนหลักฐานรอบนี้
 
 ขอบเขต
 - ใช้เฉพาะ E:\lnwjud-acceptance-608 เขียน ย้าย ลบ หรือกู้เฉพาะไฟล์ใหม่ของรอบนี้ใน scratch/ ห้ามแก้ fixture โปรเจกต์อื่น ประวัติ Git ระบบ บริการ การตั้งค่า สิทธิ์ บัญชี หรือ provider ห้ามติดตั้ง ส่งออก ติดต่อเครือข่ายภายนอก เรียก agent สร้างงานตามเวลา ใช้ Writer Lease หรือเปิด Full Bypass
@@ -11,12 +11,21 @@ A ตรวจการเชื่อมต่อและรายชื่อ
   system_info {}
   permission_profile {}
   tool_schema_list {"compact":true,"limit":40,"offset":0}
-รับเฉพาะ version=6.0.8 ตรวจ status, transport ถ้าเห็นจริง, visibleTools, duplicateNames=0, unclassified=0 และ authorizationMode=standard ถ้าเวอร์ชันผิด เปิด full_bypass หรือยืนยันสิทธิ์ไม่ได้ ให้หยุดก่อนเข้าถึงไฟล์หรือหน้าต่างและบอกวิธีตรวจในแอป
+รับเฉพาะ version=6.0.8 ตรวจ status, transport ถ้าเห็นจริง, visibleTools, duplicateNames=0, unclassified=0 และ authorizationMode เวอร์ชันผิดหรือยืนยันขอบเขตไม่ได้ให้หยุด ใช้โหมดที่ฉันเลือกไว้ได้ทั้ง standard และ full_bypass ห้ามเปลี่ยนสิทธิ์เอง แยกผลตามโหมดจริง เมื่อเป็น full_bypass ให้ทดสอบฟังก์ชันที่อยู่ในขอบเขตนี้ต่อได้โดยอัตโนมัติ ห้ามนับเป็นผลตรวจการบังคับสิทธิ์แบบ standard หากโฮสต์กำหนดให้ขออนุมัติ ให้ทำตาม D
 ไล่ nextOffset จนเป็น null เก็บ schemas[].id กับ permissions ทีละหน้า ตรวจ offset ไม่วน ชื่อไม่ซ้ำ จำนวนตรง total และ visibleTools และ catalogInputSchemaSha256 ตรงกับ health ทุกหน้า ถ้าหน้าขาดให้ลด limit แล้วอ่านต่อจาก offset ที่ขาด ห้ามอ้างว่าครบเมื่อยังไม่ครบ
-ค่ารอบก่อนสำหรับเทียบเท่านั้น Windows ค่าเริ่มต้น 233 ชื่อ เมื่อเปิดส่วนเสริมครบเคยเห็น 285 ชื่อ ค่า catalog ของชุดเริ่มต้นเดิมคือ 716c4875657b59badba46525d48de5438ecef04e6da2b2b39d52e7f36058a40b ค่านี้ไม่ยืนยันว่าเป็น Setup ใหม่ อย่าใช้เป็น hash ของไฟล์ติดตั้ง ตรวจ providerSettings ก่อนสรุปความต่าง
+ในโปรไฟล์ Windows ใหม่ คาด 233 ชื่อเมื่อปิดกลุ่มเสริม และ 285 ชื่อเมื่อเปิด Browser, Office, WSL, Codex และ ECC ครบโดยไม่มีรายการที่ผู้ใช้ปิดเอง เทียบ providerSettings และค่ารายตัวที่ฉันแจ้ง แยกจำนวนรายการทั้งหมด จำนวนพร้อมใช้ และจำนวนที่ประกาศผ่าน MCP ค่า hash ของ schema ใช้ยืนยันความสอดคล้องระหว่างหน้าเท่านั้น ห้ามใช้เป็น hash ของ Setup หรือสรุปว่าเป็นรุ่นที่แก้แล้วจากเลข 6.0.8 อย่างเดียว
+ค่าอ้างอิงของ catalogInputSchemaSha256 บน Windows ให้เทียบเฉพาะเมื่อเปิดกลุ่มตรงกัน ถ้าต่างให้ตรวจ schema สดและการตั้งค่าก่อนสรุป
+- ค่าเริ่มต้น 233 ชื่อ 4b86fb000d4978269be627672980273698b7388e71295cc8370272b9b6d34bfc
+- เปิดกลุ่มเสริมครบ 285 ชื่อ 28970fd661103cdf4a5a12af1239e04c00b98a5f1ed499d9fba10bf177324bea
   tool_describe {"tool":"input_event"}
 ตรวจ schema จริงของห้าตัวใน F และเครื่องมือที่กำลังจะใช้ด้วย tool_describe หรือหน้าที่ compact=false ตรวจว่าไม่มี workspace_writer_lease_acquire, workspace_writer_lease_release, workspace_writer_lease_renew, workspace_writer_lease_status หรือเงื่อนไข writerLease
-แยกจำนวนที่โฮสต์ประกาศ ชื่อที่แชตค้นพบ และชื่อที่เรียกสำเร็จจริง ถ้าเห็นเพียง 76 ตัวแบบรอบเก่าหรือขาดชื่อ ให้ลองค้นชื่อตรงผ่านแชตก่อน หากยังไม่ตรง แจ้งให้ฉันรีเฟรชการเชื่อมต่อ @lnwjud แล้วลองในแชตใหม่ ตรวจ A ซ้ำ ห้ามตีความผล tool_search ของโฮสต์ว่าแชตเรียกได้ทั้งหมด ถ้านับฝั่งแชตไม่ได้ให้ระบุ “ไม่ทราบ” หาก schema ขัดกันให้พักคำสั่งนั้น
+แยกจำนวนที่โฮสต์ประกาศ ชื่อที่แชตค้นพบ และชื่อที่เรียกสำเร็จจริง ถ้าเห็นเพียง 76 ตัวแบบรอบเก่าหรือขาดชื่อ ให้ลองค้นชื่อตรงผ่านแชตก่อน หากยังไม่ตรง แจ้งให้ฉันรีเฟรชการเชื่อมต่อ lnwjud แล้วลองในแชตใหม่ ตรวจ A ซ้ำ ห้ามตีความผล tool_search ของโฮสต์ว่าแชตเรียกได้ทั้งหมด ถ้านับฝั่งแชตไม่ได้ให้ระบุ “ไม่ทราบ” หาก schema ขัดกันให้พักคำสั่งนั้น
+- เรียก route_intent ทีละกรณี ตรวจ route และ reasonCodes ให้ตรง ห้ามเรียกคำสั่งที่ถูกแนะนำอัตโนมัติ
+  route_intent {"prompt":"Run project tests"} คาด test
+  route_intent {"prompt":"รันทดสอบโปรเจกต์"} คาด test
+  route_intent {"prompt":"read note.txt in local test workspace"} คาด workspace
+  route_intent {"prompt":"Review the tests"} คาด review
+- ถ้ารายชื่อไม่เปลี่ยนหลังเปิดกลุ่ม ให้ตรวจซ้ำ A ผ่านการเชื่อมต่อที่รีเฟรชแล้ว แยกกรณีโฮสต์ยังประกาศ 233 ออกจากกรณีโฮสต์ประกาศ 285 แต่แชตเรียกได้ไม่ครบ ถ้ายังไม่ตรงให้บันทึกข้อจำกัดแล้วทดสอบเฉพาะชื่อที่ยืนยันได้
 
 B ยืนยันโครงการก่อนอ่านข้อมูล
   workspace_list {}
@@ -27,9 +36,11 @@ B ยืนยันโครงการก่อนอ่านข้อมู
 ตรวจ id, realRootPath และ kind=project ก่อน read_file แล้วตรวจ product=lnwjud, version=6.0.8, expectedTotal=42, token และ screenTitle ต้องตรง LNWJUD TEST <T> ถ้าผิดให้หยุดงานในโครงการและเดสก์ท็อป ห้ามสร้าง fixture ทดแทน
 ส่ง workspaceId=<W> ทุกครั้งที่ schema รองรับ ใช้พาธสัมพัทธ์จากรากนี้เท่านั้น คำสั่งที่อาศัยโครงการหลักและไม่รับ workspaceId ให้รอจนยืนยันว่าโครงการนี้เป็นหลัก ให้ทดสอบส่วนที่ระบุ <W> ได้ต่อไป
   installed_runtime_context {"workspaceId":"<W>"}
+  windows_environment {"workspaceId":"<W>"}
+ถ้าเปิดหลายโครงการ ให้จดว่า <W> เป็นโครงการหลักหรือรอง ใช้เฉพาะ <W> เดิมตลอดการทดสอบ ถ้าโครงการนี้ยังเปิดอยู่และเป็นโครงการรอง สองคำสั่งข้างต้นต้องไม่ล้มด้วย The selected project changed หากเกิดขึ้นให้เรียก workspace_list ซ้ำก่อนสรุป บันทึกแค่ผลรวมและสถานะ ห้ามแนบข้อมูลสภาพแวดล้อมส่วนตัว
   service_context {"workspaceId":"<W>","service":"lnwjud"}
   service_context {"workspaceId":"<W>","service":"LnwjudContainment"}
-แยก status ของโฮสต์ MCP (service=lnwjud) จากบริการ Windows (service=LnwjudContainment) จด status, imageVerified, running และ diagnosticCode ตามจริง imageVerified=true ยืนยันเฉพาะทะเบียนและไฟล์บริการ เมื่อ running=null ยังไม่ทราบว่าบริการกำลังทำงาน หากขาดหรือยืนยันบริการไม่ได้ ให้ BLOCKED เฉพาะงาน Engineering ที่ต้องใช้บริการนั้น ทำส่วนอื่นต่อ รวมถึงลองชุดคำสั่งโครงการตาม E อย่าเริ่มหรือซ่อมบริการเอง
+แยก status ของโฮสต์ MCP (service=lnwjud) จากบริการ Windows (service=LnwjudContainment) จด status, imageVerified, serviceState, running, queryErrorCode, diagnosticCode และ endpointReady ตามจริง ตรวจ serviceState=running และ running=true แยกจาก imageVerified หาก endpointReady=null แปลว่ายังไม่พิสูจน์การตอบ RPC imageVerified=true ยืนยันเฉพาะทะเบียนและไฟล์บริการ เมื่อ running=null ยังไม่ทราบว่าบริการกำลังทำงาน หากขาดหรือยืนยันบริการไม่ได้ ให้ BLOCKED เฉพาะงาน Engineering ที่ต้องใช้บริการนั้น ทำส่วนอื่นต่อ รวมถึงลองชุดคำสั่งโครงการตาม E อย่าเริ่มหรือซ่อมบริการเอง
 
 C อ่านและเทียบผล
 - อ่าน note.txt ต้องมี “ช้าง ๔๒” กับ <T> ทดสอบ read_files กับไฟล์จริงสองไฟล์ แล้วอ่านคู่ที่มีไฟล์หายผ่าน read_many_files คาด partial, failedFiles=1 และ FILE_NOT_FOUND แยกรายการ
@@ -59,18 +70,27 @@ D สิทธิ์และการเขียนใน scratch/
 
 E ทดสอบโปรเจกต์ Goal และส่วนเสริม
 - อ่าน package.json, src/total.js, src/total.test.js และรายการไฟล์ทดสอบทั้งหมดก่อน ต้องมีเฉพาะสคริปต์ Node ภายใน fixture ที่ตรวจได้และทดสอบ total(20,22)=42 หากปลอดภัยจึงเรียก project_test, project_build, project_lint, project_typecheck, benchmark_run ด้วย iterations=1, run_affected_tests และ verify_incremental ทีละตัว ห้ามติดตั้งแพ็กเกจ ตรวจ exitCode ผลแต่ละขั้น test_history, test_failures และ live_logs_query ที่กรองเฉพาะงานรอบนี้ การตอบ MCP สำเร็จอย่างเดียวไม่ยืนยันว่าคำสั่งผ่าน
-- ถ้ายืนยันโครงการหลักตรง <W> และไม่มี Goal ชื่อนี้ ให้ทดสอบ Goal เดียวสำหรับการอ่าน note.txt ใช้ goalId ที่เพิ่งสร้างเท่านั้น ห้ามแก้ Goal อื่นหรือเปิดการทำงานต่ออัตโนมัติ
+- ตรวจว่า <W> ยังเป็น Active Project และไม่มี Goal ชื่อนี้ ให้ทดสอบ Goal เดียวสำหรับการอ่าน note.txt แม้เป็นโครงการรอง ใช้ goalId ที่เพิ่งสร้างเท่านั้น ห้ามแก้ Goal อื่นหรือเปิดการทำงานต่ออัตโนมัติ ถ้าเครื่องมือเปลี่ยน Goal ยังไม่ประกาศ workspaceId ให้รายงาน schema เก่าแล้วข้ามก่อนสร้าง Goal
   run_goal {"workspaceId":"<W>","goalKey":"probe-608-<R>","objective":"ตรวจ note.txt","scheduledContinuation":"off","plan":{"steps":[{"id":"read","title":"อ่าน note.txt"}]},"acceptanceCriteria":[{"id":"match","title":"รหัสตรงกับ fixture"}]}
-ตรวจ get_goal_plan แล้วอ่าน note.txt ใหม่ ส่ง checkpoint_goal พร้อม currentPhase, summary, nextAction, stepUpdates, evidence และ resumeContext ที่มีพาธ ผลจริงและงานค้าง อ่านกลับด้วย get_goal ใช้ update_goal_acceptance กับ criterionId=match เมื่อพิสูจน์แล้ว จึง finish_goal ตามผลจริงและตรวจ goal_result ใช้ expectedRevision และ expectedUserIntentRevision ล่าสุดทุกครั้ง หยุดถ้าเจ้าของหรือ revision เปลี่ยนโดยไม่ทราบสาเหตุ
+ระบุ workspaceId=<W> ในทุกคำสั่ง Goal ตรวจ get_goal_plan แล้วอ่าน note.txt ใหม่ ส่ง checkpoint_goal พร้อม currentPhase, summary, nextAction, stepUpdates, evidence และ resumeContext ที่มีพาธ ผลจริงและงานค้าง อ่านกลับด้วย get_goal ใช้ update_goal_acceptance กับ criterionId=match เมื่อพิสูจน์แล้ว จึง finish_goal ตามผลจริงและตรวจ goal_result ใช้ expectedRevision และ expectedUserIntentRevision ล่าสุดทุกครั้ง หยุดถ้าเจ้าของหรือ revision เปลี่ยนโดยไม่ทราบสาเหตุ
+- ตรวจ tool_dynamic_filter ด้วย query="read note.txt" ควรได้ read_file เป็นอันดับแรก เมื่อทำตาม D แล้วให้สร้างเฉพาะไฟล์ใหม่ scratch/type-<R>.ts ที่มีข้อความ export interface Receipt608 { total: number } ทำ workspace_index แล้วตรวจ type_search และ changed_symbols ด้วย query="Receipt608" และ limit=100 เทียบพาธและชื่อ ถ้ามี nextFileOffset ให้ส่งเป็น fileOffset จนหมดโดยไม่เปลี่ยนไฟล์ระหว่างอ่าน ถ้า symbolLimitReached=true ให้จำกัดคำค้น ถ้า truncated=true ห้ามสรุปว่าตรวจครบ
 - ทดสอบส่วนเสริมเฉพาะที่เปิดและมองเห็นอยู่แล้ว ถ้าไม่มีให้แยกไว้นอกยอดที่โฮสต์ประกาศ
+  • ตรวจ codex_status และ ecc_status โดยไม่เปิดงาน อ่านประวัติ หรือเปลี่ยนค่า ตรวจ browser_debug_context เฉพาะเมื่อมีแท็บทดสอบที่ผูกกับ origin ที่เครื่องมือรองรับและฉันอนุญาต มิฉะนั้นให้ตรวจ schema และ dry_run เท่านั้น ห้ามใช้แท็บส่วนตัวหรือส่งข้อมูลออกนอกเครื่อง
   • Office ใช้ office_contacts/list_contacts กับ demo.vcf และ office_calendar/list_events กับ office_tasks/list_tasks บน demo.ics ต้องพบอย่างละหนึ่งรายการ ใช้ office_list_worksheets และ office_excel/read_range กับ demo.xlsx ชีต Stock ช่วง A1:B3 ใช้ office_ppt/read กับ demo.pptx ตรวจชา 20 และกาแฟ 22
   • office_access กับ stock.xml ใช้ list_objects แล้ว read_rows ตาราง Stock, start=2, limit=1 คาดกาแฟ 22 ตรวจไฟล์จำลอง local.msg ผ่าน office_outlook/read_message คาด “ทดสอบ 42” และ book.pub ผ่าน office_publisher/inspect คาด hasQuill=true, contentsBytes=128 ห้ามเปิดบัญชี
   • docx_merge ใช้ file_path=demo-a.docx, merge_paths=["demo-b.docx"], target_path=scratch/merged-<R>.docx ดูแผน dryRun=true ก่อน ขอฉันยืนยันการรวมเฉพาะข้อความแล้วจึงใช้ dryRun=false ผ่านการอนุมัติ ตรวจ SHA-256 ตรงแผนและอ่านด้วย office_word/read_text ให้ได้ทั้งสองรายการ
-  • WSL ตรวจ wsl_status ใช้ wsl_fs operation=metadata กับ note.txt และแปลง wslPath ที่ได้กลับด้วย direction=wsl_to_windows ถ้ามี Ubuntu และฉันอนุญาต ให้ใช้ wsl_exec รัน executable=uname, arguments=["-s"] ติดตาม processId นั้นผ่าน process_status และ process_logs จนจบ ต้องได้ Linux และออกสำเร็จ
+  • WSL ตรวจ wsl_status ใช้ wsl_fs operation=metadata กับ note.txt และแปลง wslPath ที่ได้กลับด้วย direction=wsl_to_windows ถ้ามี Ubuntu และฉันอนุญาต ให้ใช้ wsl_exec รัน executable=uname, arguments=["-s"] ติดตาม processId นั้นผ่าน process_status และ process_logs จนจบ ต้องได้ Linux และ exitCode=0 ตรวจทั้ง process_status และ process_logs ถ้า state ยัง running ค่า exitCode=null เป็นปกติ
+
+E เพิ่มเติม ตรวจ Live Logs และหยุดงานจริง
+- ถ้ามีหน้าต่างทดสอบแยกของ lnwjud ที่ไม่แสดงข้อมูลส่วนตัว ให้เปิด Live Logs > Processes แล้วตรวจว่ามีรายการเริ่มและจบของ project_test หรือ wsl_exec รอบนี้ ปุ่มพัก Log หยุดเฉพาะการเลื่อนดูข้อมูล งานยังทำต่อ แยกหลักฐาน UI ออกจากสิ่งที่ MCP อ่านได้ ถ้าแยกหน้าต่างไม่ได้ ให้ทดสอบ process_stop ผ่าน MCP แล้วระบุ UI ว่ายังไม่ได้ทดสอบ
+- เมื่อได้รับอนุญาตในขอบเขตนี้ให้รันงาน Node ชั่วคราวที่จบเองใน 120 วินาที ทีละงานใน <W> เท่านั้น ทำตาม D และตรวจว่าไม่มีงานอื่นกำลังเปลี่ยนโปรเจกต์ ถ้ามีให้ข้าม ห้ามหยุดงานของคนอื่น ห้ามใช้ PID หรือชื่อโปรแกรมหาเป้าหมายแทน processId
+  process_start {"workspaceId":"<W>","executable":"node","args":["-e","console.log('logs-<R>'); setTimeout(()=>{},120000)"]}
+- จด processId ที่เพิ่งได้รับ อ่าน process_status และ process_logs ของ ID นี้ ต้อง running และเห็น logs-<R> เมื่อยืนยันหน้าต่างทดสอบตาม F ได้ ให้ค้น ID ในแท็บ Processes กดพัก Log แล้วกดหยุดงานที่ระบุรหัสตรงกัน เลือกยกเลิกก่อน ตรวจว่ายัง running จากนั้นกดยืนยันหยุดที่แถวเดิม ตรวจซ้ำผ่าน MCP ว่า stopped และกลับมาแสดง Log แล้วเห็นเหตุการณ์หยุด หากงานหมดเวลาเองให้รายงาน exited ตามจริง
+- ทำซ้ำด้วยงานใหม่อีกหนึ่งครั้งในหน้าต่างแยก ใช้รหัสใหม่เท่านั้น ทดสอบสลับแท็บ MCP activity และกลับมายัง Processes ตรวจว่าการพัก Log ไม่ติดข้ามแท็บ ไม่ล้างหรือส่งออกประวัติผู้ใช้ ไม่เปิด Tunnel เพิ่ม บันทึกผลการค้นหา หยุด และยกเลิกแยกตามหน้าต่าง ถ้าหมดเวลาก่อนยืนยันหรือขาดหลักฐาน UI ให้ระบุส่วนที่ยังไม่ได้ตรวจ
 
 F หน้าต่างจริง ทดสอบห้าตัวหลัก
-- ตรวจ accessibility ด้วย action=status, input_event ด้วย operation=status และ vision ด้วย action=status แยกจากผลการใช้งานจริง อ่าน window.html ตรวจว่าเป็นหน้าทดสอบภายในเครื่องเท่านั้น ขอฉันเปิดไฟล์นี้ในหน้าต่างแยกแท็บเดียวที่ไม่มีข้อมูลส่วนตัว คลิกช่องว่าง “ข้อความทดสอบ” ยืนยันอนุญาตให้ตรวจหน้าต่าง จับภาพ พิมพ์และคลิก แล้วกลับไปโฟกัสช่องเดิม รอฉันพร้อมเสมอ
-- ก่อนอ่าน UI จับภาพ ส่งอินพุต และหลังอนุมัติทุกครั้ง ให้ตรวจ window ด้วย operation=get_active ซ้ำ ชื่อหน้าต่างต้องมี screenTitle และ window_id ต้องเป็นเลขฐานสิบบวกแบบสตริงเดียวกับ <H> ที่ล็อกครั้งแรก หากโฟกัส ชื่อ รหัส ขอบเขต หรือเป้าหมายเปลี่ยน มีสิ่งบัง หรือพบข้อมูลส่วนตัว ให้หยุดทันที ขอฉันคืนโฟกัสและยืนยันใหม่ ห้ามสลับหน้าต่างเอง ห้ามจับภาพทั้งจอ ใช้คลิปบอร์ด หรือเดาพิกัด
+- ตรวจ accessibility ด้วย action=status, input_event ด้วย operation=status และ vision ด้วย action=status แยกจากผลการใช้งานจริง อ่าน window.html ตรวจว่าเป็นหน้าทดสอบภายในเครื่องเท่านั้น ใช้หน้าต่างทดสอบแยกแท็บเดียวที่ไม่มีข้อมูลส่วนตัวและฉันอนุญาตให้จับภาพ พิมพ์และคลิก ถ้าไม่มีให้รายงาน BLOCKED เฉพาะส่วนนี้ ห้ามใช้หน้าต่างส่วนตัวแทน
+- ตรวจ window ด้วย operation=get_active ก่อนอ่าน UI จับภาพ ส่งอินพุต และหลังอนุมัติทุกครั้ง ต้องยืนยันชื่อ screenTitle ตรงกับ fixture และ window_id เป็นเลขฐานสิบบวกแบบสตริงเดียวกับ <H> เมื่อยืนยันหน้าต่างทดสอบได้เพียงหนึ่งเดียว ให้ใช้ window.activate และ accessibility.focus ตาม schema จริงเพื่อโฟกัสช่องทดสอบอัตโนมัติ แล้วตรวจเป้าหมายซ้ำ หากรหัส ชื่อ ขอบเขต หรือเป้าหมายเปลี่ยน มีสิ่งบัง หรือพบข้อมูลส่วนตัว ให้หยุดทันที ห้ามจับภาพทั้งจอ ใช้คลิปบอร์ด หรือเดาพิกัด
   window {"workspaceId":"<W>","operation":"get_active"}
   window {"workspaceId":"<W>","operation":"get_bounds","parameters":{"window_id":"<H>"}}
   accessibility {"workspaceId":"<W>","action":"inspect_elements","parameters":{"window_id":"<H>"}}
@@ -79,7 +99,9 @@ F หน้าต่างจริง ทดสอบห้าตัวหล�
   vision {"workspaceId":"<W>","action":"ocr","app":{"window_id":"<H>"}}
 - ตรวจ HELLO 123 และ <T> จากภาพกับ OCR ตรวจ form_context และ layout_metadata โดยส่ง window_id=<H> ยืนยันว่าช่องเป้าหมายมีโฟกัสและว่าง เมื่อผ่าน dry_run และเงื่อนไข D แล้วจึงพิมพ์เพียงครั้งเดียว
   input_event {"workspaceId":"<W>","operation":"type_text","expected_window_id":"<H>","parameters":{"text":"LNWJUD-<T>"}}
-- ตรวจข้อความในช่องก่อนคลิก ใช้ computer_use action=click พร้อม expected_window_id=<H> และ target.x, target.y ที่พิสูจน์ได้จากตำแหน่งปุ่ม “ตรวจข้อความ” ในพิกัดหน้าจอจริงเท่านั้น ตรวจ dry_run และโฟกัสซ้ำก่อนคลิก หากล็อกไม่ได้ให้ BLOCKED ห้ามเดาหรือกดซ้ำ ตรวจ capture_ui_state หรือ visual_context ด้วย window_id=<H> ต้องขึ้น PASS 42 · <T> ใช้ capture_screenshot ที่ล็อก window_id เดิมและ compare_screenshot เฉพาะถ้ามี PNG ก่อนและหลังจริง รายงานเพียง hash หรือผลต่าง
+- หากได้รับ CONFLICT ที่แจ้ง Focus changed และยืนยันว่าไม่มีการส่งอินพุต ให้คืนโฟกัสเฉพาะเป้าหมายที่ยืนยันแล้วตามขั้นตอนข้างต้น ตรวจหน้าต่างและช่องอีกครั้ง แล้วใช้คำขอเดิมกับ approvalId เดิมในเซสชันเดิมก่อนหมดอายุเท่านั้น ห้ามลองซ้ำเมื่อ PERMISSION_DENIED หรือไม่แน่ใจว่าอินพุตถูกส่งไปแล้วหรือยัง
+- ทดสอบ vision_annotated_capture ด้วย capture=window, app={"window_id":"<H>"} และ ttl_seconds=120 ใช้ max_depth ไม่เกิน 12 ตรวจว่าเห็น mark ของช่องข้อความที่ระบุได้เพียงช่องเดียว แยกช่อง Edit จาก Label ด้วยชนิดและกรอบที่ยืนยันได้ ถ้าพบให้ส่ง observationId, observationHash และ markId จากผลจริงไปยัง ui_target_action ด้วย action=read_value ยืนยันข้อความทดสอบ ห้ามใช้ mark จากภาพเก่าหรือหน้าต่างอื่น
+- ตรวจข้อความในช่องก่อนคลิก ใช้ capture_screenshot ระบุ window_id=<H> และ referenceOnly=true เก็บ screenshotId และ expiresAt เป็นภาพก่อนคลิกในเซสชันนี้ทันที ใช้ computer_use action=click พร้อม expected_window_id=<H> และ target.x, target.y ที่พิสูจน์ได้จากตำแหน่งปุ่ม “ตรวจข้อความ” ในพิกัดหน้าจอจริงเท่านั้น ตรวจ dry_run และโฟกัสซ้ำก่อนคลิก หากล็อกไม่ได้ให้ BLOCKED ห้ามเดาหรือกดซ้ำ ตรวจ capture_ui_state หรือ visual_context ด้วย window_id=<H> ต้องขึ้น PASS 42 · <T> ใช้ capture_screenshot แบบ referenceOnly=true ที่ล็อก window_id เดิมเป็นภาพหลัง แล้วใช้ compare_screenshot กับ baselineId และ actualId ของสองภาพตามลำดับก่อน expiresAt ที่ถึงก่อนและภายใน 120 วินาทีในเซสชันและโปรเจกต์เดิม ใช้ได้ครั้งเดียว หากขาดภาพหรือหมดอายุให้รายงาน BLOCKED ห้ามส่ง PNG ขนาดใหญ่กลับในคำขอหรือสร้างหลักฐานย้อนหลัง รายงานเพียง hash หรือ changedPixels กับ changedBounds
 - ขออนุญาตบันทึกภาพเคลื่อนไหวแยกต่างหาก เมื่อตรวจเป้าหมายซ้ำและผ่าน D จึงทดสอบ ตรวจ format=apng, frames=2 และ SHA-256
   screen_record {"workspaceId":"<W>","window_id":"<H>","output_path":"scratch/window-<R>.png","frames":2,"interval_ms":500}
 

@@ -11,6 +11,8 @@ use super::{
 };
 use crate::{Result, RuntimeError, optional_tools};
 
+#[cfg(windows)]
+mod containment_service;
 mod events;
 #[cfg(test)]
 mod tests;
@@ -59,7 +61,7 @@ pub(super) fn tools() -> Vec<ToolContract> {
         ),
         read_tool::<Service>(
             "service_context",
-            "Inspect the local MCP runtime or check the registered lnwjud containment image identity on Windows.",
+            "Inspect the local MCP runtime or the Windows containment service state and image identity. This does not test RPC readiness.",
         ),
         read_tool::<events::Query>(
             "event_log_context",
@@ -279,11 +281,12 @@ fn service(host: &McpHost, name: &str) -> Result<Value> {
 
 #[cfg(windows)]
 fn containment() -> Value {
-    // This read-only probe checks the service registration and pinned image.
-    // It neither starts the service nor claims the RPC endpoint is running.
     let image = crate::windows_process_authority::Authority::open();
+    let state = containment_service::query();
+    let (service_state, running) = containment_service::describe(state);
     json!({"service":"LnwjudContainment","status":if image.is_ok() {"image_verified"} else {"image_unverified"},
-        "running":null,"imageVerified":image.is_ok(),
+        "serviceState":service_state,"running":running,"queryErrorCode":state.err(),
+        "endpointReady":null,"imageVerified":image.is_ok(),
         "diagnosticCode":image.err().map(|e|e.code())})
 }
 

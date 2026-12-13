@@ -127,6 +127,7 @@ fn prepare(
     }
 
     let checkpoint = CheckpointGoal {
+        workspace_id: Some(workspace.to_owned()),
         goal_id: goal.goal_id.clone(),
         expected_revision: request.expected_revision,
         expected_user_intent_revision: request.expected_user_intent_revision,

@@ -2,10 +2,104 @@
 use super::{Result, RuntimeError, Sha256, Value, invalid, json};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::Digest;
-use std::io::Cursor;
+use std::{
+    collections::VecDeque,
+    io::Cursor,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const MAX_FILE: usize = 8 * 1024 * 1024;
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
+const REFERENCE_TTL: Duration = Duration::from_secs(120);
+
+struct Screenshot {
+    id: Uuid,
+    owner: String,
+    png: Zeroizing<String>,
+    expires: Instant,
+}
+
+static REFERENCES: Mutex<VecDeque<Screenshot>> = Mutex::new(VecDeque::new());
+
+pub(super) fn reference(owner: String, mut capture: Value) -> Result<Value> {
+    if capture["unchanged"] == true {
+        return Ok(capture);
+    }
+    let Some(Value::String(png)) = capture
+        .as_object_mut()
+        .and_then(|v| v.remove("data_base64"))
+    else {
+        return Err(RuntimeError::Unavailable);
+    };
+    if png.len() > MAX_FILE.div_ceil(3) * 4 {
+        return Err(RuntimeError::Limit("PNG exceeds 8 MiB".into()));
+    }
+    let id = Uuid::new_v4();
+    let expires_at = (OffsetDateTime::now_utc() + REFERENCE_TTL)
+        .format(&Rfc3339)
+        .map_err(|_| RuntimeError::Unavailable)?;
+    let expires = Instant::now() + REFERENCE_TTL;
+    let mut cache = REFERENCES.lock().map_err(|_| RuntimeError::Unavailable)?;
+    while cache.len() >= 4 {
+        cache.pop_front();
+    }
+    cache.push_back(Screenshot {
+        id,
+        owner,
+        png: Zeroizing::new(png),
+        expires,
+    });
+    tokio::spawn(async move {
+        tokio::time::sleep_until(expires.into()).await;
+        if let Ok(mut cache) = REFERENCES.lock() {
+            cache.retain(|entry| entry.expires > Instant::now());
+        }
+    });
+    capture["screenshotId"] = json!(id.to_string());
+    capture["expiresAt"] = json!(expires_at);
+    capture["ttlSeconds"] = json!(REFERENCE_TTL.as_secs());
+    Ok(capture)
+}
+
+fn reference_ids(req: &Value) -> Result<(Uuid, Uuid)> {
+    let parse = |key: &str| req[key].as_str().and_then(|s| Uuid::parse_str(s).ok());
+    match (parse("baselineId"), parse("actualId")) {
+        (Some(a), Some(b)) if a != b => Ok((a, b)),
+        _ => Err(invalid("Supply two different screenshot IDs")),
+    }
+}
+
+fn take_references(owner: &str, req: &Value) -> Result<(Zeroizing<String>, Zeroizing<String>)> {
+    let (baseline_id, actual_id) = reference_ids(req)?;
+    let mut cache = REFERENCES.lock().map_err(|_| RuntimeError::Unavailable)?;
+    let now = Instant::now();
+    let find = |id: Uuid, key: &str| {
+        cache.iter().position(|entry| entry.owner == owner && entry.expires > now && entry.id == id)
+            .ok_or_else(|| RuntimeError::Conflict(format!(
+                "{key} expired, consumed or unavailable. Neither image was consumed by this request. Use the same session and workspaceId as both captures, before the earlier expiresAt."
+            )))
+    };
+    let a = find(baseline_id, "baselineId")?;
+    let b = find(actual_id, "actualId")?;
+    let actual = cache.remove(b).ok_or(RuntimeError::Unavailable)?;
+    let baseline = cache
+        .remove(if a > b { a - 1 } else { a })
+        .ok_or(RuntimeError::Unavailable)?;
+    Ok((baseline.png, actual.png))
+}
+
+pub(super) fn compare_request(ctx: &super::Interaction<'_>, req: &Value) -> Result<Value> {
+    if req["baselineId"].is_null() {
+        return compare(req, || ctx.ensure_live());
+    }
+    ctx.ensure_live()?;
+    let (left, right) = take_references(&ctx.owner()?, req)?;
+    compare_images(&left, &right, req, || ctx.ensure_live())
+}
 
 fn pair(req: &Value) -> Result<(&str, &str)> {
     match (
@@ -22,6 +116,23 @@ fn pair(req: &Value) -> Result<(&str, &str)> {
 }
 
 pub(super) fn validate(req: &Value) -> Result<()> {
+    if !req["baselineId"].is_null() || !req["actualId"].is_null() {
+        if [
+            "baseline_base64",
+            "actual_base64",
+            "left_base64",
+            "right_base64",
+        ]
+        .iter()
+        .any(|k| !req[*k].is_null())
+        {
+            return Err(invalid(
+                "Supply two different screenshot IDs without PNG data",
+            ));
+        }
+        reference_ids(req)?;
+        return Ok(());
+    }
     let (baseline, actual) = pair(req)?;
     for data in [baseline, actual] {
         if data.len() > MAX_FILE.div_ceil(3) * 4 {
@@ -205,6 +316,15 @@ pub(super) fn record(ctx: &super::Interaction<'_>, req: &Value) -> Result<Value>
 pub(super) fn compare(req: &Value, ensure_live: impl Fn() -> Result<()>) -> Result<Value> {
     validate(req)?;
     let (left, right) = pair(req)?;
+    compare_images(left, right, req, ensure_live)
+}
+
+fn compare_images(
+    left: &str,
+    right: &str,
+    req: &Value,
+    ensure_live: impl Fn() -> Result<()>,
+) -> Result<Value> {
     ensure_live()?;
     let baseline = Raster::read(left)?;
     ensure_live()?;
@@ -328,6 +448,53 @@ mod tests {
         let allowed = compare(&input, || Ok(()))?;
         assert_eq!(allowed["pixelEqual"], false);
         assert_eq!(allowed["withinTolerance"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn references_are_one_use_bounded_and_owner_scoped() -> Result<()> {
+        let save = |luma| {
+            let image = screenshot(png::ColorType::Grayscale, 1, 1, &[luma]);
+            let saved = reference("alice".into(), json!({"data_base64":image}))?;
+            assert!(saved.get("data_base64").is_none());
+            assert_eq!(saved["ttlSeconds"], REFERENCE_TTL.as_secs());
+            assert!(OffsetDateTime::parse(saved["expiresAt"].as_str().unwrap(), &Rfc3339).is_ok());
+            Ok::<_, RuntimeError>(saved["screenshotId"].clone())
+        };
+        let first = save(1)?;
+        let second = save(2)?;
+        let alternate = first.as_str().unwrap().replace('-', "").to_uppercase();
+        let duplicate = json!({"baselineId":first,"actualId":alternate});
+        assert!(validate(&duplicate).is_err());
+        assert!(take_references("alice", &duplicate).is_err());
+        let mut req = json!({"baselineId":second,"actualId":alternate});
+        validate(&req)?;
+        assert!(take_references("bob", &req).is_err());
+        let missing = json!({"baselineId":second,"actualId":Uuid::new_v4().to_string()});
+        assert!(
+            matches!(take_references("alice", &missing), Err(RuntimeError::Conflict(m)) if m.contains("actualId"))
+        );
+        let (a, b) = take_references("alice", &req)?;
+        assert_eq!(Raster::read(&a)?.data, [2]);
+        assert_eq!(compare_images(&a, &b, &req, || Ok(()))?["changedPixels"], 1);
+        assert!(
+            matches!(take_references("alice", &req), Err(RuntimeError::Conflict(m)) if m.contains("baselineId"))
+        );
+        req["actualId"] = second.clone();
+        assert!(validate(&req).is_err());
+        req["actualId"] = Value::Null;
+        assert!(validate(&req).is_err());
+        req["baselineId"] = save(1)?;
+        for _ in 0..3 {
+            save(2)?;
+        }
+        req["actualId"] = save(3)?;
+        assert!(take_references("alice", &req).is_err());
+        req["baselineId"] = save(4)?;
+        REFERENCES.lock().unwrap().back_mut().unwrap().expires = Instant::now();
+        assert!(take_references("alice", &req).is_err());
+        req["left_base64"] = json!("mix");
+        assert!(validate(&req).is_err());
         Ok(())
     }
 

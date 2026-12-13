@@ -440,7 +440,17 @@ fn search(args: Search, tools: &[Tool]) -> Result<Value> {
         ));
     }
     let normalized = normalize(&query);
-    let tokens: BTreeSet<_> = normalized.split_whitespace().collect();
+    let mut tokens: BTreeSet<_> = normalized.split_whitespace().collect();
+    if tokens.contains("อ่าน") || tokens.contains("อ่านไฟล์") {
+        tokens.insert("read");
+    }
+    if tokens.contains("ไฟล์") || tokens.contains("อ่านไฟล์") {
+        tokens.insert("file");
+    }
+    let has_filename = query.split_whitespace().any(|word| {
+        word.rsplit_once('.')
+            .is_some_and(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
+    });
     let intent = route(&normalized);
     let limit = args.limit.or(args.top_k).unwrap_or(20).clamp(1, 100) as usize;
     let category = args.category.as_deref().map(str::to_lowercase);
@@ -462,9 +472,17 @@ fn search(args: Search, tools: &[Tool]) -> Result<Value> {
         let matched = tokens.intersection(&words).count();
         let exact = !normalized.is_empty() && normalized == name;
         let prefix = !normalized.is_empty() && name.starts_with(&normalized);
-        let score = matched + 25 * usize::from(exact) + 5 * usize::from(prefix);
+        // A filename supplies the object in "read note.txt". Keep it out of
+        // description matches so unrelated tools mentioning files get no boost.
+        let named_operation = name
+            .split_whitespace()
+            .all(|word| tokens.contains(word) || (word == "file" && has_filename));
+        let score = matched
+            + 25 * usize::from(exact)
+            + 5 * usize::from(prefix)
+            + 5 * usize::from(named_operation);
         if normalized.is_empty() || score > 0 {
-            ranked.push((candidate, score, matched, exact, prefix));
+            ranked.push((candidate, score, matched, exact, prefix, named_operation));
         }
     }
     ranked.sort_unstable_by(|a, b| {
@@ -476,13 +494,16 @@ fn search(args: Search, tools: &[Tool]) -> Result<Value> {
     ranked.truncate(limit);
     let mut matches = Vec::with_capacity(ranked.len());
     let mut candidates = Vec::with_capacity(ranked.len());
-    for (entry, score, matched, exact, prefix) in ranked {
+    for (entry, score, matched, exact, prefix, named_operation) in ranked {
         let mut reasons = Vec::new();
         if exact {
             reasons.push("exact_name");
         }
         if prefix {
             reasons.push("name_prefix");
+        }
+        if named_operation {
+            reasons.push("named_operation");
         }
         if matched > 0 {
             reasons.push("query_token_match");
@@ -493,7 +514,8 @@ fn search(args: Search, tools: &[Tool]) -> Result<Value> {
                 "permission": entry.permission, "authorization": "not_granted_by_ranking",
                 "destructiveHint": entry.permission == Permission::Dangerous.label(),
             },
-            "rankingSignals": { "queryTokenMatches": matched, "exactName": exact, "namePrefix": prefix },
+            "rankingSignals": { "queryTokenMatches": matched, "exactName": exact,
+                "namePrefix": prefix, "namedOperation": named_operation },
             "source": if entry.primitive { "primitive" } else { "upgrade" },
             "tags": entry.tags, "phase": entry.phase,
         }));
@@ -575,6 +597,20 @@ fn route(normalized: &str) -> Intent {
             "medium",
             &["release", "tag", "publish", "deploy"][..],
         ),
+        (
+            "test",
+            "project/tests",
+            "high",
+            &[
+                "tests",
+                "ทดสอบ",
+                "ทดสอบโปรเจกต์",
+                "รันทดสอบ",
+                "รันทดสอบโปรเจกต์",
+                "รันเทส",
+                "รันเทสต์",
+            ][..],
+        ),
     ];
     let mut selected = Intent {
         name: "workspace",
@@ -586,7 +622,16 @@ fn route(normalized: &str) -> Intent {
     for (name, domain, confidence, terms) in rules {
         let matches: Vec<_> = terms
             .iter()
-            .filter(|term| text.contains(&format!(" {term} ")))
+            .filter(|term| {
+                if **term == "test" {
+                    // "Test workspace" is an action. In "read a file in the test
+                    // workspace" the same word only describes the workspace.
+                    return text.match_indices(" test ").any(|(offset, _)| {
+                        offset == 0 || !text[offset..].starts_with(" test workspace ")
+                    });
+                }
+                text.contains(&format!(" {term} "))
+            })
             .collect();
         if matches.len() > high_score {
             high_score = matches.len();
@@ -615,9 +660,84 @@ fn route(normalized: &str) -> Intent {
 
 fn normalize(value: &str) -> String {
     value
-        .split(|character: char| !character.is_alphanumeric())
+        .split(|c: char| {
+            !c.is_alphanumeric()
+                && !matches!(c, '\u{e31}' | '\u{e34}'..='\u{e3a}' | '\u{e47}'..='\u{e4e}')
+        })
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_named_file_operations_above_incidental_description_matches() -> Result<()> {
+        let tools: Vec<_> = super::super::catalog()
+            .iter()
+            .map(|contract| contract.published.clone())
+            .collect();
+        for (query, expected) in [
+            ("read note.txt", "read_file"),
+            ("read note.txt in local test workspace", "read_file"),
+            ("please read src/app.ts", "read_file"),
+            ("อ่านไฟล์ ตัวอย่าง.md", "read_file"),
+            ("อ่าน README.md", "read_file"),
+            ("edit docs/changes.md", "edit_file"),
+            ("read_files", "read_files"),
+            ("read_file_page_continue", "read_file_page_continue"),
+        ] {
+            let result = invoke(
+                "tool_dynamic_filter",
+                serde_json::from_value(json!({"query": query, "limit": 1})).unwrap(),
+                &tools,
+            )?;
+            assert_eq!(result["matches"][0]["name"], expected, "{query}");
+            let first = &result["rankedCandidates"][0];
+            assert_eq!(first["name"], expected, "{query}");
+            assert_eq!(
+                first["permissionMetadata"]["authorization"],
+                "not_granted_by_ranking"
+            );
+            assert_eq!(result["authorizationUnchanged"], true);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routes_project_test_requests() {
+        for prompt in [
+            "Run project tests",
+            "Run the tests!",
+            "Test the project",
+            "Test workspace",
+            "Run vitest in the test workspace",
+            "ทดสอบโปรเจกต์",
+            "รันทดสอบโปรเจกต์",
+            "รันเทสต์",
+        ] {
+            let intent = route(&normalize(prompt));
+            assert_eq!(intent.name, "test", "{prompt}");
+            assert_eq!(intent.domain, "project/tests");
+            assert_eq!(intent.confidence, "high");
+            assert!(!intent.reasons.is_empty());
+        }
+    }
+
+    #[test]
+    fn distinguishes_test_requests_from_context_and_other_actions() {
+        for (prompt, expected) in [
+            ("read note.txt in local test workspace", "workspace"),
+            ("open the latest contest results", "workspace"),
+            ("เปิดไฟล์ทดสอบ", "workspace"),
+            ("Review the tests", "review"),
+            ("Publish release after tests", "release"),
+            ("debug tests", "debug"),
+        ] {
+            assert_eq!(route(&normalize(prompt)).name, expected, "{prompt}");
+        }
+    }
 }

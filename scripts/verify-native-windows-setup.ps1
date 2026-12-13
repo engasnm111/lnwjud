@@ -115,7 +115,8 @@ function Verify-LegacyUpdaterLaunch([string] $Setup, [string] $Desktop) {
             if ($raceHolder.HasExited) {
                 throw "Legacy-updater race holder exited $($raceHolder.ExitCode)."
             }
-            $holderReady = (Get-Content -LiteralPath $raceLog -ErrorAction SilentlyContinue -Raw) -match 'lnwjud MCP listening at http://127\.0\.0\.1:\d+/mcp'
+            # A live redirected file can yield chunks. Array -match returns matching items instead of a Boolean.
+            $holderReady = (-join (Get-Content -LiteralPath $raceLog -ErrorAction SilentlyContinue -Raw)) -match 'lnwjud MCP listening at http://127\.0\.0\.1:\d+/mcp'
             if ($holderReady) { break }
             Start-Sleep -Milliseconds 50
         } until ([DateTimeOffset]::UtcNow -ge $holderDeadline)
@@ -236,7 +237,7 @@ function Verify-RunningInstallationGuard([string] $Setup, [switch] $Late) {
     $heldRuntime = Join-Path $install 'lnwjud-mcp-stdio.exe'
     $guardProfile = Join-Path $evidence 'running guard profile'
     $guardToken = Join-Path $evidence 'runtime-guard.token'
-    $guardLog = Join-Path $evidence 'runtime-guard.stderr'
+    $guardLog = Join-Path $evidence $(if ($Late) { 'runtime-guard-late.stderr' } else { 'runtime-guard.stderr' })
     Copy-Item -LiteralPath $runtime -Destination $heldRuntime
     Set-Content -LiteralPath $guardToken -Value ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')) -Encoding ascii
     $arguments = @(
@@ -270,7 +271,7 @@ function Verify-RunningInstallationGuard([string] $Setup, [switch] $Late) {
             $held.Refresh()
             Require (-not $held.HasExited) 'The running installation fixture exited too early.'
             Start-Sleep -Milliseconds 100
-            $ready = (Get-Content -LiteralPath $guardLog -ErrorAction SilentlyContinue -Raw) -match 'lnwjud MCP listening at http://127\.0\.0\.1:'
+            $ready = (-join (Get-Content -LiteralPath $guardLog -ErrorAction SilentlyContinue -Raw)) -match 'lnwjud MCP listening at http://127\.0\.0\.1:\d+/mcp'
         } until ($ready -or [DateTimeOffset]::UtcNow -gt $deadline)
         Require $ready 'The running installation fixture did not reach readiness.'
         if ($Late) {

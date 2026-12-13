@@ -103,18 +103,21 @@ struct Managed {
     executable: String,
     args: Vec<String>,
     cwd: String,
+    activity: Arc<crate::process_activity::Activity>,
     child: Child,
     #[cfg(windows)]
     tree: crate::windows_process_tree::ProcessTree,
     logs: Arc<Mutex<LogRing>>,
     started: Instant,
     state: &'static str,
+    exit_code: Option<i32>,
     mutation: Option<crate::mutation_gate::MutationPermit>,
 }
 
 #[derive(Default)]
 pub(crate) struct Processes {
     entries: Mutex<BTreeMap<String, Managed>>,
+    pub(crate) events: crate::process_activity::Events,
 }
 
 pub(super) fn tools() -> Vec<ToolContract> {
@@ -351,18 +354,28 @@ impl Processes {
             crate::windows_process_tree::spawn(&mut command).map_err(|error| {
                 RuntimeError::Input(format!("Contained process could not be started: {error}"))
             })?;
+        #[cfg(unix)]
+        shell::isolate_process_group(&mut command);
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|error| {
             RuntimeError::Input(format!("Process could not be started: {error}"))
         })?;
+        let id = Uuid::new_v4().to_string();
+        let label = Path::new(executable)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("process");
+        let label: String = label.chars().filter(|c| !c.is_control()).take(96).collect();
+        let activity = self
+            .events
+            .start(&id, workspace_id, Some(session_id), &label);
         let logs = Arc::new(Mutex::new(LogRing::default()));
         if let Some(stdout) = child.stdout.take() {
-            capture(stdout, Arc::clone(&logs));
+            capture(stdout, Arc::clone(&logs), activity.clone());
         }
         if let Some(stderr) = child.stderr.take() {
-            capture(stderr, Arc::clone(&logs));
+            capture(stderr, Arc::clone(&logs), activity.clone());
         }
-        let id = Uuid::new_v4().to_string();
         let summary = json!({
             "id": id,
             "processId": id,
@@ -372,6 +385,7 @@ impl Processes {
             "args": args,
             "cwd": directory.to_string_lossy(),
             "state": "running",
+            "exitCode": null,
             "logSummary": "",
         });
         entries.insert(
@@ -382,16 +396,40 @@ impl Processes {
                 executable: executable.to_owned(),
                 args: args.to_vec(),
                 cwd: directory.to_string_lossy().into_owned(),
+                activity,
                 child,
                 #[cfg(windows)]
                 tree,
                 logs,
                 started: Instant::now(),
                 state: "running",
+                exit_code: None,
                 mutation: Some(mutation),
             },
         );
         Ok(summary)
+    }
+
+    pub(crate) fn desktop_list(&self) -> Result<Vec<Value>> {
+        let mut entries = self.entries.lock().map_err(lock_error)?;
+        retain_processes(&mut entries);
+        Ok(entries.iter().map(|(id,entry)| json!({
+            "id":id,"processId":id,"workspaceId":entry.workspace_id,"sessionId":entry.session_id,
+            "executable":entry.activity.label,"args":[],"state":entry.state,"exitCode":entry.exit_code,"logSummary":""
+        })).collect())
+    }
+
+    pub(crate) fn desktop_stop(&self, id: &str) -> Result<Option<Value>> {
+        let owner = self
+            .entries
+            .lock()
+            .map_err(lock_error)?
+            .get(id)
+            .map(|e| (e.workspace_id.clone(), e.session_id.clone()));
+        match owner {
+            Some((workspace, session)) => self.stop(&workspace, &session, id).map(Some),
+            None => Ok(None),
+        }
     }
 
     fn list(&self, workspace: &str, session: &str) -> Vec<Value> {
@@ -426,6 +464,7 @@ impl Processes {
                     "args": entry.args,
                     "cwd": entry.cwd,
                     "state": entry.state,
+                    "exitCode": entry.exit_code,
                     "logSummary": log_summary,
                 })
             })
@@ -450,6 +489,7 @@ impl Processes {
             "args": entry.args,
             "cwd": entry.cwd,
             "state": entry.state,
+            "exitCode": entry.exit_code,
         })
     }
 
@@ -465,7 +505,12 @@ impl Processes {
         };
         refresh(entry);
         let Ok(logs) = entry.logs.lock() else {
-            return json!({ "processId": process_id, "state": entry.state, "lines": [] });
+            return json!({
+                "processId": process_id,
+                "state": entry.state,
+                "exitCode": entry.exit_code,
+                "lines": [],
+            });
         };
         let total = logs.lines().len();
         let requested = max_lines.clamp(1, MAX_LOGS);
@@ -478,6 +523,7 @@ impl Processes {
         json!({
             "processId": process_id,
             "state": entry.state,
+            "exitCode": entry.exit_code,
             "lines": lines,
             "totalLines": total,
             "truncated": total > requested,
@@ -493,23 +539,27 @@ impl Processes {
             return Ok(json!({ "stopped": false }));
         };
         refresh(entry);
-        if !terminal(entry.state) {
+        if terminal(entry.state) {
+            return Ok(json!({"stopped":false}));
+        }
+        {
             #[cfg(windows)]
-            if let Err(error) = entry.tree.terminate() {
+            let termination = entry.tree.terminate();
+            #[cfg(unix)]
+            let termination = shell::signal_process_group(entry.child.id())
+                .or_else(|error| shell::check_signal_error(&mut entry.child, error));
+            #[cfg(not(any(windows, unix)))]
+            let termination = entry.child.kill();
+            if let Err(error) = termination {
+                if entry.state != "termination_unverified" {
+                    entry.activity.record("termination_unverified", None);
+                }
                 entry.state = "termination_unverified";
                 return Err(error.into());
             }
-            #[cfg(not(windows))]
-            match entry.child.kill() {
-                Ok(()) => {}
-                Err(error) => {
-                    if entry.child.try_wait()?.is_none() {
-                        return Err(error.into());
-                    }
-                }
-            }
             entry.child.wait()?;
             entry.state = "stopped";
+            entry.activity.record("stopped", None);
             entry.mutation.take();
         }
         Ok(json!({ "stopped": true }))
@@ -746,6 +796,7 @@ fn check_changes(host: &McpHost, name: &str, request: ProjectTask) -> Result<Val
                     timeout_ms: request.timeout_ms,
                     max_output_bytes: request.max_output_bytes,
                 },
+                host.store.shell_jobs.start(id, host.session_id(), name),
             )?;
             result["selectedTests"] = json!(targets);
             result
@@ -786,6 +837,9 @@ fn project_task(host: &McpHost, name: &str, request: ProjectTask) -> Result<Valu
             timeout_ms: Some(request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),
             max_output_bytes: Some(request.max_output_bytes.unwrap_or(MAX_OUTPUT_BYTES)),
         },
+        host.store
+            .shell_jobs
+            .start(&host.files.workspace().id, host.session_id(), name),
     )?;
     response["tool"] = json!(name);
     response["projectCommand"] = json!(command);
@@ -925,8 +979,11 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     (output, truncated)
 }
 
-fn capture<R>(mut reader: R, logs: Arc<Mutex<LogRing>>)
-where
+fn capture<R>(
+    mut reader: R,
+    logs: Arc<Mutex<LogRing>>,
+    activity: Arc<crate::process_activity::Activity>,
+) where
     R: Read + Send + 'static,
 {
     thread::spawn(move || {
@@ -936,6 +993,7 @@ where
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {
+                    activity.output();
                     let Ok(mut logs) = logs.lock() else { return };
                     lines.push(&buffer[..count], |line| logs.push(line));
                 }
@@ -987,11 +1045,16 @@ fn refresh(entry: &mut Managed) {
                     return;
                 }
                 Err(_) => {
+                    if entry.state != "termination_unverified" {
+                        entry.activity.record("termination_unverified", None);
+                    }
                     entry.state = "termination_unverified";
                     return;
                 }
             }
+            entry.exit_code = status.code();
             entry.state = if status.success() { "exited" } else { "failed" };
+            entry.activity.record(entry.state, status.code());
             entry.mutation.take();
         }
         Ok(None) => entry.state = "running",

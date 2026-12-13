@@ -84,7 +84,10 @@ try {
   processId=development.processId;
   assert.ok(processId);
   for (let i=0;i<80 && (await call('process_status',{processId})).state==='running';i++) await delay(100);
-  assert.equal((await call('process_status',{processId})).state,'exited');
+  const completed = await call('process_status', {processId});
+  assert.equal(completed.state, 'exited');
+  assert.equal(completed.exitCode, 0);
+  assert.equal((await call('task_status', {taskId: processId})).exitCode, 0);
   assert.match(JSON.stringify(await call('process_logs',{processId})),/runner:dev/);
   processId=undefined;
   passed.add('project_dev');
@@ -102,11 +105,27 @@ try {
   processId=started.processId;assert.ok(processId);passed.add('process_start');
   const list=await call('process_list');assert.ok((list.value??list).some(p=>p.processId===processId));passed.add('process_list');
   const status=await call('process_status',{processId});assert.equal(status.state,'running');passed.add('process_status');
+  assert.equal(status.exitCode, null);
   let logs;
   for(let i=0;i<30;i++){logs=await call('process_logs',{processId,maxLines:20});if(logs.lines.includes('native-process-marker'))break;await delay(100);}
   assert.ok(logs.lines.includes('native-process-marker'));passed.add('process_logs');
   assert.equal((await call('process_stop',{processId})).stopped,true);
   assert.equal((await call('process_status',{processId})).state,'stopped');processId=undefined;passed.add('process_stop');
+  const failed = await call('process_start', {executable: process.execPath, args: ['-e','process.exit(37)']});
+  processId = failed.processId;
+  let result;
+  for (let i = 0; i < 80; i++) {
+    result = await call('task_result', {taskId: processId});
+    if (result.terminal) break;
+    await delay(100);
+  }
+  assert.equal(result.state, 'failed');
+  assert.equal(result.exitCode, 37);
+  assert.equal(result.output.exitCode, 37);
+  assert.equal((await call('process_status', {processId})).exitCode, 37);
+  const finished = await call('process_list');
+  assert.equal((finished.value ?? finished).find(row => row.processId === processId)?.exitCode, 37);
+  processId = undefined;
   // A Windows shell timeout and explicit process stop must terminate descendants,
   // not just the direct child. The fixture would write a marker if it escaped.
   if (process.platform === 'win32') {

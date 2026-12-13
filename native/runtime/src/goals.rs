@@ -196,6 +196,7 @@ enum TaskRole {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CheckpointGoal {
+    pub workspace_id: Option<String>,
     pub goal_id: String,
     pub expected_revision: i64,
     pub expected_user_intent_revision: Option<i64>,
@@ -216,6 +217,7 @@ pub struct CheckpointGoal {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateAcceptance {
+    pub workspace_id: Option<String>,
     pub goal_id: String,
     pub expected_revision: i64,
     pub expected_user_intent_revision: Option<i64>,
@@ -226,6 +228,7 @@ pub struct UpdateAcceptance {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ReviseIntent {
+    pub workspace_id: Option<String>,
     goal_id: String,
     expected_revision: i64,
     expected_user_intent_revision: i64,
@@ -275,6 +278,7 @@ enum EvidenceKind {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FinishGoal {
+    pub workspace_id: Option<String>,
     pub goal_id: String,
     pub expected_revision: i64,
     pub expected_user_intent_revision: Option<i64>,
@@ -686,6 +690,17 @@ impl Store {
         let response = start_result(&updated)?;
         db.commit()?;
         Ok(response)
+    }
+
+    pub(crate) fn owned_goal_workspace(&self, actor: &str, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT workspace_id FROM goals WHERE id = ?1 AND owner_client_id = ?2",
+                [id, actor],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn get_goal(&self, workspace: &str, actor: &str, request: GetGoal) -> Result<Value> {

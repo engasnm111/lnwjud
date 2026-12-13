@@ -108,6 +108,8 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 const RELEASE_NOTES: readonly ReleaseNote[] = [
   { version: patch608Release.version, categories: [
     { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
+      { id: 'native-live-processes', titleKey: 'whatsNew.608.liveProcesses.title', descriptionKey: 'whatsNew.608.liveProcesses.description', badge: 'new' },
+      { id: 'native-project-tools', titleKey: 'whatsNew.608.projectTools.title', descriptionKey: 'whatsNew.608.projectTools.description', badge: 'fixed' },
       { id: 'native-desktop-tools', titleKey: 'whatsNew.608.desktopTools.title', descriptionKey: 'whatsNew.608.desktopTools.description', badge: 'improved' },
       { id: 'native-tool-preview', titleKey: 'whatsNew.608.preview.title', descriptionKey: 'whatsNew.608.preview.description', badge: 'new' },
     ] },

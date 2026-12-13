@@ -80,7 +80,9 @@ fn read(host: &McpHost, input: Task, default_lines: usize) -> Result<Value> {
             "Task is unavailable in this connection".into(),
         ));
     }
+    // A process can finish between the two reads. Use the newer snapshot for both fields.
     status["state"] = logs["state"].clone();
+    status["exitCode"] = logs["exitCode"].clone();
     status["output"] = logs;
     Ok(as_task(status))
 }

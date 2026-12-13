@@ -29,11 +29,13 @@ struct Managed {
     executable: String,
     args: Vec<String>,
     cwd: String,
+    activity: Arc<crate::process_activity::Activity>,
     child: Child,
     #[cfg(windows)]
     tree: crate::windows_process_tree::ProcessTree,
     logs: Arc<Mutex<LogRing>>,
     started: Instant,
+    exit_code: Option<i32>,
     state: &'static str,
     mutation: Option<crate::mutation_gate::MutationPermit>,
 }
@@ -41,6 +43,7 @@ struct Managed {
 #[derive(Default)]
 pub(crate) struct ManagedProcesses {
     entries: Mutex<BTreeMap<String, Managed>>,
+    pub(crate) events: crate::process_activity::Events,
 }
 
 impl ManagedProcesses {
@@ -148,18 +151,26 @@ impl ManagedProcesses {
             .map_err(|error| {
                 RuntimeError::Input(format!("Contained process could not be started: {error}"))
             })?;
+        #[cfg(unix)]
+        crate::shell::isolate_process_group(command.as_std_mut());
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|error| {
             RuntimeError::Input(format!("Process could not be started: {error}"))
         })?;
+        let id = Uuid::new_v4().to_string();
+        let label = Path::new(executable)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("process");
+        let label: String = label.chars().filter(|c| !c.is_control()).take(96).collect();
+        let activity = self.events.start(&id, workspace_id, None, &label);
         let logs = Arc::new(Mutex::new(LogRing::default()));
         if let Some(stdout) = child.stdout.take() {
-            capture(stdout, Arc::clone(&logs));
+            capture(stdout, Arc::clone(&logs), activity.clone());
         }
         if let Some(stderr) = child.stderr.take() {
-            capture(stderr, Arc::clone(&logs));
+            capture(stderr, Arc::clone(&logs), activity.clone());
         }
-        let id = Uuid::new_v4().to_string();
         let summary = json!({
             "id": id,
             "processId": id,
@@ -178,11 +189,13 @@ impl ManagedProcesses {
                 executable: executable.to_owned(),
                 args: args.to_vec(),
                 cwd: cwd.to_string_lossy().into_owned(),
+                activity,
                 child,
                 #[cfg(windows)]
                 tree,
                 logs,
                 started: Instant::now(),
+                exit_code: None,
                 state: "running",
                 mutation: Some(mutation),
             },
@@ -234,6 +247,7 @@ impl ManagedProcesses {
                 "args": entry.args,
                 "cwd": entry.cwd,
                 "state": entry.state,
+                "exitCode":entry.exit_code,
                 "logSummary": log_summary,
             }));
         }
@@ -246,29 +260,45 @@ impl ManagedProcesses {
             return Ok(json!({ "stopped": false }));
         };
         refresh(entry);
-        if !terminal(entry.state) {
+        if terminal(entry.state) {
+            return Ok(json!({"stopped":false}));
+        }
+        {
             #[cfg(windows)]
-            if let Err(error) = entry.tree.terminate() {
+            let termination = entry.tree.terminate();
+            #[cfg(unix)]
+            let termination = entry
+                .child
+                .id()
+                .ok_or_else(|| std::io::Error::other("Process already reaped"))
+                .and_then(crate::shell::signal_process_group);
+            #[cfg(not(any(windows, unix)))]
+            let termination = entry.child.start_kill();
+            if let Err(error) = termination {
+                if entry.state != "termination_unverified" {
+                    entry.activity.record("termination_unverified", None);
+                }
                 entry.state = "termination_unverified";
                 return Err(error.into());
-            }
-            #[cfg(not(windows))]
-            if let Err(error) = entry.child.start_kill() {
-                if entry.child.try_wait()?.is_none() {
-                    return Err(error.into());
-                }
             }
             match tokio::time::timeout(std::time::Duration::from_secs(3), entry.child.wait()).await
             {
                 Ok(Ok(_)) => {
                     entry.state = "stopped";
+                    entry.activity.record("stopped", None);
                     entry.mutation.take();
                 }
                 Ok(Err(error)) => {
+                    if entry.state != "termination_unverified" {
+                        entry.activity.record("termination_unverified", None);
+                    }
                     entry.state = "termination_unverified";
                     return Err(error.into());
                 }
                 Err(_) => {
+                    if entry.state != "termination_unverified" {
+                        entry.activity.record("termination_unverified", None);
+                    }
                     entry.state = "termination_unverified";
                     return Err(RuntimeError::Conflict(
                         "Process termination could not be verified".to_owned(),
@@ -316,11 +346,16 @@ fn refresh(entry: &mut Managed) {
                     return;
                 }
                 Err(_) => {
+                    if entry.state != "termination_unverified" {
+                        entry.activity.record("termination_unverified", None);
+                    }
                     entry.state = "termination_unverified";
                     return;
                 }
             }
             entry.state = if status.success() { "exited" } else { "failed" };
+            entry.exit_code = status.code();
+            entry.activity.record(entry.state, status.code());
             entry.mutation.take();
         }
         Ok(None) => entry.state = "running",
@@ -328,8 +363,11 @@ fn refresh(entry: &mut Managed) {
     }
 }
 
-fn capture<R>(mut reader: R, logs: Arc<Mutex<LogRing>>)
-where
+fn capture<R>(
+    mut reader: R,
+    logs: Arc<Mutex<LogRing>>,
+    activity: Arc<crate::process_activity::Activity>,
+) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -339,6 +377,7 @@ where
             match reader.read(&mut buffer).await {
                 Ok(0) => break,
                 Ok(count) => {
+                    activity.output();
                     let mut logs = logs.lock().await;
                     lines.push(&buffer[..count], |line| logs.push(line));
                 }
@@ -403,6 +442,97 @@ fn project_dev_command(root: &Path) -> Result<(String, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stops_the_managed_process_group() -> Result<()> {
+        use std::io::{ErrorKind, Read};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::time::Duration;
+
+        async fn wait_for_pipe(reader: &mut std::fs::File, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match reader.read(&mut [0]) {
+                        Ok(bytes) if bytes == expected => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                        Err(error) => panic!("{error}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("expected a ready child before Stop and EOF afterwards");
+        }
+
+        for desktop in [true, false] {
+            let profile = tempfile::tempdir()?;
+            let project = tempfile::tempdir()?;
+            let store = Arc::new(Store::open(profile.path())?);
+            let workspace = store.register_workspace(project.path())?;
+            let root = &workspace.real_root_path;
+            // Only the grandchild holds the writer. EOF proves it exited even on
+            // hosts where a zombie still answers a signal-0 probe.
+            let pipe = root.join("child.pipe");
+            assert!(Command::new("mkfifo").arg(&pipe).status().await?.success());
+            let mut reader = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe)?;
+            let fixture = root.join("fixture");
+            std::fs::write(
+                &fixture,
+                "#!/bin/sh\n(printf x; exec /bin/sleep 30) > child.pipe &\nwait\n",
+            )?;
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700))?;
+            let host = crate::mcp::McpHost::new(
+                crate::files::WorkspaceFiles::open(workspace.clone())?,
+                store.clone(),
+                "desktop-mcp-http",
+            );
+            let db = store.connection()?;
+            crate::store::write_setting(&db, "permission_profile", "full")?;
+            crate::store::write_setting(&db, "desktop_full_bypass_all", "true")?;
+            drop(db);
+            let call = |name: &str, args: Value| {
+                host.invoke(name.to_owned(), args.as_object().unwrap().clone())
+            };
+            let started = if desktop {
+                let mut command = Command::new(&fixture);
+                command.current_dir(root);
+                store
+                    .desktop_processes
+                    .spawn(
+                        store.mutation_gate.enter(&workspace.id)?,
+                        &workspace.id,
+                        root,
+                        "fixture",
+                        &[],
+                        command,
+                    )
+                    .await?
+            } else {
+                call("process_start", json!({"executable":fixture}))
+                    .await
+                    .structured_content
+                    .unwrap()
+            };
+            let id = started["processId"].as_str().unwrap();
+            wait_for_pipe(&mut reader, 1).await;
+            let stopped = if desktop {
+                store.desktop_processes.stop(id).await?
+            } else {
+                call("process_stop", json!({"processId":id}))
+                    .await
+                    .structured_content
+                    .unwrap()
+            };
+            assert_eq!(stopped["stopped"], true);
+            wait_for_pipe(&mut reader, 0).await;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn desktop_process_fences_mcp_mutations_until_verified_stop() -> Result<()> {
