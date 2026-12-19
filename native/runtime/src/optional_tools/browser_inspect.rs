@@ -20,7 +20,7 @@ pub(crate) fn handles(name: &str) -> bool {
             | "network_context"
     )
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Action {
     ListTabs,
@@ -29,13 +29,25 @@ enum Action {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct Inspect {
     #[serde(rename = "workspaceId")]
-    workspace_id: String,
+    workspace_id: Option<String>,
     action: Option<Action>,
     tab_id: Option<String>,
     origin: Option<String>,
     selector: Option<String>,
+    parameters: Option<Map<String, Value>>,
+    steps: Option<Vec<Value>>,
+    allow_protected_tab_action: Option<bool>,
+    display_id: Option<String>,
+    timeout_seconds: Option<f64>,
+    approval: Option<Value>,
+    request_id: Option<String>,
+    metadata: Option<Value>,
+    dry_run: Option<bool>,
+    #[serde(rename = "userConfirmed")]
+    user_confirmed: Option<bool>,
     #[serde(rename = "approvalId")]
     approval_id: Option<String>,
 }
@@ -88,21 +100,34 @@ pub(super) async fn invoke(
     mut args: Map<String, Value>,
 ) -> Result<Value> {
     let req: Inspect = decode_tool(name, args.clone())?;
-    require_workspace(workspace, Some(&req.workspace_id))?;
+    require_workspace(workspace, req.workspace_id.as_deref())?;
     let list = matches!(req.action, Some(Action::ListTabs));
     let query = matches!(req.action, Some(Action::Query));
-    if (name != "dom_cdp" && req.action.is_some())
+    let parameter = |key: &str| {
+        req.parameters
+            .as_ref()
+            .and_then(|values| values.get(key))
+            .and_then(Value::as_str)
+    };
+    let tab_id = req.tab_id.as_deref().or_else(|| parameter("tab_id"));
+    let expected_origin = req.origin.as_deref().or_else(|| parameter("origin"));
+    let selector = req.selector.as_deref().or_else(|| parameter("selector"));
+    if req.steps.is_some()
+        || (name != "dom_cdp" && req.action.is_some())
         || (name == "dom_cdp" && req.action.is_none())
-        || (query != req.selector.is_some())
-        || req.selector.as_ref().is_some_and(|s| {
+        || (req.action.is_some_and(|action| {
+            !matches!(action, Action::ListTabs | Action::Query | Action::Snapshot)
+        }))
+        || (query != selector.is_some())
+        || selector.is_some_and(|s| {
             s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control)
         })
     {
         return Err(invalid());
     }
-    let tab = req.tab_id.as_deref().unwrap_or("");
-    let expected = req.origin.as_deref().unwrap_or("");
-    if (list && (req.tab_id.is_some() || req.origin.is_some()))
+    let tab = tab_id.unwrap_or("");
+    let expected = expected_origin.unwrap_or("");
+    if (list && (tab_id.is_some() || expected_origin.is_some()))
         || (!list && (!valid_id(tab) || origin(expected).as_deref() != Some(expected)))
     {
         return Err(invalid());
@@ -114,10 +139,7 @@ pub(super) async fn invoke(
         let label = if list {
             format!("List managed browser origins on localhost:{port}")
         } else {
-            format!(
-                "{expected} • tab {tab} • {}",
-                req.selector.as_deref().unwrap_or(name)
-            )
+            format!("{expected} • tab {tab} • {}", selector.unwrap_or(name))
         };
         crate::file_edit::authorize_action(
             store,
@@ -140,7 +162,7 @@ pub(super) async fn invoke(
             let tree=page.send("DOM.getDocument",json!({"depth":if query{0}else{6},"pierce":false})).await?;
             let root=&tree["root"];
             if query{
-                let matches=page.send("DOM.querySelectorAll",json!({"nodeId":root["nodeId"],"selector":req.selector})).await?;
+                let matches=page.send("DOM.querySelectorAll",json!({"nodeId":root["nodeId"],"selector":selector})).await?;
                 let ids=matches["nodeIds"].as_array().ok_or_else(changed)?;
                 result["count"]=json!(ids.len());
                 let mut nodes=vec![];
@@ -325,6 +347,34 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dom_cdp_schema_keeps_legacy_client_inputs_while_workspace_is_optional() {
+        let schema = &tools()[0].input_schema;
+        let properties = &schema["properties"];
+        assert!(properties.get("workspaceId").is_some());
+        assert!(
+            !schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|field| field == "workspaceId"))
+        );
+        for field in [
+            "action",
+            "parameters",
+            "tab_id",
+            "approval",
+            "dry_run",
+            "request_id",
+        ] {
+            assert!(
+                properties.get(field).is_some(),
+                "missing compatibility field {field}"
+            );
+        }
+        let legacy =
+            serde_json::from_value::<Inspect>(json!({"action":"list_tabs","dry_run":false}));
+        assert!(legacy.is_ok());
+    }
+
     #[test]
     fn structured_results_omit_attributes_values_and_bodies() {
         let mut nodes = Vec::new();

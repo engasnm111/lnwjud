@@ -17,8 +17,8 @@ use tokio::{
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Query {
-    workspace_id: String,
-    server: String,
+    workspace_id: Option<String>,
+    server: Option<String>,
     approval_id: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -130,6 +130,19 @@ fn executable(server: &Value, root: &std::path::Path) -> Option<PathBuf> {
     (path.is_file() && !path.starts_with(root)).then_some(path)
 }
 
+fn select_implicit_server(config: &Value, servers: &[Value], root: &std::path::Path) -> Result<String> {
+    let candidates = servers.iter().filter_map(|server| {
+        let name = server["name"].as_str()?;
+        let unique = servers.iter().filter(|entry| entry["name"].as_str().is_some_and(|value| value.eq_ignore_ascii_case(name))).count() == 1;
+        (enabled(config, name) && unique && executable(server, root).is_some()).then(|| name.to_owned())
+    }).collect::<Vec<_>>();
+    match candidates.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(RuntimeError::Input("No single enabled MCP server can be selected automatically; configure exactly one enabled server".into())),
+        _ => Err(RuntimeError::Input("More than one enabled MCP server is configured; specify the server explicitly using a client with the current MCP schema".into())),
+    }
+}
+
 pub(super) fn invoke(host: &McpHost, name: &str, args: Map<String, Value>) -> Result<Value> {
     let config = settings(host)?;
     let servers = config["extraMcpServers"].as_array().ok_or_else(denied)?;
@@ -171,8 +184,8 @@ pub(super) fn invoke(host: &McpHost, name: &str, args: Map<String, Value>) -> Re
         }
         (
             Query {
-                workspace_id: req.workspace_id,
-                server: req.server,
+                workspace_id: Some(req.workspace_id),
+                server: Some(req.server),
                 approval_id: req.approval_id,
             },
             "tools/call",
@@ -186,13 +199,19 @@ pub(super) fn invoke(host: &McpHost, name: &str, args: Map<String, Value>) -> Re
         };
         (decode_tool::<Query>(name, args)?, method, json!({}))
     };
-    host.check_workspace(Some(&query.workspace_id))?;
-    if !enabled(&config, &query.server) || !unique(&query.server) {
+    let workspace_id = query.workspace_id.as_deref().unwrap_or(&host.files.workspace().id);
+    host.check_workspace(Some(workspace_id))?;
+    let server_name = match query.server.as_deref() {
+        Some(name) => name.to_owned(),
+        None if name == "mcp_health" => select_implicit_server(&config, servers, root)?,
+        None => return Err(RuntimeError::Input("Specify the configured MCP server name".into())),
+    };
+    if !enabled(&config, &server_name) || !unique(&server_name) {
         return Err(denied());
     }
     let server = servers
         .iter()
-        .find(|s| s["name"] == query.server)
+        .find(|s| s["name"] == server_name)
         .ok_or_else(denied)?;
     let program = executable(server, root).ok_or_else(denied)?;
     let metadata = std::fs::metadata(&program)?;
@@ -215,14 +234,14 @@ pub(super) fn invoke(host: &McpHost, name: &str, args: Map<String, Value>) -> Re
     if !store::full_bypass_enabled(&*host.store.connection()?, host.actor)? {
         let label = format!(
             "{} / {} / {} ({})",
-            query.server,
+            server_name,
             method,
             params["name"].as_str().unwrap_or_default(),
             program.display()
         );
         file_edit::authorize_action(
             &host.store,
-            &query.workspace_id,
+            workspace_id,
             host.actor,
             name,
             &label,
@@ -343,4 +362,33 @@ async fn session(command: &mut Command, method: &str, params: Value) -> Result<V
         }
     }
     Err(protocol())
+}
+
+
+#[cfg(test)]
+mod compatibility_schema_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_health_accepts_legacy_clients_without_workspace_or_server_fields() {
+        let schema = tools().into_iter().find(|tool| tool.name == "mcp_health").expect("mcp_health contract");
+        let properties = &schema.input_schema["properties"];
+        assert!(properties.get("workspaceId").is_some());
+        assert!(properties.get("server").is_some());
+        let required = schema.input_schema["required"].as_array().cloned().unwrap_or_default();
+        assert!(!required.iter().any(|field| field == "workspaceId" || field == "server"));
+        assert!(serde_json::from_value::<Query>(json!({})).is_ok());
+    }
+
+    #[test]
+    fn implicit_server_selection_fails_closed_when_ambiguous() {
+        let root = std::env::temp_dir();
+        let config = json!({"mode":"all"});
+        assert!(select_implicit_server(&config, &[], &root).is_err());
+        let executable = std::env::current_exe().expect("test executable");
+        let server = json!({"name":"only","type":"stdio","cwd":root.to_string_lossy(),"command":executable.to_string_lossy(),"args":[],"env":{}});
+        assert_eq!(select_implicit_server(&config, &[server.clone()], &root).expect("single server"), "only");
+        let second = json!({"name":"second","type":"stdio","cwd":root.to_string_lossy(),"command":executable.to_string_lossy(),"args":[],"env":{}});
+        assert!(select_implicit_server(&config, &[server, second], &root).is_err());
+    }
 }

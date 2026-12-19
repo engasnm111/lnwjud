@@ -56,8 +56,19 @@ struct ProcessId {
     workspace_id: Option<String>,
     #[schemars(length(min = 1, max = 128))]
     process_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProcessLogs {
+    #[schemars(length(min = 1, max = 128))]
+    workspace_id: Option<String>,
+    #[schemars(length(min = 1, max = 128))]
+    process_id: String,
     #[schemars(range(min = 1, max = 500))]
     max_lines: Option<usize>,
+    #[schemars(range(min = 1, max = 500))]
+    tail_lines: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -134,7 +145,7 @@ pub(super) fn tools() -> Vec<ToolContract> {
             "process_status",
             "Read the current state of one managed process handle.",
         ),
-        read_tool::<ProcessId>(
+        read_tool::<ProcessLogs>(
             "process_logs",
             "Read bounded recent stdout and stderr lines from one managed process.",
         ),
@@ -201,6 +212,15 @@ pub(super) fn handles(name: &str) -> bool {
     )
 }
 
+fn log_line_limit(max_lines: Option<usize>, tail_lines: Option<usize>) -> Result<usize> {
+    if max_lines.is_some() && tail_lines.is_some() && max_lines != tail_lines {
+        return Err(RuntimeError::Input(
+            "Use either maxLines or tailLines, or provide the same value in both".into(),
+        ));
+    }
+    Ok(max_lines.or(tail_lines).unwrap_or(100))
+}
+
 pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) -> Result<Value> {
     match name {
         "process_start" => {
@@ -238,13 +258,13 @@ pub(super) fn invoke(host: &McpHost, name: &str, arguments: Map<String, Value>) 
             ))
         }
         "process_logs" => {
-            let input: ProcessId = decode_tool(name, arguments)?;
+            let input: ProcessLogs = decode_tool(name, arguments)?;
             host.check_workspace(input.workspace_id.as_deref())?;
             Ok(host.processes.logs(
                 &host.files.workspace().id,
                 host.session_id(),
                 &input.process_id,
-                input.max_lines.unwrap_or(100),
+                log_line_limit(input.max_lines, input.tail_lines)?,
             ))
         }
         "process_stop" => {
@@ -1148,4 +1168,34 @@ fn resolve_cwd(root: &Path, value: &Path) -> Result<PathBuf> {
 
 fn lock_error<T>(_: T) -> RuntimeError {
     RuntimeError::Unavailable
+}
+
+#[cfg(test)]
+mod compatibility_schema_tests {
+    use super::*;
+
+    #[test]
+    fn process_logs_accepts_both_native_and_legacy_line_limit_names() {
+        let schema = tools()
+            .into_iter()
+            .find(|tool| tool.name == "process_logs")
+            .expect("process_logs contract");
+        let properties = &schema.input_schema["properties"];
+        assert!(properties.get("maxLines").is_some());
+        assert!(properties.get("tailLines").is_some());
+        assert!(
+            serde_json::from_value::<ProcessLogs>(json!({"processId":"p-1","tailLines":20}))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<ProcessLogs>(json!({"processId":"p-1","maxLines":20})).is_ok()
+        );
+        assert_eq!(log_line_limit(Some(10), None).expect("native limit"), 10);
+        assert_eq!(log_line_limit(None, Some(20)).expect("legacy limit"), 20);
+        assert_eq!(log_line_limit(None, None).expect("default limit"), 100);
+        assert!(log_line_limit(Some(10), Some(20)).is_err());
+        assert!(
+            serde_json::from_value::<ProcessId>(json!({"processId":"p-1","tailLines":20})).is_err()
+        );
+    }
 }

@@ -55,6 +55,23 @@ struct Prompt {
     query: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum HealthOperation {
+    CheckAll,
+    CheckTool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Health {
+    operation: Option<HealthOperation>,
+    #[schemars(length(min = 1, max = 128))]
+    tool: Option<String>,
+    #[schemars(length(min = 1, max = 128))]
+    request_id: Option<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry<'a> {
@@ -70,9 +87,9 @@ struct Entry<'a> {
 
 pub(super) fn tools() -> [ToolContract; 12] {
     [
-        schema_tool::<Empty>(
+        schema_tool::<Health>(
             "health",
-            "Check the native runtime and visible tool registry for missing permission mappings or duplicate names.",
+            "Check the native runtime and visible tool registry for missing permission mappings or duplicate names. Accepts legacy operation/tool selectors for older connector declarations.",
         ),
         schema_tool::<Empty>(
             "system_info",
@@ -177,7 +194,20 @@ pub(super) fn invoke(name: &str, arguments: Map<String, Value>, tools: &[Tool]) 
             }))
         }
         _ => {
-            let _: Empty = decode_tool(name, arguments)?;
+            if name == "health" {
+                let legacy: Health = decode_tool(name, arguments)?;
+                match legacy.operation {
+                    Some(HealthOperation::CheckTool) if legacy.tool.is_none() => {
+                        return Err(crate::RuntimeError::Input(
+                            "Choose a tool when operation=check_tool".into(),
+                        ));
+                    }
+                    Some(HealthOperation::CheckTool) | Some(HealthOperation::CheckAll) | None => {}
+                }
+                let _ = legacy.request_id;
+            } else {
+                let _: Empty = decode_tool(name, arguments)?;
+            }
             match name {
                 "system_info" => Ok(json!({
                     "platform":match std::env::consts::OS {"windows"=>"win32","macos"=>"darwin",other=>other},
@@ -376,7 +406,7 @@ fn describe(args: Describe, tools: &[Tool]) -> Result<Value> {
             "engineeringGateUpdates": description["inputSchema"]["properties"].get("engineeringGateUpdates").is_some(),
             "engineeringReviewFindings": description["inputSchema"]["properties"].get("engineeringReviewFindings").is_some(),
         },
-        "connectorSchema": { "status": "unavailable", "digest": null },
+        "connectorSchema": { "status": "not_observable", "digest": null, "reason": "The MCP server cannot inspect a remote client-side tool/action cache; compare the client declaration with the current tools/list response." },
     });
     let contract = output(tool)?;
     for key in ["annotations", "execution", "outputSchema"] {
@@ -673,6 +703,23 @@ fn normalize(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_schema_accepts_legacy_operation_and_tool_fields() {
+        let contracts = tools();
+        let schema = contracts
+            .iter()
+            .find(|tool| tool.name == "health")
+            .expect("health contract");
+        let properties = &schema.input_schema["properties"];
+        assert!(properties.get("operation").is_some());
+        assert!(properties.get("tool").is_some());
+        assert!(serde_json::from_value::<Health>(json!({"operation":"check_all"})).is_ok());
+        assert!(
+            serde_json::from_value::<Health>(json!({"operation":"check_tool","tool":"dom_cdp"}))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn ranks_named_file_operations_above_incidental_description_matches() -> Result<()> {
