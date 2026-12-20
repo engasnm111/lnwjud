@@ -7,6 +7,7 @@ import patch604Release from './v6.0.4.json' with { type: 'json' };
 import patch605Release from './v6.0.5.json' with { type: 'json' };
 import patch606Release from './v6.0.6.json' with { type: 'json' };
 import patch607Release from './v6.0.7.json' with { type: 'json' };
+import patch6010Release from './v6.0.10.json' with { type: 'json' };
 import patch609Release from './v6.0.9.json' with { type: 'json' };
 import patch608Release from './v6.0.8.json' with { type: 'json' };
 
@@ -107,6 +108,15 @@ const patch602Categories: readonly ReleaseNoteCategory[] = [
 ];
 
 const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: patch6010Release.version, categories: [
+    { id: 'safety', titleKey: 'whatsNew.category.safety', items: [
+      { id: 'native-mcp-schemas-6010', titleKey: 'whatsNew.6010.mcpSchemas.title', descriptionKey: 'whatsNew.6010.mcpSchemas.description', badge: 'fixed' },
+      { id: 'native-browser-inspect-6010', titleKey: 'whatsNew.6010.browserInspect.title', descriptionKey: 'whatsNew.6010.browserInspect.description', badge: 'fixed' },
+    ] },
+    { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
+      { id: 'native-live-catalog-6010', titleKey: 'whatsNew.6010.liveCatalog.title', descriptionKey: 'whatsNew.6010.liveCatalog.description', badge: 'improved' },
+    ] },
+  ] },
   { version: patch609Release.version, categories: [
     { id: 'experience', titleKey: 'whatsNew.category.experience', items: [
       { id: 'native-workflows-609', titleKey: 'whatsNew.609.workflows.title', descriptionKey: 'whatsNew.609.workflows.description', badge: 'new' },

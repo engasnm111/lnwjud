@@ -3,7 +3,7 @@ export type * from './workflow-contracts.js';
 import type { DesktopWorkflowRun } from './workflow-contracts.js';
 
 export const APP_NAME = 'lnwjud';
-export const APP_VERSION = '6.0.9';
+export const APP_VERSION = '6.0.10';
 
 export interface WorkflowChoicesRequest {
   readonly workspaceId: string;

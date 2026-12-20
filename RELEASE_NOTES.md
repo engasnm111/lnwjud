@@ -2,6 +2,14 @@
 
 Release history is maintained here for release authoring; the [README](README.md) contains installation and product documentation, while each [GitHub Release](https://github.com/engasnm111/lnwjud/releases) provides the public Highlights, Features, Fixes and downloads.
 
+### What's new in v6.0.10
+
+- **Portable normalized native MCP `tools/list` schemas ([#309](https://github.com/engasnm111/lnwjud/issues/309)).** Inline `$defs`/`$ref`, strip non-standard numeric `format`, `title`, `writeOnly`, `readOnly`, and `$schema`, collapse nullable optionals, replace boolean property schemas, and ensure every object schema includes `"properties": {}` so external connectors like ChatGPT parse and bind native-v6 tool schemas cleanly.
+
+- **Exact `dom_cdp` and browser inspection schemas.** Require `workspaceId` and `action` for `dom_cdp`, while `dom_snapshot`, `inspect_web_app`, `browser_debug_context`, `console_context`, and `network_context` only accept page-inspection parameters without exposing `action` or `selector`.
+
+- **Live MCP tool-list change signals and truthful schema diagnostics.** Advertise `capabilities.tools.listChanged`, emit `notifications/tools/list_changed` when tool preferences or optional groups change, and expose `schemaRevision`, `publishedCatalog`, `publishedSchema`, negotiated `transport`/`protocolVersion`, and explicit `connectorSchema` visibility metadata in `health`, `tool_schema_list`, and `tool_describe`. Clients upgrading from pre-v6 or v6.0.9 that still hold cached pre-v6 schemas should refresh or reconnect their connector and start a new chat.
+
 ### What's new in v6.0.9
 
 - Run any of the six workflows in the app or copy instructions for an AI client connected through MCP. Copying leaves the workflow idle. Code review can request an additional review through Codex CLI with separate approval.
