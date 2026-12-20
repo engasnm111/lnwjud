@@ -130,6 +130,8 @@ fn windows_status_ocr_and_focus_guard_use_the_embedded_provider() -> Result<()> 
     let run = |name: &str, request: Value| invoke(&host, name, &request, Duration::from_secs(60));
     let uia = run("accessibility", json!({"action":"status"}))?;
     assert_eq!(uia["backend"], "Microsoft UI Automation");
+    let input = run("input_event", json!({"operation":"status"}))?;
+    assert_eq!(input["backend"], "Win32 SendInput");
     let guard = run(
         "input_event",
         json!({
@@ -163,5 +165,103 @@ fn windows_status_ocr_and_focus_guard_use_the_embedded_provider() -> Result<()> 
         assert_eq!(text["backend"], "Windows.Media.Ocr");
         assert_eq!(text["text"], "HELLO 123");
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_provider_pins_verified_file_and_skips_csharp_compilation() -> Result<()> {
+    use std::fs::{self, OpenOptions};
+
+    use sha2::{Digest, Sha256};
+
+    let script = platform::assembled_script()?;
+    assert!(script.starts_with(b"\xEF\xBB\xBF"));
+    let script_text = std::str::from_utf8(&script[3..]).map_err(|_| RuntimeError::Unavailable)?;
+    assert!(script_text.contains("function Ensure-NativeBridge"));
+    assert!(
+        !script_text.contains("FromBase64String([Console]::ReadLine())"),
+        "assembled script must not decode base64 script bodies"
+    );
+    assert!(
+        !script_text.contains("ScriptBlock"),
+        "assembled script must not invoke ScriptBlock::Create"
+    );
+    assert!(
+        !script_text.contains("DefineDynamicAssembly"),
+        "assembled script must not emit dynamic assemblies"
+    );
+    let dispatch = include_str!("windows.ps1");
+    assert_eq!(
+        dispatch.matches("Add-Type -TypeDefinition").count(),
+        1,
+        "Add-Type -TypeDefinition must only exist inside Ensure-NativeBridge"
+    );
+
+    let cache = tempfile::tempdir()?;
+    let digest = hex::encode(Sha256::digest(script));
+    let expected_path = cache.path().join(format!("bridge-{}.ps1", &digest[..16]));
+    fs::write(&expected_path, b"corrupted")?;
+    let (pinned_path, pinned_handle) =
+        platform::materialize_pinned_script_in(cache.path(), script)?;
+    assert_eq!(pinned_path, expected_path);
+    assert_eq!(fs::read(&pinned_path)?, script);
+    assert!(
+        OpenOptions::new().write(true).open(&pinned_path).is_err(),
+        "FILE_SHARE_READ pin must refuse concurrent writers"
+    );
+    assert!(
+        fs::remove_file(&pinned_path).is_err(),
+        "FILE_SHARE_READ pin must refuse deletion while held"
+    );
+    let (second_path, second_handle) =
+        platform::materialize_pinned_script_in(cache.path(), script)?;
+    assert_eq!(second_path, pinned_path);
+    drop(second_handle);
+    drop(pinned_handle);
+
+    let mut guarded_script = script.to_vec();
+    guarded_script.extend_from_slice(b"\nif ('LnwjudNative' -as [type]) { exit 42 }\n");
+    let (guarded_path, _guarded_handle) =
+        platform::materialize_pinned_script_in(cache.path(), &guarded_script)?;
+    let provider = platform::Provider::locate()?;
+    let run_asserting_no_csharp = |name: &str, request: Value| -> Result<Value> {
+        let input = normalize(name, &request)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let envelope = json!({"id": id, "operation": name, "input": input});
+        let mut frame = serde_json::to_vec(&envelope).map_err(|_| RuntimeError::Unavailable)?;
+        frame.push(b'\n');
+        let command = provider.command()?;
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_owned())
+            .collect::<Vec<_>>();
+        let mut rebuilt = Command::new(command.get_program());
+        if let Some(dir) = command.get_current_dir() {
+            rebuilt.current_dir(dir);
+        }
+        rebuilt.env_clear();
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                rebuilt.env(key, value);
+            }
+        }
+        for arg in &args[..args.len() - 1] {
+            rebuilt.arg(arg);
+        }
+        rebuilt.arg(&guarded_path);
+        let reply = exchange(
+            &mut rebuilt,
+            platform::encode(frame)?,
+            &AtomicBool::new(false),
+            Duration::from_secs(60),
+        )?;
+        decode(&reply, &id)
+    };
+
+    let uia = run_asserting_no_csharp("accessibility", json!({"action":"status"}))?;
+    assert_eq!(uia["backend"], "Microsoft UI Automation");
+    let status = run_asserting_no_csharp("vision", json!({"action":"status"}))?;
+    assert_eq!(status["backend"], "Win32/System.Drawing");
     Ok(())
 }
