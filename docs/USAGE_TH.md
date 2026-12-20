@@ -1,8 +1,8 @@
-# คู่มือใช้งาน lnwjud v6.0.9 (ภาษาไทย)
+# คู่มือใช้งาน lnwjud v6.0.10 (ภาษาไทย)
 
 lnwjud คือ cross-platform local AI-agent runtime / MCP gateway สำหรับให้ ChatGPT, Codex และ MCP client อื่นทำงานกับเครื่องของคุณ เช่น อ่าน/ค้น/แก้ไฟล์, Git, รันโปรเซส และเครื่องมือพัฒนาอื่น ๆ โดยงานจริงยังทำบนเครื่องของคุณ ความสามารถ Windows-only เช่น WSL, Registry และ Windows Sandbox จะไม่แสดงเป็นพร้อมใช้งานบน macOS/Linux
 
-คู่มือนี้อัปเดตตาม source `v6.0.9` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release `v6.0.9` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v6.0.9)
+คู่มือนี้อัปเดตตาม source `v6.0.10` ขั้นตอนติดตั้งและใช้งานด้านล่างใช้กับรุ่นปัจจุบัน โดย public release `v6.0.9` คือรุ่นที่เผยแพร่แล้วบน [GitHub Releases](https://github.com/engasnm111/lnwjud/releases/tag/v6.0.9)
 
 ## เวิร์กโฟลว์และประวัติโปรเจกต์ในรุ่นพัฒนา
 

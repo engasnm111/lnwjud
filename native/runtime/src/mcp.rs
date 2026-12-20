@@ -13,9 +13,9 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
         ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
-        Tool, ToolAnnotations,
+        SubscriptionFilter, Tool, ToolAnnotations,
     },
-    service::RequestContext,
+    service::{NotificationContext, RequestContext, SubscriptionContext},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -48,6 +48,8 @@ mod git_tools;
 pub(crate) use documents::git_preview;
 mod logs;
 mod policy;
+mod publication;
+pub(crate) use publication::{CatalogPublication, PublicationSnapshot};
 mod workspace_files;
 
 type Handler = fn(&McpHost, &str, Map<String, Value>) -> Result<Value>;
@@ -173,6 +175,7 @@ pub struct McpHost {
     store: Arc<Store>,
     actor: &'static str,
     transport: &'static str,
+    protocol_version: Option<Arc<str>>,
     active_calls: Arc<CallAdmission>,
     _profile_owner: Option<Arc<std::fs::File>>,
     scope: WorkspaceScope,
@@ -221,6 +224,7 @@ impl McpHost {
             } else {
                 "unknown"
             },
+            protocol_version: None,
             active_calls: Arc::new(CallAdmission::new()),
             _profile_owner: None,
             scope: WorkspaceScope::Fixed,
@@ -580,6 +584,13 @@ impl McpHost {
         tools_for_profile(&self.store)
     }
 
+    pub(crate) fn record_catalog_served(&self, tools: &[Tool], protocol_version: Option<String>) {
+        let _ = self
+            .store
+            .mcp_catalog
+            .record_list_tools(tools, self.transport, protocol_version);
+    }
+
     // Aggregations stay in the caller's project. Only leaf reads may be nested:
     // a READ label alone does not rule out a provider prompt or recursive routing.
     fn read_child(&self, name: &str, arguments: Value) -> Result<Value> {
@@ -680,7 +691,13 @@ impl McpHost {
             return result;
         }
         if discovery::handles(name) {
-            let mut result = discovery::invoke(name, arguments, &self.visible_tools())?;
+            let publication = self.store.mcp_catalog.snapshot();
+            let ctx = discovery::DiscoveryContext {
+                transport: Some(self.transport),
+                protocol_version: self.protocol_version.as_deref(),
+                publication: Some(&publication),
+            };
+            let mut result = discovery::invoke(name, arguments, &self.visible_tools(), &ctx)?;
             if name == "tool_schema_list" && result["compact"] != true {
                 result["registeredDataSchemas"] = workbench::registered(self)?;
             }
@@ -733,6 +750,7 @@ impl McpHost {
                     "tool_search",
                     Map::from_iter([("query".into(), json!(query)), ("limit".into(), json!(8))]),
                     &self.visible_tools(),
+                    &discovery::DiscoveryContext::default(),
                 )?;
                 plan["sideEffectsStarted"] = json!(false);
                 plan["advisory"] = json!(true);
@@ -1012,15 +1030,57 @@ impl ServerHandler for McpHost {
         server_info()
     }
 
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.store.mcp_catalog.register_peer(context.peer, handle);
+        }
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        Some(SubscriptionFilter::builder().tools_list_changed().build())
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> std::result::Result<(), ErrorData> {
+        if context.accepted().tools_list_changed != Some(true) {
+            context.cancelled().await;
+            return Ok(());
+        }
+        let mut updates = self.store.mcp_catalog.subscribe();
+        loop {
+            tokio::select! {
+                _ = context.cancelled() => return Ok(()),
+                changed = updates.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    if context.sink().notify_tool_list_changed().await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
         self.check_active_project()
             .map_err(|error| ErrorData::invalid_request(error.to_string(), None))?;
+        let tools = self.visible_tools();
+        let _ = self.store.mcp_catalog.record_list_tools(
+            &tools,
+            self.transport,
+            context
+                .protocol_version()
+                .map(|version| version.as_str().to_owned()),
+        );
         Ok(ListToolsResult {
-            tools: self.visible_tools(),
+            tools,
             ..Default::default()
         })
     }
@@ -1032,16 +1092,19 @@ impl ServerHandler for McpHost {
     ) -> std::result::Result<CallToolResponse, ErrorData> {
         let name = request.name.into_owned();
         let arguments = request.arguments.unwrap_or_default();
-        if context.protocol_version() == Some(ProtocolVersion::V_2026_07_28)
+        let protocol_version = context.protocol_version();
+        let mut scoped = self.clone();
+        scoped.protocol_version = protocol_version
+            .as_ref()
+            .map(|version| Arc::from(version.as_str()));
+        if protocol_version == Some(ProtocolVersion::V_2026_07_28)
             && let Some(scope) = &self.stateless_scope
         {
             // This transport revision uses one-request services. The listener's authenticated
             // scope plus the single-use opaque token carries authority across requests.
-            let mut scoped = self.clone();
             scoped.session_id = scope.clone();
-            return Ok(scoped.invoke(name, arguments).await.into());
         }
-        Ok(self.invoke(name, arguments).await.into())
+        Ok(scoped.invoke(name, arguments).await.into())
     }
 }
 
@@ -1183,12 +1246,19 @@ fn tool_success(mut value: Value, image_read: bool) -> CallToolResult {
 }
 
 pub(crate) fn server_info() -> ServerConfig {
-    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-        .with_server_info(Implementation::new("lnwjud", env!("CARGO_PKG_VERSION")))
-        .with_instructions(concat!(
-            "Native lnwjud MCP host scoped to a registered workspace. Use the current tools/list inputSchema; the native contract is distinct from the pre-v6 compatibility runtime. Compare tool_describe or tool_schema_list when a client advertises incompatible arguments; refresh or reconnect the client and start a new chat if it caches old actions. Use the following continuation guidance only for authorized work.\n\n",
-            include_str!("../../../.agents/skills/lnwjud-scheduled-continuation/SKILL.md")
-        ))
+    ServerConfig::new(
+        ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tool_list_changed()
+            .build(),
+    )
+    .with_server_info(Implementation::new("lnwjud", env!("CARGO_PKG_VERSION")))
+    .with_instructions(concat!(
+        "Native lnwjud MCP host v",
+        env!("CARGO_PKG_VERSION"),
+        " scoped to a registered workspace. Use the current tools/list inputSchema; the native contract is distinct from the pre-v6 compatibility runtime. Compare tool_describe or tool_schema_list when a client advertises incompatible arguments; refresh or reconnect the client and start a new chat if it caches old actions. Use the following continuation guidance only for authorized work.\n\n",
+        include_str!("../../../.agents/skills/lnwjud-scheduled-continuation/SKILL.md")
+    ))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1424,12 +1494,159 @@ impl ToolContract {
     }
 }
 
+fn published_input_schema<T: schemars::JsonSchema>() -> Value {
+    let mut replace_bool = schemars::transform::ReplaceBoolSchemas::default();
+    replace_bool.skip_additional_properties = true;
+    let settings = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| {
+            settings.inline_subschemas = true;
+            settings.meta_schema = None;
+        })
+        .with_transform(replace_bool);
+    let mut schema = settings
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value();
+    normalize_schema(&mut schema);
+    schema
+}
+
+fn is_non_standard_numeric_format(format: &str) -> bool {
+    matches!(
+        format,
+        "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "float"
+            | "double"
+    )
+}
+
+fn is_primitive_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "string" | "integer" | "number" | "boolean" | "object" | "array"
+    )
+}
+
+fn is_null_branch(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.len() == 1 && map.get("type").and_then(Value::as_str) == Some("null")
+    })
+}
+
+fn normalize_schema(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    for key in ["properties", "patternProperties", "$defs", "definitions"] {
+        if let Some(entries) = object.get_mut(key).and_then(Value::as_object_mut) {
+            for subschema in entries.values_mut() {
+                normalize_schema(subschema);
+            }
+        }
+    }
+    if let Some(items) = object.get_mut("items") {
+        if let Some(list) = items.as_array_mut() {
+            for subschema in list {
+                normalize_schema(subschema);
+            }
+        } else {
+            normalize_schema(items);
+        }
+    }
+    for key in ["prefixItems", "anyOf", "oneOf", "allOf"] {
+        if let Some(list) = object.get_mut(key).and_then(Value::as_array_mut) {
+            for subschema in list {
+                normalize_schema(subschema);
+            }
+        }
+    }
+    for key in [
+        "additionalProperties",
+        "propertyNames",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+    ] {
+        if let Some(subschema) = object.get_mut(key)
+            && subschema.is_object()
+        {
+            normalize_schema(subschema);
+        }
+    }
+    object.remove("title");
+    object.remove("writeOnly");
+    object.remove("readOnly");
+    if object
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(is_non_standard_numeric_format)
+    {
+        object.remove("format");
+    }
+    for combinator in ["anyOf", "oneOf"] {
+        let non_null = object
+            .get(combinator)
+            .and_then(Value::as_array)
+            .filter(|branches| branches.len() == 2)
+            .and_then(|branches| match (&branches[0], &branches[1]) {
+                (a, b) if is_null_branch(b) && a.is_object() => Some(a.clone()),
+                (a, b) if is_null_branch(a) && b.is_object() => Some(b.clone()),
+                _ => None,
+            });
+        if let Some(Value::Object(inner)) = non_null {
+            object.remove(combinator);
+            if object.get("default") == Some(&Value::Null) {
+                object.remove("default");
+            }
+            for (key, value) in inner {
+                object.entry(key).or_insert(value);
+            }
+        }
+    }
+    let single_type = object
+        .get("type")
+        .and_then(Value::as_array)
+        .filter(|types| types.len() == 2)
+        .and_then(|types| {
+            let first = types[0].as_str()?;
+            let second = types[1].as_str()?;
+            if first == "null" && is_primitive_type(second) {
+                Some(second.to_owned())
+            } else if second == "null" && is_primitive_type(first) {
+                Some(first.to_owned())
+            } else {
+                None
+            }
+        });
+    if let Some(ty) = single_type {
+        object.insert("type".to_owned(), Value::String(ty));
+        if object.get("default") == Some(&Value::Null) {
+            object.remove("default");
+        }
+    }
+    if object.get("type").and_then(Value::as_str) == Some("object")
+        && !object.contains_key("properties")
+    {
+        object.insert("properties".to_owned(), Value::Object(Map::new()));
+    }
+}
+
 pub(crate) fn schema_tool<T: schemars::JsonSchema + DeserializeOwned + 'static>(
     name: &'static str,
     description: &'static str,
 ) -> ToolContract {
     ToolContract {
-        published: tool(name, description, schemars::schema_for!(T).to_value()),
+        published: tool(name, description, published_input_schema::<T>()),
         input_type: TypeId::of::<T>(),
         valid_input: |args| serde_json::from_value::<T>(Value::Object(args.clone())).is_ok(),
     }
@@ -2057,6 +2274,208 @@ mod tests {
         ));
         drop(drained);
         assert!(calls.enter().is_ok());
+        Ok(())
+    }
+
+    fn assert_portable_schema(tool_name: &str, path: &str, value: &Value) {
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        for forbidden in ["$defs", "$ref", "$schema", "writeOnly", "readOnly", "title"] {
+            assert!(
+                !object.contains_key(forbidden),
+                "{tool_name}:{path} unexpectedly contains {forbidden}: {value}"
+            );
+        }
+        if let Some(format) = object.get("format").and_then(Value::as_str) {
+            assert!(
+                !is_non_standard_numeric_format(format),
+                "{tool_name}:{path} contains non-standard numeric format {format}"
+            );
+        }
+        if let Some(types) = object.get("type").and_then(Value::as_array) {
+            assert!(
+                types.len() != 2 || !types.iter().any(|entry| entry == "null"),
+                "{tool_name}:{path} contains nullable type array: {value}"
+            );
+        }
+        for combinator in ["anyOf", "oneOf"] {
+            if let Some(branches) = object.get(combinator).and_then(Value::as_array) {
+                assert!(
+                    !(branches.len() == 2 && branches.iter().any(is_null_branch)),
+                    "{tool_name}:{path} contains uncollapsed nullable {combinator}: {value}"
+                );
+                for (index, branch) in branches.iter().enumerate() {
+                    assert_portable_schema(
+                        tool_name,
+                        &format!("{path}.{combinator}[{index}]"),
+                        branch,
+                    );
+                }
+            }
+        }
+        if object.get("type").and_then(Value::as_str) == Some("object") {
+            assert!(
+                object.get("properties").is_some_and(Value::is_object),
+                "{tool_name}:{path} object schema is missing properties object: {value}"
+            );
+        }
+        if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+            for (name, subschema) in properties {
+                assert!(
+                    subschema.is_object(),
+                    "{tool_name}:{path}.properties.{name} must be an object schema, got {subschema}"
+                );
+                assert_portable_schema(tool_name, &format!("{path}.properties.{name}"), subschema);
+            }
+        }
+        for key in [
+            "items",
+            "additionalProperties",
+            "propertyNames",
+            "contains",
+            "not",
+            "if",
+            "then",
+            "else",
+        ] {
+            if let Some(subschema) = object.get(key) {
+                if subschema.is_object() {
+                    assert_portable_schema(tool_name, &format!("{path}.{key}"), subschema);
+                } else if let Some(list) = subschema.as_array() {
+                    for (index, item) in list.iter().enumerate() {
+                        assert_portable_schema(tool_name, &format!("{path}.{key}[{index}]"), item);
+                    }
+                }
+            }
+        }
+        for key in ["prefixItems", "allOf"] {
+            if let Some(list) = object.get(key).and_then(Value::as_array) {
+                for (index, item) in list.iter().enumerate() {
+                    assert_portable_schema(tool_name, &format!("{path}.{key}[{index}]"), item);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_published_tool_schemas_are_portable_and_exact() {
+        for contract in catalog() {
+            let name = contract.name.as_ref();
+            let schema = Value::Object(contract.input_schema.as_ref().clone());
+            assert_eq!(schema.get("type"), Some(&json!("object")), "{name}");
+            assert_eq!(
+                schema.get("additionalProperties"),
+                Some(&json!(false)),
+                "{name}"
+            );
+            assert_portable_schema(name, "$", &schema);
+        }
+        let db_query = catalog()
+            .iter()
+            .find(|contract| contract.name == "db_query")
+            .unwrap();
+        let filter_value = &db_query.input_schema["properties"]["filters"]["additionalProperties"];
+        assert_eq!(
+            filter_value["anyOf"].as_array().map(Vec::len),
+            Some(5),
+            "db_query Scalar union should stay intact: {filter_value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_309_tools_publish_exact_normalized_schemas_and_live_change_signals() -> Result<()>
+    {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(profile.path())?);
+        optional_tools::set_enabled(&store, optional_tools::Provider::Browser, true)?;
+        let workspace = store.register_workspace(project.path())?;
+        let host = McpHost::new(
+            WorkspaceFiles::open(workspace.clone())?,
+            store.clone(),
+            "desktop-mcp-http",
+        );
+        let tools = host.visible_tools();
+        let schema_of = |name: &str| {
+            Value::Object(
+                tools
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .unwrap_or_else(|| panic!("missing tool {name}"))
+                    .input_schema
+                    .as_ref()
+                    .clone(),
+            )
+        };
+
+        let dom_cdp = schema_of("dom_cdp");
+        assert_eq!(dom_cdp["required"], json!(["workspaceId", "action"]));
+        assert_eq!(
+            dom_cdp["properties"]["action"],
+            json!({ "type": "string", "enum": ["list_tabs", "query", "snapshot"] })
+        );
+        for name in [
+            "dom_snapshot",
+            "inspect_web_app",
+            "browser_debug_context",
+            "console_context",
+            "network_context",
+        ] {
+            let page = schema_of(name);
+            assert_eq!(
+                page["required"],
+                json!(["workspaceId", "tab_id", "origin"]),
+                "{name}"
+            );
+            assert!(page["properties"].get("action").is_none(), "{name}");
+            assert!(page["properties"].get("selector").is_none(), "{name}");
+        }
+
+        let process_logs = schema_of("process_logs");
+        assert_eq!(process_logs["required"], json!(["processId"]));
+        assert_eq!(
+            process_logs["properties"]["maxLines"],
+            json!({ "type": "integer", "minimum": 1, "maximum": 500 })
+        );
+        assert!(process_logs["properties"].get("tailLines").is_none());
+
+        let health_schema = schema_of("health");
+        assert_eq!(
+            health_schema,
+            json!({ "type": "object", "properties": {}, "additionalProperties": false })
+        );
+
+        let mcp_health = schema_of("mcp_health");
+        assert_eq!(mcp_health["required"], json!(["workspaceId", "server"]));
+
+        let health = host
+            .invoke("health".to_owned(), Map::new())
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["runtimeContract"], "native-v6");
+        assert_eq!(health["listChangedSupported"], true);
+        assert!(health["schemaRevision"].as_str().is_some_and(|rev| {
+            rev.starts_with(&format!("native-v6:{}:", env!("CARGO_PKG_VERSION")))
+        }));
+        assert_eq!(
+            health["publishedCatalog"]["publicationTarget"],
+            "mcp.tools/list.inputSchema"
+        );
+        assert_eq!(
+            health["publishedCatalog"]["catalogInputSchemaSha256"],
+            health["catalogInputSchemaSha256"]
+        );
+
+        let without_listener = set_tool_availability(&store, "search_text", Some(false))?;
+        assert_eq!(without_listener["mcpListChangedEmitted"], false);
+
+        let updates = store.mcp_catalog.subscribe();
+        let with_listener = set_tool_availability(&store, "search_text", None)?;
+        assert_eq!(with_listener["mcpListChangedEmitted"], true);
+        assert!(updates.has_changed().unwrap());
         Ok(())
     }
 }

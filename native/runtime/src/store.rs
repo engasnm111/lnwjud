@@ -43,6 +43,7 @@ pub struct Store {
     pub(crate) mcp_handoff: Arc<tokio::sync::RwLock<()>>,
     pub(crate) update_shutdown: tokio::sync::watch::Sender<bool>,
     pub(crate) mcp_processes: Arc<crate::mcp::ManagedMcpProcesses>,
+    pub(crate) mcp_catalog: crate::mcp::CatalogPublication,
     pub(crate) desktop_processes: Arc<crate::processes::ManagedProcesses>,
     pub(crate) mutation_gate: crate::mutation_gate::MutationGate,
 }
@@ -66,6 +67,7 @@ impl Store {
             mcp_handoff: Arc::new(tokio::sync::RwLock::new(())),
             update_shutdown: tokio::sync::watch::channel(false).0,
             mcp_processes: Arc::default(),
+            mcp_catalog: Default::default(),
             desktop_processes: Arc::default(),
         })
     }

@@ -53,7 +53,7 @@
 
 ## Current published version: v6.0.9
 
-## Current source version: v6.0.9
+## Current source version: v6.0.10
 
 In the native Desktop Git view, select a file to preview it before staging. For files with both staged and unstaged changes, switch between HEAD, the index and the working tree. Local previews show text, raster images, Word paragraphs (DOCX), PDF text by page, Excel worksheets (XLSX) and PowerPoint slide text (PPTX). The viewer reads saved values without running macros or recalculating formulas. Encrypted documents and scans without a text layer cannot be read as text. Preview sizes are bounded.
 

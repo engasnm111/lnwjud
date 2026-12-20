@@ -371,6 +371,7 @@ fn save_with_launch_at_startup(
     let initial = read(&transaction, previous_port)?;
     let mut mcp_port = previous_port;
     let mut pending_launch_at_startup = None;
+    let mut tools_changed = false;
     for (key, value) in settings {
         let previous = initial
             .get(&key)
@@ -485,6 +486,7 @@ fn save_with_launch_at_startup(
                     optional_tools::Provider::Codex,
                     enabled,
                 )?;
+                tools_changed = true;
             }
             "mcpHttpPort" => {
                 if std::env::var_os("LNWJUD_MCP_PORT").is_some() {
@@ -567,15 +569,18 @@ fn save_with_launch_at_startup(
                 }
                 write_setting(&transaction, "mcp_allowed_hostnames", &normalized.join(";"))?;
             }
-            "eccEnabled" => write_setting(
-                &transaction,
-                "ecc_enabled",
-                if checked_boolean(&key, &value)? {
-                    "true"
-                } else {
-                    "false"
-                },
-            )?,
+            "eccEnabled" => {
+                write_setting(
+                    &transaction,
+                    "ecc_enabled",
+                    if checked_boolean(&key, &value)? {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )?;
+                tools_changed = true;
+            }
             "ponytailMode" => {
                 let mode = value
                     .as_str()
@@ -640,6 +645,10 @@ fn save_with_launch_at_startup(
         restart_required: mcp_port != previous_port,
     };
     transaction.commit()?;
+    drop(database);
+    if tools_changed {
+        store.mcp_catalog.notify_tools_changed();
+    }
     if let Some(enabled) = pending_launch_at_startup {
         apply_launch_at_startup(enabled)?;
     }

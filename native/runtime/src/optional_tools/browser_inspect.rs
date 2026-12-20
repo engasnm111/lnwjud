@@ -29,39 +29,57 @@ enum Action {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Inspect {
+struct DomCdpRequest {
     #[serde(rename = "workspaceId")]
     workspace_id: String,
-    action: Option<Action>,
+    action: Action,
     tab_id: Option<String>,
     origin: Option<String>,
     selector: Option<String>,
     #[serde(rename = "approvalId")]
     approval_id: Option<String>,
 }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PageInspectRequest {
+    #[serde(rename = "workspaceId")]
+    workspace_id: String,
+    tab_id: String,
+    origin: String,
+    #[serde(rename = "approvalId")]
+    approval_id: Option<String>,
+}
+struct Inspect {
+    workspace_id: String,
+    action: Option<Action>,
+    tab_id: Option<String>,
+    origin: Option<String>,
+    selector: Option<String>,
+    approval_id: Option<String>,
+}
 pub(super) fn tools() -> [ToolContract; 6] {
     [
-        schema_tool::<Inspect>(
+        schema_tool::<DomCdpRequest>(
             "dom_cdp",
             "Use list_tabs for managed HTTP(S) page IDs and origins. Use query with selector, tab_id and origin for matching DOM nodes, or snapshot for structure.",
         ),
-        schema_tool::<Inspect>(
+        schema_tool::<PageInspectRequest>(
             "dom_snapshot",
             "Read the bounded element tree of a tab_id and origin from dom_cdp. Omits field values and page text.",
         ),
-        schema_tool::<Inspect>(
+        schema_tool::<PageInspectRequest>(
             "inspect_web_app",
             "Inspect DOM structure, accessibility roles and layout metrics for an exact tab_id and origin.",
         ),
-        schema_tool::<Inspect>(
+        schema_tool::<PageInspectRequest>(
             "browser_debug_context",
             "Combine layout and live console and network event counts for one tab_id and origin.",
         ),
-        schema_tool::<Inspect>(
+        schema_tool::<PageInspectRequest>(
             "console_context",
             "Observe console levels and exception counts for a 1 second sample on an exact tab_id and origin.",
         ),
-        schema_tool::<Inspect>(
+        schema_tool::<PageInspectRequest>(
             "network_context",
             "Observe response status classes and failure counts for a 1 second sample on an exact tab_id and origin.",
         ),
@@ -87,7 +105,27 @@ pub(super) async fn invoke(
     name: &str,
     mut args: Map<String, Value>,
 ) -> Result<Value> {
-    let req: Inspect = decode_tool(name, args.clone())?;
+    let req = if name == "dom_cdp" {
+        let req: DomCdpRequest = decode_tool(name, args.clone())?;
+        Inspect {
+            workspace_id: req.workspace_id,
+            action: Some(req.action),
+            tab_id: req.tab_id,
+            origin: req.origin,
+            selector: req.selector,
+            approval_id: req.approval_id,
+        }
+    } else {
+        let req: PageInspectRequest = decode_tool(name, args.clone())?;
+        Inspect {
+            workspace_id: req.workspace_id,
+            action: None,
+            tab_id: Some(req.tab_id),
+            origin: Some(req.origin),
+            selector: None,
+            approval_id: req.approval_id,
+        }
+    };
     require_workspace(workspace, Some(&req.workspace_id))?;
     let list = matches!(req.action, Some(Action::ListTabs));
     let query = matches!(req.action, Some(Action::Query));

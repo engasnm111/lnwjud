@@ -12,6 +12,19 @@ describe('release notes registry', () => {
     expect(note?.categories.some((category) => category.items.length > 0)).toBe(true);
   });
 
+  it('shows each 6.0.10 change once in both languages', () => {
+    const items = releaseNotesForVersion('6.0.10')?.categories.flatMap((category) => category.items) ?? [];
+    const changes = ['mcp-schemas', 'browser-inspect', 'live-catalog'];
+    expect(items.map((item) => item.id).sort()).toEqual(changes.map((change) => `native-${change}-6010`).sort());
+    for (const item of items) {
+      for (const key of [item.titleKey, item.descriptionKey]) {
+        expect(th[key]).toMatch(/[ก-๙]/u);
+        expect(en[key]).toMatch(/[a-z]/i);
+        expect(th[key]).not.toEqual(en[key]);
+      }
+    }
+  });
+
   it('shows each 6.0.9 change once in both languages', () => {
     const items = releaseNotesForVersion('6.0.9')?.categories.flatMap((category) => category.items) ?? [];
     const changes = ['workflows', 'git', 'doctor', 'logs', 'status', 'projects', 'recovery', 'runtime', 'office'];

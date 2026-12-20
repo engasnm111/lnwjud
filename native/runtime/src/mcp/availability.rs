@@ -207,10 +207,12 @@ pub(super) fn set_preference(store: &Store, name: &str, enabled: Option<bool>) -
     let policy = policy::Policy::read(&tx, "desktop-mcp-http")?;
     let item = desktop_item(&tx, &preferences, &policy, tool)?;
     tx.commit()?;
+    drop(database);
+    let notified = store.mcp_catalog.notify_tools_changed();
     Ok(json!({
         "item": item,
         "localRuntimeApplied": true,
-        "mcpListChangedEmitted": null,
+        "mcpListChangedEmitted": notified > 0,
         "clientReconnectRequired": true,
         "chatgptActionRefreshMayBeRequired": true,
         "hostSyncMessage": null,

@@ -1,0 +1,35 @@
+{
+  "version": "6.0.10",
+  "entries": {
+    "mcpSchemas": {
+      "th": {
+        "title": "ปรับ schema เครื่องมือ MCP ให้รองรับ ChatGPT และ client ภายนอก",
+        "description": "inline `$defs`/`$ref` ตัด metadata และ numeric `format` ที่ไม่มาตรฐาน ยุบ optional ที่เป็น nullable แปลง schema แบบ boolean และรับรองว่า object schema ทุกตัวมี `properties` เพื่อแก้ปัญหา schema mismatch ในรุ่น native-v6 (#309)"
+      },
+      "en": {
+        "title": "Normalize published MCP tool schemas for external clients",
+        "description": "Inline `$defs`/`$ref`, strip non-standard numeric `format`, `title`, `writeOnly`, `readOnly`, and `$schema`, collapse nullable optionals, replace boolean property schemas, and ensure every object schema includes `properties` so ChatGPT and other connectors bind native-v6 tools cleanly (#309)."
+      }
+    },
+    "browserInspect": {
+      "th": {
+        "title": "แยก schema ของ `dom_cdp` ออกจากเครื่องมือตรวจสอบหน้าเว็บ",
+        "description": "`dom_cdp` บังคับส่ง `workspaceId` และ `action` ส่วน `dom_snapshot`, `inspect_web_app`, `browser_debug_context`, `console_context` และ `network_context` รับเฉพาะพารามิเตอร์ตรวจสอบหน้าเว็บโดยไม่เปิด `action` หรือ `selector`"
+      },
+      "en": {
+        "title": "Separate `dom_cdp` and page inspection input contracts",
+        "description": "`dom_cdp` now requires `workspaceId` and `action`, while `dom_snapshot`, `inspect_web_app`, `browser_debug_context`, `console_context`, and `network_context` accept only page-inspection parameters without exposing `action` or `selector`."
+      }
+    },
+    "liveCatalog": {
+      "th": {
+        "title": "แจ้งเตือนเมื่อรายการเครื่องมือเปลี่ยนและแสดงสถานะ schema ตามจริง",
+        "description": "ประกาศ `capabilities.tools.listChanged` ส่ง `notifications/tools/list_changed` เมื่อเปลี่ยนการตั้งค่าเครื่องมือหรือกลุ่ม optional และแสดง `schemaRevision`, `publishedCatalog`, `publishedSchema`, `transport`/`protocolVersion` และเหตุผลของ `connectorSchema` ใน `health`, `tool_schema_list` และ `tool_describe` หากยังใช้ cache รุ่นก่อน v6 ให้กด Refresh หรือ Reconnect connector และเปิดแชตใหม่"
+      },
+      "en": {
+        "title": "Emit live tool-list updates and truthful schema diagnostics",
+        "description": "Advertise `capabilities.tools.listChanged`, emit `notifications/tools/list_changed` when tool preferences or optional groups change, and report `schemaRevision`, `publishedCatalog`, `publishedSchema`, negotiated `transport`/`protocolVersion`, and explicit `connectorSchema` reasons in `health`, `tool_schema_list`, and `tool_describe`. Clients retaining pre-v6 cached schemas should refresh or reconnect the connector and start a new chat."
+      }
+    }
+  }
+}

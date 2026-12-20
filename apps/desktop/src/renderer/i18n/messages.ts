@@ -5,6 +5,7 @@ import patch604Release from '../features/release-notes/v6.0.4.json' with { type:
 import patch605Release from '../features/release-notes/v6.0.5.json' with { type: 'json' };
 import patch606Release from '../features/release-notes/v6.0.6.json' with { type: 'json' };
 import patch607Release from '../features/release-notes/v6.0.7.json' with { type: 'json' };
+import patch6010Release from '../features/release-notes/v6.0.10.json' with { type: 'json' };
 import patch609Release from '../features/release-notes/v6.0.9.json' with { type: 'json' };
 import patch608Release from '../features/release-notes/v6.0.8.json' with { type: 'json' };
 
@@ -1025,6 +1026,12 @@ export const th = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.th.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.th.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.th.description,
+  'whatsNew.6010.mcpSchemas.title': patch6010Release.entries.mcpSchemas.th.title,
+  'whatsNew.6010.mcpSchemas.description': patch6010Release.entries.mcpSchemas.th.description,
+  'whatsNew.6010.browserInspect.title': patch6010Release.entries.browserInspect.th.title,
+  'whatsNew.6010.browserInspect.description': patch6010Release.entries.browserInspect.th.description,
+  'whatsNew.6010.liveCatalog.title': patch6010Release.entries.liveCatalog.th.title,
+  'whatsNew.6010.liveCatalog.description': patch6010Release.entries.liveCatalog.th.description,
   'whatsNew.609.workflows.title': patch609Release.entries.workflows.th.title,
   'whatsNew.609.workflows.description': patch609Release.entries.workflows.th.description,
   'whatsNew.609.projects.title': patch609Release.entries.projects.th.title,
@@ -2450,6 +2457,12 @@ export const en = {
   'whatsNew.603.startupProfileResilience.description': patch603Release.entries.startupProfileResilience.en.description,
   'whatsNew.603.bootRecoveryExperience.title': patch603Release.entries.bootRecoveryExperience.en.title,
   'whatsNew.603.bootRecoveryExperience.description': patch603Release.entries.bootRecoveryExperience.en.description,
+  'whatsNew.6010.mcpSchemas.title': patch6010Release.entries.mcpSchemas.en.title,
+  'whatsNew.6010.mcpSchemas.description': patch6010Release.entries.mcpSchemas.en.description,
+  'whatsNew.6010.browserInspect.title': patch6010Release.entries.browserInspect.en.title,
+  'whatsNew.6010.browserInspect.description': patch6010Release.entries.browserInspect.en.description,
+  'whatsNew.6010.liveCatalog.title': patch6010Release.entries.liveCatalog.en.title,
+  'whatsNew.6010.liveCatalog.description': patch6010Release.entries.liveCatalog.en.description,
   'whatsNew.609.workflows.title': patch609Release.entries.workflows.en.title,
   'whatsNew.609.workflows.description': patch609Release.entries.workflows.en.description,
   'whatsNew.609.projects.title': patch609Release.entries.projects.en.title,
