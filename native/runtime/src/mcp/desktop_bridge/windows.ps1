@@ -90,32 +90,6 @@ function Ensure-NativeBridge {
   $script:physicalPixelCoordinates = [LnwjudNative]::EnsurePhysicalPixelCoordinates()
 }
 
-function Get-ForegroundWindowHandle {
-  if ('LnwjudNative' -as [type]) {
-    return [LnwjudNative]::GetForegroundWindow()
-  }
-  if (-not ('LnwjudUser32' -as [type])) {
-    $dyn = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
-      [Reflection.AssemblyName]::new('LnwjudUser32'),
-      [Reflection.Emit.AssemblyBuilderAccess]::Run
-    )
-    $mod = $dyn.DefineDynamicModule('LnwjudUser32')
-    $tb = $mod.DefineType('LnwjudUser32', 'Public,Abstract,Sealed')
-    [void]$tb.DefinePInvokeMethod(
-      'GetForegroundWindow',
-      'user32.dll',
-      'Public,Static,PinvokeImpl',
-      'Standard',
-      [IntPtr],
-      @(),
-      'Winapi',
-      'Unicode'
-    )
-    [void]$tb.CreateType()
-  }
-  return [LnwjudUser32]::GetForegroundWindow()
-}
-
 function Invoke-Ocr {
   param([object]$Payload)
   try { Import-Ocr } catch { throw 'OCR unavailable' }
@@ -166,6 +140,8 @@ function Invoke-Ocr {
   }
 }
 
+$desktopFrame = [Console]::ReadLine()
+if ($null -eq $desktopFrame) { throw 'Invalid selector' }
 $request = $desktopFrame | ConvertFrom-Json
 $payload = $request.input
 try {
@@ -201,10 +177,10 @@ try {
       if ($payload.operation -eq 'status') {
         [ordered]@{available = $true; ready = [Environment]::UserInteractive; backend = 'Win32 SendInput'}
       } else {
-        if ($null -ne $payload.expected_window_id -and [string](Get-ForegroundWindowHandle).ToInt64() -cne $payload.expected_window_id) {
+        Ensure-NativeBridge
+        if ($null -ne $payload.expected_window_id -and [string][LnwjudNative]::GetForegroundWindow().ToInt64() -cne $payload.expected_window_id) {
           throw 'Focus changed'
         }
-        Ensure-NativeBridge
         Invoke-InputAction $payload.operation $payload
       }
     }
