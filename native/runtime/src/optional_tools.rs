@@ -99,7 +99,10 @@ pub(crate) fn enabled_from(database: &rusqlite::Connection, provider: Provider) 
 
 pub(crate) fn set_enabled(store: &Store, provider: Provider, enabled: bool) -> Result<()> {
     let database = store.connection()?;
-    set_enabled_from(&database, provider, enabled)
+    set_enabled_from(&database, provider, enabled)?;
+    drop(database);
+    store.mcp_catalog.notify_tools_changed();
+    Ok(())
 }
 
 pub(crate) fn set_enabled_from(

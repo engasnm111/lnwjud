@@ -998,4 +998,306 @@ mod tests {
         gateway.close().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn gateway_publishes_normalized_issue_309_schemas_and_tracking() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let store = Store::open(profile.path())?;
+        crate::optional_tools::set_enabled(&store, crate::optional_tools::Provider::Browser, true)?;
+        let workspace = store.register_workspace(project.path())?;
+        let host = McpHost::new(
+            WorkspaceFiles::open(workspace.clone())?,
+            store,
+            "gateway-fixture",
+        );
+        let gateway = Gateway::bind(profile.path(), host, 0).await?;
+        let origin = "https://gateway.example.invalid";
+        gateway.state.origin.set(origin.to_owned()).unwrap();
+        gateway.state.active.store(true, Ordering::Release);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let callback = "https://chatgpt.com/connector/oauth/fixture";
+        let registered: Value = serde_json::from_slice(
+            &client
+                .post(format!("{}/oauth/register", gateway.local_url))
+                .header("content-type", "application/json")
+                .body(
+                    json!({"redirect_uris":[callback],"token_endpoint_auth_method":"none"})
+                        .to_string(),
+                )
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let id = registered["client_id"].as_str().unwrap();
+        let verifier = "v".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut auth =
+            reqwest::Url::parse(&format!("{}/oauth/authorize", gateway.local_url)).unwrap();
+        auth.query_pairs_mut()
+            .append_pair("client_id", id)
+            .append_pair("redirect_uri", callback)
+            .append_pair("response_type", "code")
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("code_challenge", &challenge);
+        let approval = client.get(auth).send().await.unwrap().headers()["location"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let html = client
+            .get(&approval)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let csrf = html
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let location = client
+            .post(&approval)
+            .header("origin", &gateway.state.local)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf={csrf}"))
+            .send()
+            .await
+            .unwrap()
+            .headers()["location"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let code = reqwest::Url::parse(&location)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let mut form = reqwest::Url::parse("http://localhost/").unwrap();
+        form.query_pairs_mut()
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("client_id", id)
+            .append_pair("code", &code)
+            .append_pair("redirect_uri", callback)
+            .append_pair("code_verifier", &verifier);
+        let tokens: Value = serde_json::from_slice(
+            &client
+                .post(format!("{}/oauth/token", gateway.local_url))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(form.query().unwrap().to_owned())
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let access = tokens["access_token"].as_str().unwrap();
+        let mcp = format!("{}/mcp", gateway.local_url);
+        let public_host = origin.strip_prefix("https://").unwrap();
+
+        let init_response = client
+            .post(&mcp)
+            .bearer_auth(access)
+            .header("host", public_host)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}).to_string())
+            .send()
+            .await
+            .unwrap();
+        let session = init_response.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let init_rpc = rpc_response(init_response, 1).await;
+        assert_eq!(
+            init_rpc["result"]["capabilities"]["tools"]["listChanged"],
+            true
+        );
+
+        let _ = client
+            .post(&mcp)
+            .bearer_auth(access)
+            .header("host", public_host)
+            .header("mcp-session-id", &session)
+            .header("mcp-protocol-version", "2025-11-25")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string())
+            .send()
+            .await
+            .unwrap();
+
+        let list_rpc = rpc_response(
+            client
+                .post(&mcp)
+                .bearer_auth(access)
+                .header("host", public_host)
+                .header("mcp-session-id", &session)
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string())
+                .send()
+                .await
+                .unwrap(),
+            2,
+        )
+        .await;
+        let tools = list_rpc["result"]["tools"].as_array().unwrap();
+
+        for (index, tool_name) in ["dom_cdp", "process_logs", "health", "mcp_health"]
+            .into_iter()
+            .enumerate()
+        {
+            let listed = tools
+                .iter()
+                .find(|tool| tool["name"] == tool_name)
+                .unwrap_or_else(|| panic!("missing {tool_name}"));
+            let described_rpc = rpc_response(
+                client
+                    .post(&mcp)
+                    .bearer_auth(access)
+                    .header("host", public_host)
+                    .header("mcp-session-id", &session)
+                    .header("mcp-protocol-version", "2025-11-25")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(json!({"jsonrpc":"2.0","id":10 + index as u64,"method":"tools/call","params":{"name":"tool_describe","arguments":{"name":tool_name}}}).to_string())
+                    .send()
+                    .await
+                    .unwrap(),
+                10 + index as u64,
+            )
+            .await;
+            let described = &described_rpc["result"]["structuredContent"];
+            assert_eq!(
+                listed["inputSchema"], described["inputSchema"],
+                "{tool_name}"
+            );
+            let diagnostic = &described["schemaDiagnostic"];
+            assert_eq!(diagnostic["transport"], "external_mcp");
+            assert_eq!(diagnostic["protocolVersion"], "2025-11-25");
+            assert_eq!(diagnostic["publishedSchema"]["listToolsServedCount"], 1);
+            assert_eq!(
+                diagnostic["publishedSchema"]["matchesLastServedCatalog"],
+                true
+            );
+            assert_eq!(diagnostic["publishedSchema"]["listChangedSupported"], true);
+            assert_eq!(diagnostic["connectorSchema"]["status"], "unavailable");
+            assert!(
+                diagnostic["connectorSchema"]["reason"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert_eq!(
+                diagnostic["connectorSchema"]["serverPublishedCatalogDigest"],
+                diagnostic["catalogInputSchemaSha256"]
+            );
+            assert_eq!(
+                diagnostic["connectorSchema"]["serverPublishedRevision"],
+                diagnostic["schemaRevision"]
+            );
+        }
+
+        let health_call = rpc_response(
+            client
+                .post(&mcp)
+                .bearer_auth(access)
+                .header("host", public_host)
+                .header("mcp-session-id", &session)
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"health","arguments":{}}}).to_string())
+                .send()
+                .await
+                .unwrap(),
+            20,
+        )
+        .await;
+        assert_ne!(health_call["result"]["isError"], true, "{health_call}");
+        assert_eq!(health_call["result"]["structuredContent"]["status"], "ok");
+        assert_eq!(
+            health_call["result"]["structuredContent"]["publishedCatalog"]["matchesLastServed"],
+            true
+        );
+
+        let logs_call = rpc_response(
+            client
+                .post(&mcp)
+                .bearer_auth(access)
+                .header("host", public_host)
+                .header("mcp-session-id", &session)
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"process_logs","arguments":{"workspaceId":workspace.id,"processId":"missing","maxLines":10}}}).to_string())
+                .send()
+                .await
+                .unwrap(),
+            21,
+        )
+        .await;
+        assert_ne!(logs_call["result"]["isError"], true, "{logs_call}");
+
+        let dom_call = rpc_response(
+            client
+                .post(&mcp)
+                .bearer_auth(access)
+                .header("host", public_host)
+                .header("mcp-session-id", &session)
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"dom_cdp","arguments":{"workspaceId":workspace.id,"action":"list_tabs"}}}).to_string())
+                .send()
+                .await
+                .unwrap(),
+            22,
+        )
+        .await;
+        assert_ne!(
+            dom_call["result"]["structuredContent"]["error"]["code"], "INVALID_INPUT",
+            "{dom_call}"
+        );
+
+        let mcp_health_call = rpc_response(
+            client
+                .post(&mcp)
+                .bearer_auth(access)
+                .header("host", public_host)
+                .header("mcp-session-id", &session)
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"mcp_health","arguments":{"workspaceId":workspace.id,"server":"missing"}}}).to_string())
+                .send()
+                .await
+                .unwrap(),
+            23,
+        )
+        .await;
+        assert_ne!(
+            mcp_health_call["result"]["structuredContent"]["error"]["code"], "INVALID_INPUT",
+            "{mcp_health_call}"
+        );
+
+        gateway.close().await;
+        Ok(())
+    }
 }

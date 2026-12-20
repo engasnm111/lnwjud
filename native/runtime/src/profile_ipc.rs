@@ -402,7 +402,9 @@ async fn invoke(
     Ok(Json(match host {
         Ok(None) => return Err(StatusCode::GONE),
         Ok(Some((host, name, args))) if name == PROFILE_CATALOG && args.is_empty() => {
-            CallToolResult::structured(serde_json::json!({ "tools": host.visible_tools() }))
+            let tools = host.visible_tools();
+            host.record_catalog_served(&tools, None);
+            CallToolResult::structured(serde_json::json!({ "tools": tools }))
         }
         Ok(Some((host, name, args))) => host.invoke(name, args).await,
         Err(error) => tool_error(error),

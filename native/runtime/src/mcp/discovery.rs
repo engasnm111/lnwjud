@@ -8,11 +8,18 @@ use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    Empty, ToolContract, decode_tool, output,
+    Empty, PublicationSnapshot, ToolContract, decode_tool, output,
     policy::{Permission, classification},
     schema_tool,
 };
 use crate::Result;
+
+#[derive(Default)]
+pub(super) struct DiscoveryContext<'a> {
+    pub transport: Option<&'static str>,
+    pub protocol_version: Option<&'a str>,
+    pub publication: Option<&'a PublicationSnapshot>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -133,13 +140,18 @@ pub(super) fn handles(name: &str) -> bool {
     )
 }
 
-pub(super) fn invoke(name: &str, arguments: Map<String, Value>, tools: &[Tool]) -> Result<Value> {
+pub(super) fn invoke(
+    name: &str,
+    arguments: Map<String, Value>,
+    tools: &[Tool],
+    context: &DiscoveryContext<'_>,
+) -> Result<Value> {
     match name {
         "tool_search" | "tool_dynamic_filter" | "tool_function_find" => {
             search(decode_tool(name, arguments)?, tools)
         }
-        "tool_describe" => describe(decode_tool(name, arguments)?, tools),
-        "tool_schema_list" => list_schemas(tools, decode_tool(name, arguments)?),
+        "tool_describe" => describe(decode_tool(name, arguments)?, tools, context),
+        "tool_schema_list" => list_schemas(tools, decode_tool(name, arguments)?, context),
         "route_intent" | "execution_plan" => {
             let args: Prompt = decode_tool(name, arguments)?;
             let intent = route(&normalize(
@@ -191,12 +203,37 @@ pub(super) fn invoke(name: &str, arguments: Map<String, Value>, tools: &[Tool]) 
                         .map(|t| t.name.as_ref())
                         .collect::<BTreeSet<_>>();
                     let unclassified = tools.iter().filter(|t| entry(t).is_none()).count();
-                    Ok(
-                        json!({"status":if !tools.is_empty() && names.len()==tools.len() && unclassified==0 {"ok"}else{"degraded"},
-                        "version":env!("CARGO_PKG_VERSION"), "visibleTools":tools.len(), "unclassified":unclassified,
-                        "duplicateNames":tools.len()-names.len(),"catalogInputSchemaSha256":catalog_digest(tools)?,
-                        "scope":"native_runtime_and_visible_registry"}),
-                    )
+                    let digest = catalog_digest(tools)?;
+                    let revision = schema_revision(&digest);
+                    let publication = context.publication;
+                    let served_count = publication.map_or(0, |p| p.list_tools_served_count);
+                    let served_at =
+                        publication.and_then(|p| p.last_list_tools_served_at.as_deref());
+                    let matches_last_served = publication
+                        .and_then(|p| p.last_catalog_sha256.as_deref())
+                        .map(|last| last == digest);
+                    Ok(json!({
+                        "status": if !tools.is_empty() && names.len() == tools.len() && unclassified == 0 { "ok" } else { "degraded" },
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "runtimeContract": "native-v6",
+                        "visibleTools": tools.len(),
+                        "unclassified": unclassified,
+                        "duplicateNames": tools.len() - names.len(),
+                        "catalogInputSchemaSha256": digest,
+                        "schemaRevision": revision,
+                        "listChangedSupported": true,
+                        "publishedCatalog": {
+                            "status": "available",
+                            "publicationTarget": "mcp.tools/list.inputSchema",
+                            "catalogInputSchemaSha256": digest,
+                            "schemaRevision": revision,
+                            "visibleTools": tools.len(),
+                            "listToolsServedCount": served_count,
+                            "lastListToolsServedAt": served_at,
+                            "matchesLastServed": matches_last_served,
+                        },
+                        "scope": "native_runtime_and_visible_registry",
+                    }))
                 }
                 "tool_categories" => Ok(json!({ "categories": categories(tools) })),
                 "capabilities" => Ok(json!({
@@ -315,7 +352,7 @@ fn categories(tools: &[Tool]) -> Vec<Value> {
 
 // Canonical digest of exactly the visible input schemas, ordered by tool name.
 // No client cache observation is claimed. Each transport uses the same registry.
-fn catalog_digest(tools: &[Tool]) -> Result<String> {
+pub(super) fn catalog_digest(tools: &[Tool]) -> Result<String> {
     let mut schemas = Value::Object(
         tools
             .iter()
@@ -333,7 +370,12 @@ fn catalog_digest(tools: &[Tool]) -> Result<String> {
     )))
 }
 
-fn describe(args: Describe, tools: &[Tool]) -> Result<Value> {
+pub(super) fn schema_revision(catalog_sha256: &str) -> String {
+    let short = catalog_sha256.get(..12).unwrap_or(catalog_sha256);
+    format!("native-v6:{}:{short}", env!("CARGO_PKG_VERSION"))
+}
+
+fn describe(args: Describe, tools: &[Tool], context: &DiscoveryContext<'_>) -> Result<Value> {
     let name = args.name.or(args.tool);
     let resolved = name.as_deref();
     let Some(tool) = tools
@@ -348,6 +390,14 @@ fn describe(args: Describe, tools: &[Tool]) -> Result<Value> {
     let digest = hex::encode(Sha256::digest(
         serde_json::to_vec(&schema).map_err(|_| crate::RuntimeError::Unavailable)?,
     ));
+    let catalog_sha = catalog_digest(tools)?;
+    let revision = schema_revision(&catalog_sha);
+    let publication = context.publication;
+    let served_count = publication.map_or(0, |p| p.list_tools_served_count);
+    let served_at = publication.and_then(|p| p.last_list_tools_served_at.as_deref());
+    let matches_last_served = publication
+        .and_then(|p| p.last_catalog_sha256.as_deref())
+        .map(|last| last == catalog_sha);
     let observed = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|_| crate::RuntimeError::Unavailable)?;
@@ -366,17 +416,37 @@ fn describe(args: Describe, tools: &[Tool]) -> Result<Value> {
         "digestAlgorithm": "SHA-256",
         "digestFormatVersion": 1,
         "inputMode": "sdk_input",
-        "transport": null,
-        "protocolVersion": null,
+        "transport": context.transport,
+        "protocolVersion": context.protocol_version,
         "inputSchemaSha256": digest,
-        "catalogInputSchemaSha256": catalog_digest(tools)?,
+        "catalogInputSchemaSha256": catalog_sha,
+        "schemaRevision": revision,
         "runtimeContract": "native-v6",
         "observedAt": observed,
         "fieldPresence": {
             "engineeringGateUpdates": description["inputSchema"]["properties"].get("engineeringGateUpdates").is_some(),
             "engineeringReviewFindings": description["inputSchema"]["properties"].get("engineeringReviewFindings").is_some(),
         },
-        "connectorSchema": { "status": "unavailable", "digest": null },
+        "publishedSchema": {
+            "status": "available",
+            "publicationTarget": "mcp.tools/list.inputSchema",
+            "schemaRevision": revision,
+            "inputSchemaSha256": digest,
+            "catalogInputSchemaSha256": catalog_sha,
+            "visibleTools": tools.len(),
+            "listChangedSupported": true,
+            "listToolsServedCount": served_count,
+            "lastListToolsServedAt": served_at,
+            "matchesLastServedCatalog": matches_last_served,
+        },
+        "connectorSchema": {
+            "status": "unavailable",
+            "digest": null,
+            "reason": "The MCP server cannot inspect a schema cached by a remote client connector. Refresh or reconnect the connector and start a new chat to load the latest server-published revision.",
+            "serverPublishedRevision": revision,
+            "serverPublishedDigest": digest,
+            "serverPublishedCatalogDigest": catalog_sha,
+        },
     });
     let contract = output(tool)?;
     for key in ["annotations", "execution", "outputSchema"] {
@@ -387,7 +457,7 @@ fn describe(args: Describe, tools: &[Tool]) -> Result<Value> {
     Ok(description)
 }
 
-fn list_schemas(tools: &[Tool], page: SchemaPage) -> Result<Value> {
+fn list_schemas(tools: &[Tool], page: SchemaPage, context: &DiscoveryContext<'_>) -> Result<Value> {
     if page.limit.is_some_and(|n| !(1..=500).contains(&n)) {
         return Err(crate::RuntimeError::Input(
             "Choose a schema page limit from 1 through 500".into(),
@@ -420,6 +490,9 @@ fn list_schemas(tools: &[Tool], page: SchemaPage) -> Result<Value> {
     let total = schemas.len();
     let limit = page.limit.unwrap_or(total);
     let end = page.offset.saturating_add(limit);
+    let catalog_sha = catalog_digest(tools)?;
+    let revision = schema_revision(&catalog_sha);
+    let publication = context.publication;
     Ok(json!({
         "schemas": schemas.into_iter().skip(page.offset).take(limit).map(|(_, schema)| schema).collect::<Vec<_>>(),
         "compact":page.compact,"total":total,"offset":page.offset,"nextOffset":(end<total).then_some(end),
@@ -428,7 +501,10 @@ fn list_schemas(tools: &[Tool], page: SchemaPage) -> Result<Value> {
         "runtimeContract": "native-v6",
         "digestAlgorithm": "SHA-256",
         "digestFormatVersion": 1,
-        "catalogInputSchemaSha256": catalog_digest(tools)?,
+        "catalogInputSchemaSha256": catalog_sha,
+        "schemaRevision": revision,
+        "listToolsServedCount": publication.map_or(0, |p| p.list_tools_served_count),
+        "lastListToolsServedAt": publication.and_then(|p| p.last_list_tools_served_at.as_deref()),
     }))
 }
 
@@ -694,6 +770,7 @@ mod tests {
                 "tool_dynamic_filter",
                 serde_json::from_value(json!({"query": query, "limit": 1})).unwrap(),
                 &tools,
+                &DiscoveryContext::default(),
             )?;
             assert_eq!(result["matches"][0]["name"], expected, "{query}");
             let first = &result["rankedCandidates"][0];
