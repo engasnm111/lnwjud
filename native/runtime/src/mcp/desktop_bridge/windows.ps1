@@ -83,6 +83,39 @@ function Wait-WinRT {
   return $task.GetAwaiter().GetResult()
 }
 
+function Ensure-NativeBridge {
+  if (-not ('LnwjudNative' -as [type])) {
+    Add-Type -TypeDefinition $nativeSource -ErrorAction Stop | Out-Null
+  }
+  $script:physicalPixelCoordinates = [LnwjudNative]::EnsurePhysicalPixelCoordinates()
+}
+
+function Get-ForegroundWindowHandle {
+  if ('LnwjudNative' -as [type]) {
+    return [LnwjudNative]::GetForegroundWindow()
+  }
+  if (-not ('LnwjudUser32' -as [type])) {
+    $dyn = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
+      [Reflection.AssemblyName]::new('LnwjudUser32'),
+      [Reflection.Emit.AssemblyBuilderAccess]::Run
+    )
+    $mod = $dyn.DefineDynamicModule('LnwjudUser32')
+    $tb = $mod.DefineType('LnwjudUser32', 'Public,Abstract,Sealed')
+    [void]$tb.DefinePInvokeMethod(
+      'GetForegroundWindow',
+      'user32.dll',
+      'Public,Static,PinvokeImpl',
+      'Standard',
+      [IntPtr],
+      @(),
+      'Winapi',
+      'Unicode'
+    )
+    [void]$tb.CreateType()
+  }
+  return [LnwjudUser32]::GetForegroundWindow()
+}
+
 function Invoke-Ocr {
   param([object]$Payload)
   try { Import-Ocr } catch { throw 'OCR unavailable' }
@@ -98,6 +131,7 @@ function Invoke-Ocr {
   if ($null -eq $engine) { throw 'OCR language unavailable' }
   $encoded = $Payload.image_base64
   if ($null -eq $encoded) {
+    Ensure-NativeBridge
     $source = if ($null -ne $Payload.app -or $null -ne $Payload.window_index) { 'capture_window' }
       elseif ($null -ne $Payload.region) { 'capture_region' }
       else { 'capture_display' }
@@ -135,8 +169,6 @@ function Invoke-Ocr {
 $request = $desktopFrame | ConvertFrom-Json
 $payload = $request.input
 try {
-  Add-Type -TypeDefinition $nativeSource -ErrorAction Stop | Out-Null
-  $physicalPixelCoordinates = [LnwjudNative]::EnsurePhysicalPixelCoordinates()
   $value = switch ($request.operation) {
     'notification' { Invoke-NotificationAction $payload.action $payload }
     'file_dialog' { Invoke-FileDialogAction $payload.action $payload }
@@ -157,15 +189,22 @@ try {
       } finally { $stream.Dispose() }
       [ordered]@{played = $true}
     }
-    'window' { Invoke-WindowAction $payload.operation $payload }
-    'accessibility' { Invoke-AccessibilityAction $payload.action $payload }
+    'window' {
+      Ensure-NativeBridge
+      Invoke-WindowAction $payload.operation $payload
+    }
+    'accessibility' {
+      if ($payload.action -ne 'status') { Ensure-NativeBridge }
+      Invoke-AccessibilityAction $payload.action $payload
+    }
     'input_event' {
       if ($payload.operation -eq 'status') {
         [ordered]@{available = $true; ready = [Environment]::UserInteractive; backend = 'Win32 SendInput'}
       } else {
-        if ($null -ne $payload.expected_window_id -and [string][LnwjudNative]::GetForegroundWindow().ToInt64() -cne $payload.expected_window_id) {
+        if ($null -ne $payload.expected_window_id -and [string](Get-ForegroundWindowHandle).ToInt64() -cne $payload.expected_window_id) {
           throw 'Focus changed'
         }
+        Ensure-NativeBridge
         Invoke-InputAction $payload.operation $payload
       }
     }
@@ -182,6 +221,7 @@ try {
       } elseif ($payload.action -eq 'ocr') {
         Invoke-Ocr $payload
       } else {
+        Ensure-NativeBridge
         Invoke-VisionAction $payload.action $payload
       }
     }

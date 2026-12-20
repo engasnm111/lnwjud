@@ -130,6 +130,8 @@ fn windows_status_ocr_and_focus_guard_use_the_embedded_provider() -> Result<()> 
     let run = |name: &str, request: Value| invoke(&host, name, &request, Duration::from_secs(60));
     let uia = run("accessibility", json!({"action":"status"}))?;
     assert_eq!(uia["backend"], "Microsoft UI Automation");
+    let input = run("input_event", json!({"operation":"status"}))?;
+    assert_eq!(input["backend"], "Win32 SendInput");
     let guard = run(
         "input_event",
         json!({
@@ -163,5 +165,73 @@ fn windows_status_ocr_and_focus_guard_use_the_embedded_provider() -> Result<()> 
         assert_eq!(text["backend"], "Windows.Media.Ocr");
         assert_eq!(text["text"], "HELLO 123");
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_non_native_actions_skip_csharp_compilation() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let dispatch = include_str!("windows.ps1");
+    assert_eq!(
+        dispatch.matches("Add-Type -TypeDefinition").count(),
+        1,
+        "Add-Type -TypeDefinition must only exist inside Ensure-NativeBridge"
+    );
+
+    let run_asserting_no_csharp = |name: &str, request: Value| -> Result<Value> {
+        let input = normalize(name, &request)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let envelope = json!({"id": id, "operation": name, "input": input});
+        let mut frame = serde_json::to_vec(&envelope).map_err(|_| RuntimeError::Unavailable)?;
+        frame.push(b'\n');
+        let encoded = platform::encode(frame)?;
+        let split = encoded
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or(RuntimeError::Unavailable)?;
+        let script_bytes = STANDARD
+            .decode(&encoded[..split])
+            .map_err(|_| RuntimeError::Unavailable)?;
+        let mut script = String::from_utf8(script_bytes).map_err(|_| RuntimeError::Unavailable)?;
+        script.push_str("\nif ('LnwjudNative' -as [type]) { exit 42 }\n");
+        let mut modified = STANDARD.encode(script.as_bytes()).into_bytes();
+        modified.extend_from_slice(&encoded[split..]);
+        let provider = platform::Provider::locate()?;
+        let mut command = provider.command()?;
+        let reply = exchange(
+            &mut command,
+            modified,
+            &AtomicBool::new(false),
+            Duration::from_secs(30),
+        )?;
+        decode(&reply, &id)
+    };
+
+    let uia = run_asserting_no_csharp("accessibility", json!({"action":"status"}))?;
+    assert_eq!(uia["backend"], "Microsoft UI Automation");
+    let input = run_asserting_no_csharp("input_event", json!({"operation":"status"}))?;
+    assert_eq!(input["backend"], "Win32 SendInput");
+    let guard = run_asserting_no_csharp(
+        "input_event",
+        json!({
+            "operation":"press_key","expected_window_id":u64::MAX.to_string(),
+            "parameters":{"key":"intentionally-invalid-never-sent"}
+        }),
+    );
+    assert_eq!(guard.unwrap_err().code(), "CONFLICT");
+    let status = run_asserting_no_csharp("vision", json!({"action":"status"}))?;
+    assert_eq!(status["backend"], "Win32/System.Drawing");
+    let image = STANDARD.encode(include_bytes!("ocr-fixture.png"));
+    let missing = run_asserting_no_csharp(
+        "vision",
+        json!({"action":"ocr","image_base64":image,"language":"zz-ZZ"}),
+    );
+    let code = missing.unwrap_err().code();
+    assert!(
+        code == "OCR_LANGUAGE_UNAVAILABLE" || code == "UNSUPPORTED_PLATFORM",
+        "unexpected OCR error code: {code}"
+    );
     Ok(())
 }
